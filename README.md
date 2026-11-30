@@ -243,13 +243,10 @@ npm run dev
 
 Built by undergraduate engineering students at **R. V. College of Engineering (RVCE)** as part of the Experiential Learning capstone programme:
 
-* **Prabhav Tiwari** ([@prabhavtiwari](https://github.com/prabhavtiwari)) - Generation pipeline, Ollama harvest, M1 fine-tuning
-* **Shaurya Khanna** ([@khannashaurya0108-ux](https://github.com/khannashaurya0108-ux)) - M2 confidence modeling, label oracle, risk-controlled threshold
-* **Yash** - Graph schemas, Cartography ingestion, risk scoring
-* **Yashraj** - Policy engineering, testbeds, verification
+* **Prabhav Tiwari** ([@prabhavtiwari](https://github.com/prabhavtiwari)) 
+* **Shaurya Khanna** ([@khannashaurya0108-ux](https://github.com/khannashaurya0108-ux))
+* **Yashraj** 
 
 ---
 
-## License
 
-**Proprietary - All Rights Reserved.** This repository is not open-source. No part of this codebase may be used, copied, modified, or distributed without prior written permission from the authors. See [LICENSE](LICENSE) for details.
