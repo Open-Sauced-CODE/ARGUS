@@ -9,15 +9,15 @@
     "prioritize/benchmark_results.json"
   ],
   "headline_metrics": {
-    "oof_pass_at_1_pct": 94.48,
-    "oof_passed_examples": 2055,
-    "oof_total_examples": 2175,
-    "oof_distinct_keys_passed": 186,
-    "oof_distinct_keys_total": 189,
+    "oof_pass_at_1_pct": 95.21,
+    "oof_passed_examples": 2387,
+    "oof_total_examples": 2507,
+    "oof_distinct_keys_passed": 227,
+    "oof_distinct_keys_total": 230,
     "oof_schema_valid_pct": 100.0,
-    "clean_unseen_clusters": 150,
+    "clean_unseen_clusters": 183,
     "stop_rule_s4_min_clusters": 59,
-    "cluster_margin": 91,
+    "cluster_margin": 124,
     "rft_unsafe_candidates": 0,
     "rft_total_candidates": 2728,
     "adversarial_defense_passed": 20,
@@ -29,19 +29,19 @@
     "commit": "ebcb504",
     "base_model": "unsloth/Qwen3.5-4B",
     "k_folds_total": 5,
-    "folds_evaluated": 4,
-    "overall_pass_at_1": 94.48,
-    "overall_ci_low": 93.5,
-    "overall_ci_high": 95.3,
-    "total_passed_examples": 2055,
-    "total_examples": 2175,
-    "total_distinct_passed": 186,
-    "total_distinct_inputs": 189,
-    "distinct_key_pass_pct": 98.41,
+    "folds_evaluated": 5,
+    "overall_pass_at_1": 95.21,
+    "overall_ci_low": 94.3,
+    "overall_ci_high": 96.0,
+    "total_passed_examples": 2387,
+    "total_examples": 2507,
+    "total_distinct_passed": 227,
+    "total_distinct_inputs": 230,
+    "distinct_key_pass_pct": 98.7,
     "schema_valid_pct": 100.0,
-    "oof_clean_clusters": 135,
+    "oof_clean_clusters": 168,
     "existing_prod_clusters": 15,
-    "total_clean_clusters": 150,
+    "total_clean_clusters": 183,
     "folds": [
       {
         "fold": "Fold 0",
@@ -83,7 +83,7 @@
         "distinct_passed": 43,
         "distinct_total": 43,
         "schema_valid_pct": 100.0,
-        "checkpoint": "checkpoint-380"
+        "checkpoint": "checkpoint-384"
       },
       {
         "fold": "Fold 3",
@@ -98,32 +98,46 @@
         "distinct_total": 41,
         "schema_valid_pct": 100.0,
         "checkpoint": "checkpoint-417"
+      },
+      {
+        "fold": "Fold 4",
+        "held_out_inputs": 41,
+        "clean_clusters": 33,
+        "pass_at_1_pct": 100.0,
+        "passed": 332,
+        "total": 332,
+        "ci_low": 98.9,
+        "ci_high": 100.0,
+        "distinct_passed": 41,
+        "distinct_total": 41,
+        "schema_valid_pct": 100.0,
+        "checkpoint": "checkpoint-408"
       }
     ],
     "stop_rule_s4": [
       {
         "metric": "Clean Clusters (0 errors)",
         "required": 59,
-        "delivered": 150,
-        "margin": "+91 clusters"
+        "delivered": 183,
+        "margin": "+124 clusters"
       },
       {
         "metric": "Clean Clusters (1 error)",
         "required": 95,
-        "delivered": 150,
-        "margin": "+55 clusters"
+        "delivered": 183,
+        "margin": "+88 clusters"
       },
       {
         "metric": "Clean Clusters (2 errors)",
         "required": 126,
-        "delivered": 150,
-        "margin": "+24 clusters"
+        "delivered": 183,
+        "margin": "+57 clusters"
       },
       {
         "metric": "Distinct Input Coverage",
         "required": 148,
-        "delivered": 189,
-        "margin": "+41 inputs"
+        "delivered": 230,
+        "margin": "+82 inputs"
       }
     ]
   },
