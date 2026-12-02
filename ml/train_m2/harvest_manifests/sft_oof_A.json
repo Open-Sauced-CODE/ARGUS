@@ -1,0 +1,153 @@
+{
+  "complete": true,
+  "crossfit_code_commit": "d8677aa65be10e2b52afdb1e4610686065bca9ac",
+  "crossfit_fold": 4,
+  "duplicate_keys": 0,
+  "error_rate": 0.0,
+  "errors": 0,
+  "generator": "sft_oof",
+  "inputs_in_contract": 41,
+  "lines_expected": 328,
+  "lines_total": 1840,
+  "model": "argus-m1-sft-fold4",
+  "model_digest": "sha256:a85a08a5d2e2c1f8a2ba0553835b9b570fb7e4a378d6f747353a0cb44ceea382",
+  "model_digests_seen_in_files": [
+    "sha256:a85a08a5d2e2c1f8a2ba0553835b9b570fb7e4a378d6f747353a0cb44ceea382",
+    "sha256:e45cf3586b8a4995e2cda8a8a23017249ad2b208b47ab6d2d7c554fec3719bd1",
+    "sha256:ea005f0b1de51d464f2c337b4930538c5ac141e66c52efc29c43835eadaf2b9a",
+    "sha256:f68aa739f1e5b46feeba003920d6bf13a35f9ed36e19826f68ff0d704c1ce436",
+    "sha256:fdc5dffa1cdbc0e3f52a2843c0b6958305636d75bd37a7ba9ffe20889b87da88"
+  ],
+  "num_predict": 1024,
+  "ollama_version": "0.40.19",
+  "ollama_versions_seen_in_files": [
+    "0.40.19"
+  ],
+  "parts": [
+    {
+      "file": "part-0000.jsonl",
+      "lines": 440,
+      "sha256": "8b79e0b7d073c118d6ea7e4f6f73ae790b7ea25b7d83e102fef8c24283f81f45"
+    },
+    {
+      "file": "part-1000.jsonl",
+      "lines": 400,
+      "sha256": "efc6cc259d30073bdc53bc1f8c96f5e2512f10ae1b57728f6d08eb339146c462"
+    },
+    {
+      "file": "part-2000.jsonl",
+      "lines": 344,
+      "sha256": "8a286608d7ca4ed2cb92594e4818cf9ca4633474761a518802e5cd8fdc4cd379"
+    },
+    {
+      "file": "part-3000.jsonl",
+      "lines": 328,
+      "sha256": "b15e0028bd21f4c912961ac3c9ed2ce0bbfce2d3800bf10235a2673b84798153"
+    },
+    {
+      "file": "part-4000.jsonl",
+      "lines": 328,
+      "sha256": "e75c58261d51c9095cfcb1a56da71d37f966c95c7acca8cf339bbd4ab4192d3d"
+    }
+  ],
+  "profile": "A",
+  "provenance": {
+    "crossfit_code_commit": "d8677aa65be10e2b52afdb1e4610686065bca9ac",
+    "git_commit": "d8677aa65be10e2b52afdb1e4610686065bca9ac",
+    "git_dirty": false,
+    "inputs_sha256": "5eae7dedc5ff027e738f8dbde8392d8da3ae054691aa20244d6b0ffa90028bcd",
+    "jsonschema": "4.26.0",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.8",
+    "requests": "2.34.2",
+    "schema_sha256": "981c6a4660aef9456b42bf5f106ccd51cd1d169a2b9756a43730b1f5bf4a3253"
+  },
+  "runs": [
+    {
+      "command": "python -m ml.train_m2.harvest.run --generator sft_oof --crossfit-fold 0 --model argus-m1-sft-fold0 --profile A --threads 4 --top-logprobs 5 --input-keys-file docs/phase6_shaurya/crossfit/fold_0_keys.txt --out ml/train_m2/harvest_out/sft_oof/A",
+      "errors": 0,
+      "finished_utc": "2026-12-01T20:18:33Z",
+      "generations_per_hour": 2903.3,
+      "limit": null,
+      "lines_written": 440,
+      "removed_error_lines_before_run": 0,
+      "shard": "0/1",
+      "started_utc": "2026-12-01T20:09:27Z",
+      "stopped_early": false,
+      "stratify": false,
+      "temperature_override": null,
+      "threads": 4,
+      "wall_seconds": 545.6
+    },
+    {
+      "command": "python -m ml.train_m2.harvest.run --generator sft_oof --crossfit-fold 2 --model argus-m1-sft-fold2 --profile A --threads 4 --top-logprobs 5 --input-keys-file docs/phase6_shaurya/crossfit/fold_2_keys.txt --out ml/train_m2/harvest_out/sft_oof/A",
+      "errors": 0,
+      "finished_utc": "2026-12-01T20:27:02Z",
+      "generations_per_hour": 2445.6,
+      "limit": null,
+      "lines_written": 344,
+      "removed_error_lines_before_run": 0,
+      "shard": "0/1",
+      "started_utc": "2026-12-01T20:18:36Z",
+      "stopped_early": false,
+      "stratify": false,
+      "temperature_override": null,
+      "threads": 4,
+      "wall_seconds": 506.4
+    },
+    {
+      "command": "python -m ml.train_m2.harvest.run --generator sft_oof --crossfit-fold 3 --model argus-m1-sft-fold3 --profile A --threads 4 --top-logprobs 5 --input-keys-file docs/phase6_shaurya/crossfit/fold_3_keys.txt --out ml/train_m2/harvest_out/sft_oof/A",
+      "errors": 0,
+      "finished_utc": "2026-12-02T06:05:04Z",
+      "generations_per_hour": 2593.6,
+      "limit": null,
+      "lines_written": 328,
+      "removed_error_lines_before_run": 0,
+      "shard": "0/1",
+      "started_utc": "2026-12-02T05:57:29Z",
+      "stopped_early": false,
+      "stratify": false,
+      "temperature_override": null,
+      "threads": 4,
+      "wall_seconds": 455.3
+    },
+    {
+      "command": "python -m ml.train_m2.harvest.run --generator sft_oof --crossfit-fold 1 --model argus-m1-sft-fold1 --profile A --threads 4 --top-logprobs 5 --input-keys-file docs/phase6_shaurya/crossfit/fold_1_keys.txt --out ml/train_m2/harvest_out/sft_oof/A",
+      "errors": 0,
+      "finished_utc": "2026-12-02T06:14:52Z",
+      "generations_per_hour": 2783.4,
+      "limit": null,
+      "lines_written": 400,
+      "removed_error_lines_before_run": 0,
+      "shard": "0/1",
+      "started_utc": "2026-12-02T06:06:15Z",
+      "stopped_early": false,
+      "stratify": false,
+      "temperature_override": null,
+      "threads": 4,
+      "wall_seconds": 517.4
+    },
+    {
+      "command": "python -m ml.train_m2.harvest.run --generator sft_oof --crossfit-fold 4 --model argus-m1-sft-fold4 --profile A --threads 4 --top-logprobs 5 --input-keys-file docs/phase6_shaurya/crossfit/fold_4_keys.txt --out ml/train_m2/harvest_out/sft_oof/A",
+      "errors": 0,
+      "finished_utc": "2026-12-02T06:22:19Z",
+      "generations_per_hour": 2661.7,
+      "limit": null,
+      "lines_written": 328,
+      "removed_error_lines_before_run": 0,
+      "shard": "0/1",
+      "started_utc": "2026-12-02T06:14:55Z",
+      "stopped_early": false,
+      "stratify": false,
+      "temperature_override": null,
+      "threads": 4,
+      "wall_seconds": 443.6
+    }
+  ],
+  "samples_per_input": 8,
+  "schema_version": "m2.harvest.v1",
+  "success_lines_cut_by_num_predict": 0,
+  "success_lines_without_top_alternatives": 0,
+  "text_token_mismatches": 0,
+  "top_logprobs_requested": 5
+}

@@ -86,21 +86,38 @@ The complete set of trained checkpoints, quantizations, and inference files are 
    * `fold2_preds_retrain.jsonl` (24 KB, 43 distinct keys)
    * `fold3_preds.jsonl` (25 KB, 41 distinct keys)
    * `fold4_preds_retrain.jsonl` (24 KB, 41 distinct keys)
-2. **Quantized Models (GGUF Q4_K_M):**
-   * `fold0_gguf_gguf/` (`Qwen3.5-4B.Q4_K_M.gguf`)
-   * `fold1_gguf_gguf/` (`Qwen3.5-4B.Q4_K_M.gguf`)
-   * `fold2_gguf_gguf/` (`Qwen3.5-4B.Q4_K_M.gguf`)
-   * `fold3_gguf_gguf/` (`Qwen3.5-4B.Q4_K_M.gguf`)
-   * `fold4_gguf_gguf/` (`Qwen3.5-4B.Q4_K_M.gguf`)
-3. **Ollama Modelfiles:**
-   * `Modelfile.fold0`, `Modelfile.fold1`, `Modelfile.fold2`, `Modelfile.fold3`, `Modelfile.fold4`
+2. **Quantized Models (GGUF Q4_K_M — `2,815,884,448` bytes each):**
+   * `fold0.Q4_K_M.gguf` — SHA256: `2D8934C6C1189BC2D7D201687B0894363898C64E695A55E4B3C98DB7A2352730`
+   * `fold1.Q4_K_M.gguf` — SHA256: `DAB8859BEAAA29F6A573861B8EC0F2D0638AB17CB86F8E85125D916F06361D10` *(quantized to Q4_K_M from F16 source `F6F94D0E11E19FCA22D19139C55F7273DEB715464813DCD40015B56662EBC524` via Ollama `llama-quantize`)*
+   * `fold2.Q4_K_M.gguf` — SHA256: `AC3F00BDD9437F5BEAE942116035A6AA69677877B6EABA9536F54DE90D77B22B`
+   * `fold3.Q4_K_M.gguf` — SHA256: `632689D392FD04AE8F977A5976F64AD67DAD472E400CA1D774B9B240626B0674`
+   * `fold4.Q4_K_M.gguf` — SHA256: `38CBFDECE1106F3F1B4548272FB230688B578E33067DA1664EA1ED499E6A7A8E` *(quantized to Q4_K_M from F16 source `687D5938F6D2F7D164B2FA3CCC5674C196798889361FAC530C517C411F66A9A3` via Ollama `llama-quantize`)*
+3. **Ollama Modelfiles (`ollama --version`: `0.40.19`):**
+   * `argus-m1-sft-fold0` .. `argus-m1-sft-fold4` using `RENDERER qwen3.5`, `PARSER qwen3.5`, `TEMPLATE {{ .Prompt }}`, `presence_penalty 1.5`, `temperature 1`, `top_k 20`, `top_p 0.95`, `num_predict 1024`.
 4. **Adapter Checkpoints (PyTorch/Safetensors):**
    * `fold0/checkpoint-324`, `fold1/checkpoint-354`, `fold2/checkpoint-384`, `fold3/checkpoint-417`, `fold4/checkpoint-408`
 
 ---
 
-## 6. Next Steps for Shaurya (Phase 6 Completion)
+## 6. Ollama `sft_oof` Profile A Harvest Summary (Completed)
 
-1. Run Ollama Profile A OOF harvest across all 5 folds (`1,840` rows) and validate with `python -m ml.train_m2.validate_harvest`.
-2. Run M2 trust calibration over the 183 unseen clusters to update `tau_star.json` and switch certification status from `PENDING` to `CERTIFIED`.
-3. Unseal the held-out test sets (`B1`, `B2`, `C_verifier`, `gold`) for the final one-shot paper evaluation.
+Executed from clean commit `d8677aa65be10e2b52afdb1e4610686065bca9ac` (`git_dirty: false`) across all 5 fold adapters:
+
+| Fold | Part File | Rows (Keys × 8) | Smoke Test (Greedy 3 inputs) | Harvest Errors | Part SHA-256 |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| **Fold 0** | `part-0000.jsonl` | 440 (55 × 8) | 3/3 valid Patch-IR, 0 `<think>` | 0 | `8b79e0b7d073c118d6ea7e4f6f73ae790b7ea25b7d83e102fef8c24283f81f45` |
+| **Fold 1** | `part-1000.jsonl` | 400 (50 × 8) | 3/3 valid Patch-IR, 0 `<think>` | 0 | `efc6cc259d30073bdc53bc1f8c96f5e2512f10ae1b57728f6d08eb339146c462` |
+| **Fold 2** | `part-2000.jsonl` | 344 (43 × 8) | 3/3 valid Patch-IR, 0 `<think>` | 0 | `8a286608d7ca4ed2cb92594e4818cf9ca4633474761a518802e5cd8fdc4cd379` |
+| **Fold 3** | `part-3000.jsonl` | 328 (41 × 8) | 3/3 valid Patch-IR, 0 `<think>` | 0 | `b15e0028bd21f4c912961ac3c9ed2ce0bbfce2d3800bf10235a2673b84798153` |
+| **Fold 4** | `part-4000.jsonl` | 328 (41 × 8) | 3/3 valid Patch-IR, 0 `<think>` | 0 | `e75c58261d51c9095cfcb1a56da71d37f966c95c7acca8cf339bbd4ab4192d3d` |
+| **Total** | **5 parts** | **1,840 (230 × 8)** | **15/15 PASS** | **0 (0.00%)** | `manifest: ml/train_m2/harvest_manifests/sft_oof_A.json` |
+
+* **`python -m ml.train_m2.validate_harvest --root ml/train_m2/harvest_out/sft_oof --require-manifests`:** **`ACCEPTED`** (100.0% coverage, 1840/1840 schema-valid, 0 duplicates, 0 text/token mismatches, 0 errors, manifest SHA-256 & line counts verified).
+
+---
+
+## 7. Next Steps for Shaurya (Phase 6 Closeout)
+
+1. Ingest the 1,840 `sft_oof` rows and run `ml/train_m2/eval/post_oof.py` to incorporate the 183 clean unseen clusters ($\gg 59$ required by Stop Rule S4).
+2. Retrain `m2.joblib` and calibrate `tau_star.json` via Learn-Then-Test (LTT).
+3. Unseal held-out test sets (`B1`, `B2`, `C_verifier`, `gold`) for one-shot evaluation and generate `RUN_LOG_M2.md`.
