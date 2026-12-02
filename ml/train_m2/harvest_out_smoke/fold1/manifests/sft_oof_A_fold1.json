@@ -1,0 +1,65 @@
+{
+  "complete": false,
+  "crossfit_code_commit": "d8677aa65be10e2b52afdb1e4610686065bca9ac",
+  "crossfit_fold": 1,
+  "duplicate_keys": 0,
+  "error_rate": 0.0,
+  "errors": 0,
+  "generator": "sft_oof",
+  "inputs_in_contract": 50,
+  "lines_expected": 400,
+  "lines_total": 3,
+  "model": "argus-m1-sft-fold1",
+  "model_digest": "sha256:fdc5dffa1cdbc0e3f52a2843c0b6958305636d75bd37a7ba9ffe20889b87da88",
+  "model_digests_seen_in_files": [
+    "sha256:fdc5dffa1cdbc0e3f52a2843c0b6958305636d75bd37a7ba9ffe20889b87da88"
+  ],
+  "num_predict": 1024,
+  "ollama_version": "0.40.19",
+  "ollama_versions_seen_in_files": [
+    "0.40.19"
+  ],
+  "parts": [
+    {
+      "file": "part-1000.jsonl",
+      "lines": 3,
+      "sha256": "f9624862953be2a36d75d48a101a7d3b958dfc70fc12becd047821b6556dd31a"
+    }
+  ],
+  "profile": "A",
+  "provenance": {
+    "crossfit_code_commit": "d8677aa65be10e2b52afdb1e4610686065bca9ac",
+    "git_commit": "d8677aa65be10e2b52afdb1e4610686065bca9ac",
+    "git_dirty": false,
+    "inputs_sha256": "5eae7dedc5ff027e738f8dbde8392d8da3ae054691aa20244d6b0ffa90028bcd",
+    "jsonschema": "4.26.0",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.8",
+    "requests": "2.34.2",
+    "schema_sha256": "981c6a4660aef9456b42bf5f106ccd51cd1d169a2b9756a43730b1f5bf4a3253"
+  },
+  "runs": [
+    {
+      "command": "python -m ml.train_m2.harvest.run --generator sft_oof --crossfit-fold 1 --model argus-m1-sft-fold1 --profile A --limit 3 --samples 1 --input-keys-file docs/phase6_shaurya/crossfit/fold_1_keys.txt --out ml/train_m2/harvest_out_smoke/fold1",
+      "errors": 0,
+      "finished_utc": "2026-12-02T06:05:39Z",
+      "generations_per_hour": 861.9,
+      "limit": 3,
+      "lines_written": 3,
+      "removed_error_lines_before_run": 0,
+      "shard": "0/1",
+      "started_utc": "2026-12-02T06:05:27Z",
+      "stopped_early": false,
+      "stratify": false,
+      "temperature_override": null,
+      "threads": 1,
+      "wall_seconds": 12.5
+    }
+  ],
+  "samples_per_input": 8,
+  "schema_version": "m2.harvest.v1",
+  "success_lines_cut_by_num_predict": 0,
+  "success_lines_without_top_alternatives": 3,
+  "text_token_mismatches": 0,
+  "top_logprobs_requested": 0
+}
