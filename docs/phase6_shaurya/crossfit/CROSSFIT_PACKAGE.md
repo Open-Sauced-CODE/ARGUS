@@ -298,3 +298,11 @@ Report the actual count to Shaurya.
 
 Please deliver by: **\<DATE\>** (Shaurya will fill in).
 Message Shaurya with: the manifest path, the Drive folder link, and the per-fold pass@1 table.
+
+---
+
+## Provenance note
+
+- **Folds 0, 1, 3**: `trained by Prabhav` (`final_checkpoint`, `resumed`, `unsloth_version`, `precision` are `UNVERIFIED` — not recorded in repo files).
+- **Folds 2 and 4**: `harvest_model_source = "retrained by Prabhav (details UNVERIFIED: recipe, library versions, precision, training file used)"`. The earlier owner attempt (`checkpoint-384`/`408`, `resumed`, `float32`, `Unsloth 2026.11.12`, `T4`) produced invalid greedy predictions and is unused; those fields are retained only under `invalid_owner_attempt` in `docs/phase6_shaurya/crossfit/OOF_PREDS_MANIFEST.json`.
+- **Ollama harvest version**: `sft_oof` was harvested with Ollama `0.40.19` (vs `0.40.11` for `zeroshot`, `sft`, and `rft`).

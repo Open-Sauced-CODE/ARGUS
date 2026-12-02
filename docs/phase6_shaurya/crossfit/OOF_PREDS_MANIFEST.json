@@ -12,6 +12,7 @@
       "distinct_keys": 55,
       "schema_valid_fraction": 1.0,
       "status": "VALID",
+      "harvest_model_source": "trained by Prabhav",
       "trained_by": "Prabhav",
       "final_checkpoint": "checkpoint-324 (UNVERIFIED)",
       "resumed": "UNVERIFIED",
@@ -26,6 +27,7 @@
       "distinct_keys": 50,
       "schema_valid_fraction": 1.0,
       "status": "VALID",
+      "harvest_model_source": "trained by Prabhav",
       "trained_by": "Prabhav",
       "final_checkpoint": "checkpoint-354 (UNVERIFIED)",
       "resumed": "UNVERIFIED",
@@ -40,14 +42,17 @@
       "distinct_keys": 43,
       "schema_valid_fraction": 0.0,
       "status": "INVALID",
-      "trained_by": "Shaurya (UNVERIFIED)",
-      "final_checkpoint": "checkpoint-384 (UNVERIFIED)",
-      "resumed": "True (from epoch-2 checkpoint, UNVERIFIED)",
-      "unsloth_version": "2026.11.12 (UNVERIFIED)",
-      "precision": "float32 (UNVERIFIED)",
-      "hardware": "T4 (UNVERIFIED)",
+      "harvest_model_source": "retrained by Prabhav (details UNVERIFIED: recipe, library versions, precision, training file used)",
+      "invalid_owner_attempt": {
+        "trained_by": "Shaurya (UNVERIFIED)",
+        "final_checkpoint": "checkpoint-384 (UNVERIFIED)",
+        "resumed": "True (from epoch-2 checkpoint, UNVERIFIED)",
+        "unsloth_version": "2026.11.12 (UNVERIFIED)",
+        "precision": "float32 (UNVERIFIED)",
+        "hardware": "T4 (UNVERIFIED)"
+      },
       "invalid_reason": "0/43 rows (0.0%) parse as JSON or validate against remediate/patch_ir/schema.json; score_oof reports 0/43 schema-valid and 0/474 gate pass@1. All 43 rows contain multi-turn continuation leakage after predicted JSON: {json}\\nassistant\\n<think>...</think>\\n\\n{json}. Prabhav fold-2 checkpoint-380 was invalid/missing and unused; this retrained fold-2 is INVALID and not labeled.",
-      "notes": "preds invalid as delivered (no stop token); regeneration pending"
+      "notes": "greedy preds invalid as delivered (no stop token); sft_oof Ollama harvest used models retrained by Prabhav"
     },
     "3": {
       "file": "fold3_preds.jsonl",
@@ -56,6 +61,7 @@
       "distinct_keys": 41,
       "schema_valid_fraction": 1.0,
       "status": "VALID",
+      "harvest_model_source": "trained by Prabhav",
       "trained_by": "Prabhav",
       "final_checkpoint": "checkpoint-417 (UNVERIFIED)",
       "resumed": "UNVERIFIED",
@@ -70,14 +76,17 @@
       "distinct_keys": 41,
       "schema_valid_fraction": 0.0,
       "status": "INVALID",
-      "trained_by": "Shaurya (UNVERIFIED)",
-      "final_checkpoint": "checkpoint-408 (UNVERIFIED)",
-      "resumed": "False (UNVERIFIED)",
-      "unsloth_version": "2026.11.12 (UNVERIFIED)",
-      "precision": "float32 (UNVERIFIED)",
-      "hardware": "T4 (UNVERIFIED)",
+      "harvest_model_source": "retrained by Prabhav (details UNVERIFIED: recipe, library versions, precision, training file used)",
+      "invalid_owner_attempt": {
+        "trained_by": "Shaurya (UNVERIFIED)",
+        "final_checkpoint": "checkpoint-408 (UNVERIFIED)",
+        "resumed": "False (UNVERIFIED)",
+        "unsloth_version": "2026.11.12 (UNVERIFIED)",
+        "precision": "float32 (UNVERIFIED)",
+        "hardware": "T4 (UNVERIFIED)"
+      },
       "invalid_reason": "0/41 rows (0.0%) parse as JSON or validate against remediate/patch_ir/schema.json; score_oof reports 0/41 schema-valid and 0/332 gate pass@1. All 41 rows contain {json}\\nassistant\\n<think>...</think> continuation leakage; 12/41 rows are unterminated (lengths 3561-4400 chars, missing </think>), indicating runaway generation beyond 300 tokens.",
-      "notes": "preds invalid as delivered (no stop token); regeneration pending"
+      "notes": "greedy preds invalid as delivered (no stop token); sft_oof Ollama harvest used models retrained by Prabhav"
     }
   }
 }

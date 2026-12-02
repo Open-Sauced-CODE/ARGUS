@@ -349,6 +349,7 @@ def ingest_step(
     out_dir: Path,
     current_unseen: int = 15,
     needed: int = 44,
+    include_folds: set[int] | None = None,
 ) -> dict[str, Any]:
     """Step 1: Ingest OOF harvest rows and report unseen-clean counts."""
     LOG.info("Step 1: Ingesting OOF harvest from %s", harvest_root)
@@ -364,6 +365,8 @@ def ingest_step(
     if harvest_root.exists():
         for part in sorted(harvest_root.rglob("part-*.jsonl")):
             for row in jsonl_iter(part):
+                if include_folds is not None and _extract_fold(row) not in include_folds:
+                    continue
                 rows.append(row)
     else:
         LOG.warning("harvest_root %s does not exist; running in stub mode", harvest_root)
@@ -410,6 +413,14 @@ def resplit_proposal_step(
         base_forced = set(DEFAULT_FORCED_CAL_CLUSTERS) & set(clusters)
 
     force_cal = (base_forced | set(new_clean_clusters)) - test_only
+    non_test = set(clusters) - test_only
+    min_train_val = 56
+    if len(non_test - force_cal) < min_train_val and len(non_test - base_forced) >= min_train_val:
+        import random
+        avail_new = sorted((set(new_clean_clusters) & non_test) - base_forced)
+        random.Random(seed).shuffle(avail_new)
+        keep_new = max(0, (len(non_test) - min_train_val) - len(base_forced - test_only))
+        force_cal = (base_forced | set(avail_new[:keep_new])) - test_only
 
     new_splits = build_splits(
         clusters=clusters,
@@ -546,6 +557,7 @@ def run_post_oof(
     root: Path | None = None,
     synthetic_fixture: dict[str, Any] | None = None,
     partial_only: bool = False,
+    include_folds: set[int] | None = None,
 ) -> dict[str, Any]:
     """Execute the full post-OOF pipeline or partial-fold evaluation only.
 
@@ -601,6 +613,8 @@ def run_post_oof(
                 h_rows: list[dict[str, Any]] = []
                 for part in sorted(h_root.rglob("part-*.jsonl")):
                     for r in jsonl_iter(part):
+                        if include_folds is not None and _extract_fold(r) not in include_folds:
+                            continue
                         h_rows.append(r)
                 partial_oof = evaluate_partial_oof(
                     h_rows,
@@ -633,7 +647,7 @@ def run_post_oof(
     else:
         h_root = Path(harvest_root) if harvest_root else root / "ml" / "train_m2" / "harvest_out" / "sft_oof"
         f_path = Path(folds_path) if folds_path else root / "docs" / "phase6_shaurya" / "crossfit" / "folds.json"
-        counts = ingest_step(h_root, f_path, out_path)
+        counts = ingest_step(h_root, f_path, out_path, include_folds=include_folds)
 
     new_clean = counts.get("unseen_clean_clusters", [])
 
@@ -659,10 +673,29 @@ def run_post_oof(
         X_tr, y_tr, X_va, y_va, meta_va = None, None, None, None, None
         if real_label_path.is_file() and not synthetic_fixture:
             try:
-                from ml.train_m2.run_m2 import _frame
-                X_tr, meta_tr = _frame(frame_gens, "train", new_splits)
+                from ml.train_m2 import run_m2
+                if include_folds is None:
+                    X_tr, meta_tr = run_m2._frame(frame_gens, "train", new_splits)
+                    X_va, meta_va = run_m2._frame(frame_gens, "val", new_splits)
+                else:
+                    from ml.train_m2.models import dataset as DS
+                    f_path = Path(folds_path) if folds_path else root / "docs" / "phase6_shaurya" / "crossfit" / "folds.json"
+                    fold_mem = _build_fold_membership(_load_folds(f_path))
+                    lbl_rows: list[dict[str, Any]] = []
+                    for g in frame_gens:
+                        p = run_m2.OUT / "labels" / "harvest" / f"{g}.jsonl"
+                        if p.exists():
+                            for r in jsonl_iter(p):
+                                if r.get("source") == "corruptor":
+                                    continue
+                                if g == "sft_oof" and fold_mem.get(r.get("input_key", "")) not in include_folds:
+                                    continue
+                                lbl_rows.append(r)
+                    hv = {g: DS.load_harvest(run_m2.ROOT, g) for g in frame_gens}
+                    X_all, meta_all = DS.build_frame(lbl_rows, hv, DS.load_routes_and_rules(run_m2.ROOT))
+                    X_tr, meta_tr = DS.load_partition(X_all, meta_all, new_splits, "train")
+                    X_va, meta_va = DS.load_partition(X_all, meta_all, new_splits, "val")
                 y_tr = meta_tr["y"].to_numpy()
-                X_va, meta_va = _frame(frame_gens, "val", new_splits)
                 y_va = meta_va["y"].to_numpy()
             except Exception as e:
                 LOG.warning("Failed to load real frames for %s (%s); falling back to synthetic", generator, e)
@@ -697,8 +730,26 @@ def run_post_oof(
         if real_label_path.is_file() and not synthetic_fixture:
             try:
                 from ml.train_m2.risk.decisions import select_decisions
-                from ml.train_m2.run_m2 import _frame
-                X_ca, meta_ca = _frame(cal_gens, "cal", new_splits)
+                from ml.train_m2 import run_m2
+                if include_folds is None:
+                    X_ca, meta_ca = run_m2._frame(cal_gens, "cal", new_splits)
+                else:
+                    from ml.train_m2.models import dataset as DS
+                    f_path = Path(folds_path) if folds_path else root / "docs" / "phase6_shaurya" / "crossfit" / "folds.json"
+                    fold_mem = _build_fold_membership(_load_folds(f_path))
+                    lbl_rows_ca: list[dict[str, Any]] = []
+                    for g in cal_gens:
+                        p = run_m2.OUT / "labels" / "harvest" / f"{g}.jsonl"
+                        if p.exists():
+                            for r in jsonl_iter(p):
+                                if r.get("source") == "corruptor":
+                                    continue
+                                if g == "sft_oof" and fold_mem.get(r.get("input_key", "")) not in include_folds:
+                                    continue
+                                lbl_rows_ca.append(r)
+                    hv_ca = {g: DS.load_harvest(run_m2.ROOT, g) for g in cal_gens}
+                    X_all_ca, meta_all_ca = DS.build_frame(lbl_rows_ca, hv_ca, DS.load_routes_and_rules(run_m2.ROOT))
+                    X_ca, meta_ca = DS.load_partition(X_all_ca, meta_all_ca, new_splits, "cal")
                 fr_ca = meta_ca.assign(score=T.predict(art, X_ca))
                 eff_gen = "sft" if generator == "sft_oof" else generator
                 sel = select_decisions(fr_ca[fr_ca["generator"] == eff_gen])
@@ -760,6 +811,8 @@ def run_post_oof(
             h_rows: list[dict[str, Any]] = []
             for part in sorted(h_root.rglob("part-*.jsonl")):
                 for r in jsonl_iter(part):
+                    if include_folds is not None and _extract_fold(r) not in include_folds:
+                        continue
                     h_rows.append(r)
             partial_oof = evaluate_partial_oof(
                 h_rows,
@@ -819,6 +872,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="Failure probability bound (default: 0.05)")
     p.add_argument("--seed", type=int, default=SEED,
                    help="Random seed (default: 1337)")
+    p.add_argument("--include-folds", nargs="+", type=int, default=None,
+                   help="Optional subset of OOF fold indices to include (e.g. 0 1 3)")
 
     args = p.parse_args(argv)
     root = repo_root()
@@ -837,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             root=root,
             partial_only=args.partial_only,
+            include_folds=set(args.include_folds) if args.include_folds is not None else None,
         )
     except Exception as exc:
         LOG.error("post_oof execution failed: %s", exc)

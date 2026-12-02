@@ -73,7 +73,7 @@ class KeySets:
             return key in self.phase5_train
         if generator == "rft_v2":
             return key in self.v2_train
-        if generator == "zeroshot":
+        if generator in ("zeroshot", "sft_oof"):
             return False
         raise ValueError(f"unknown generator {generator!r}")
 

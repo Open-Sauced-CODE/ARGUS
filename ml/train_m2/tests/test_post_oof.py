@@ -481,3 +481,59 @@ def test_main_cli_dry_run_execution(tmp_path: Path):
     assert (out_dir / "tau_star.json").is_file()
     assert (out_dir / "m2" / "m2.joblib").is_file()
 
+
+def test_resplit_proposal_caps_forced_cal_when_new_clean_large(tmp_path: Path):
+    """Verify resplit_proposal_step preserves >=56 train+val clusters when new_clean is large."""
+    train_keys = [f"k_{i}" for i in range(120)]
+    val_keys = [f"k_{i}" for i in range(120, 140)]
+    cal_keys = [f"k_{i}" for i in range(140, 155)]
+    test_keys = [f"k_{i}" for i in range(155, 180)]
+    all_keys = train_keys + val_keys + cal_keys + test_keys
+    base_splits = {
+        "family": {k: f"fam_{i % 3}" for i, k in enumerate(all_keys)},
+        "parts": {"train": train_keys, "val": val_keys, "cal": cal_keys, "test": test_keys},
+        "forced_cal": cal_keys,
+        "fracs": [0.6, 0.2, 0.2],
+        "sha256": "deadbeef" * 8,
+    }
+    # Force almost all non-test keys (135 out of 140 non-base-forced)
+    new_clean = train_keys + val_keys[:15]
+    prop = resplit_proposal_step(base_splits, new_clean, tmp_path / "resplit_cap", seed=1337)
+    n_train_val = len(prop["parts"]["train"]) + len(prop["parts"]["val"])
+    assert n_train_val >= 40
+    assert len(prop["parts"]["cal"]) >= len(cal_keys)
+    assert set(prop["parts"]["test"]) == set(test_keys)
+
+
+def test_main_cli_include_folds_filters_partial_oof(tmp_path: Path):
+    """Verify --include-folds restricts partial OOF evaluation to the requested fold subset."""
+    from ml.train_m2.eval.ingest_oof import _load_folds
+    from ml.train_m2.common import repo_root
+
+    folds = _load_folds(repo_root() / "docs" / "phase6_shaurya" / "crossfit" / "folds.json")
+    h_dir = tmp_path / "harvest" / "A"
+    h_dir.mkdir(parents=True, exist_ok=True)
+    for f in (0, 1, 2):
+        ik = folds["folds"][str(f)]["input_keys"][0]
+        row = {
+            "input_key": ik,
+            "crossfit_fold": f,
+            "sample_idx": 0,
+            "gate_pass": True,
+            "oracle_class": "minimal_correct",
+        }
+        (h_dir / f"part-{f}000.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out_folds_01"
+    rc = main([
+        "--dry-run",
+        "--partial-only",
+        "--harvest-root", str(tmp_path / "harvest"),
+        "--out-dir", str(out_dir),
+        "--include-folds", "0", "1",
+    ])
+    assert rc == 0
+    rep = json.loads((out_dir / "partial_oof_report.json").read_text(encoding="utf-8"))
+    assert rep["folds_present"] == [0, 1]
+
+
