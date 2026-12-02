@@ -9,8 +9,8 @@ Exit code 0 only if ALL pass:
   2. Git working tree is clean (except allowed notebook ml/train_m1/notebooks/01_sft_crossfit.ipynb).
   3. HEAD contains the frozen plan commit 7e64a49.
   4. EXPERIMENT_PLAN_M2.md differs from 7e64a49 only inside section 12.
-  5. The five artifact hashes equal committed docs/phase6_shaurya/PREFLIGHT_HASHES.json.
-  6. Splits internal hash is True and equals plan 6b6b7bf7daa0356593af6f9e207f63016df0c9e580e1fc24092c4364d50ba2bb.
+  5. The five artifact hashes equal the latest generation in docs/phase6_shaurya/PREFLIGHT_HASHES.json.
+  6. Splits internal hash is True and equals the latest Section 12 change-log entry (or Section 2 plan default).
   7. docs/phase6_shaurya/HELDOUT_DECISION.md exists and states exactly one of
      'PATH A (OOF ingested)' or 'PATH B (S4 not certified)' plus date and clean-cluster count.
   8. If PATH A, an ingest_oof report exists under out/reports/ with clean unseen clusters >= count claimed.
@@ -24,13 +24,13 @@ NEVER opens or reads any held-out file.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -39,13 +39,39 @@ _repo_root = str(Path(__file__).resolve().parents[3])
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from ml.train_m2.common import repo_root
+from ml.train_m2.common import repo_root, sha256_file
 from ml.train_m2.splits import splits_hash
 
 LOG = logging.getLogger("preflight_heldout")
 PLAN_COMMIT = "7e64a49"
 EXPECTED_PLAN_SPLITS_SHA = "6b6b7bf7daa0356593af6f9e207f63016df0c9e580e1fc24092c4364d50ba2bb"
 ALLOWED_DIRTY_FILES = {"ml/train_m1/notebooks/01_sft_crossfit.ipynb"}
+ARTIFACT_RELPATHS: dict[str, str] = {
+    "m2.joblib": "ml/train_m2/out/m2/m2.joblib",
+    "model_card.json": "ml/train_m2/out/m2/model_card.json",
+    "splits.json": "ml/train_m2/out/m2/splits.json",
+    "tau_star.json": "ml/train_m2/out/tau_star.json",
+    "val_metrics.json": "ml/train_m2/out/m2/val_metrics.json",
+}
+REQUIRED_ARTIFACT_KEYS = frozenset(ARTIFACT_RELPATHS.keys())
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SECTION12_ENTRY_RE = re.compile(
+    r"^SPLITS_SHA256:\s*(?P<sha>\S+)\s*\|\s*(?P<date>\S+)\s*\|\s*(?P<reason>.+?)\s*$"
+)
+_SECTION12_CANDIDATE_RE = re.compile(r"^(?:[-*+>]\s*)*SPLITS_SHA256\b")
+_SECTION2_SPLITS_RE = re.compile(
+    r"\bsplits\b[^\n]*?\bsha256\s+`?([0-9a-fA-F]{64})`?",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class Section12SplitsEntry:
+    sha256: str
+    date: str
+    reason: str
+    line_no: int
 
 
 class PreflightError(RuntimeError):
@@ -212,67 +238,303 @@ def check_plan_diff_section12(root: Path, target_commit: str = PLAN_COMMIT) -> C
         return CheckResult("Plan Section 12 diff", False, f"Diff check failed: {e}")
 
 
+def _validate_artifacts_map(artifacts: Any, *, context: str) -> None:
+    """Validate an artifacts mapping for required keys, canonical paths, and 64-hex sha256."""
+    if not isinstance(artifacts, dict):
+        raise ValueError(f"{context} missing 'artifacts' dict")
+
+    keys = set(artifacts.keys())
+    missing_keys = REQUIRED_ARTIFACT_KEYS - keys
+    if missing_keys:
+        raise ValueError(
+            f"Missing required keys in PREFLIGHT_HASHES ({context}): {sorted(missing_keys)}"
+        )
+    extra_keys = keys - REQUIRED_ARTIFACT_KEYS
+    if extra_keys:
+        raise ValueError(
+            f"Unexpected artifact keys in PREFLIGHT_HASHES ({context}): {sorted(extra_keys)}"
+        )
+
+    for key, info in artifacts.items():
+        if not isinstance(info, dict):
+            raise ValueError(f"Artifact entry for {key} in {context} must be a dict")
+        rel_path = info.get("path")
+        exp_sha = info.get("sha256")
+        if not isinstance(rel_path, str) or not rel_path.strip():
+            raise ValueError(f"Invalid 'path' for artifact {key} in {context}: {info!r}")
+        norm_path = rel_path.replace("\\", "/")
+        expected_rel = ARTIFACT_RELPATHS[key]
+        if norm_path != expected_rel:
+            raise ValueError(
+                f"Unexpected path for artifact {key} in {context}: "
+                f"{norm_path!r} != {expected_rel!r}"
+            )
+        if not isinstance(exp_sha, str) or not _HEX64_RE.match(exp_sha):
+            raise ValueError(f"Invalid 'sha256' for artifact {key} in {context}: {info!r}")
+
+
+def validate_preflight_hashes_chain(data: Any) -> tuple[int, dict[str, Any]]:
+    """Validate PREFLIGHT_HASHES.json generation-chain schema and return (generation, latest_entry)."""
+    if not isinstance(data, dict):
+        raise ValueError("PREFLIGHT_HASHES.json root must be a JSON object")
+
+    gen = data.get("generation")
+    if not isinstance(gen, int) or isinstance(gen, bool) or gen < 1:
+        raise ValueError(f"Invalid 'generation' field (expected int >= 1): {gen!r}")
+
+    history = data.get("history")
+    if not isinstance(history, list) or not history:
+        raise ValueError("Invalid or empty 'history' list in PREFLIGHT_HASHES.json")
+
+    prev_gen = 0
+    for idx, item in enumerate(history):
+        if not isinstance(item, dict):
+            raise ValueError(f"History entry {idx} must be a dict")
+        h_gen = item.get("generation")
+        if not isinstance(h_gen, int) or isinstance(h_gen, bool) or h_gen < 1:
+            raise ValueError(f"History entry {idx} has invalid 'generation': {h_gen!r}")
+        if h_gen <= prev_gen:
+            raise ValueError(
+                f"History generations must strictly increase: got {h_gen} after {prev_gen}"
+            )
+        prev_gen = h_gen
+        h_splits_sha = item.get("splits_sha256")
+        if not isinstance(h_splits_sha, str) or not _HEX64_RE.match(h_splits_sha):
+            raise ValueError(
+                f"History entry {idx} has invalid or missing 'splits_sha256': {h_splits_sha!r}"
+            )
+        _validate_artifacts_map(item.get("artifacts"), context=f"history[{idx}]")
+
+    latest = history[-1]
+    max_entry = max(history, key=lambda h: h["generation"])
+    if latest is not max_entry:
+        raise ValueError("Latest history entry is not the maximum generation")
+    if latest["generation"] != gen:
+        raise ValueError(
+            f"Top-level generation {gen} != latest history generation {latest['generation']}"
+        )
+
+    if "artifacts" not in data or not isinstance(data["artifacts"], dict):
+        raise ValueError("Top-level 'artifacts' missing or not a dict")
+    _validate_artifacts_map(data["artifacts"], context="top-level")
+    if data["artifacts"] != latest["artifacts"]:
+        raise ValueError("Top-level 'artifacts' does not match latest history entry")
+
+    top_splits_sha = data.get("splits_sha256")
+    if not isinstance(top_splits_sha, str) or not _HEX64_RE.match(top_splits_sha):
+        raise ValueError(
+            f"Top-level 'splits_sha256' missing or invalid: {top_splits_sha!r}"
+        )
+    if top_splits_sha.lower() != latest["splits_sha256"].lower():
+        raise ValueError(
+            f"Top-level 'splits_sha256' {top_splits_sha} != latest history splits_sha256 {latest['splits_sha256']}"
+        )
+
+    return gen, latest
+
+
+def _extract_section12_lines(plan_path: Path) -> list[tuple[int, str]]:
+    """Return (line_no, line) tuples inside Section 12 Change log up to next numbered heading or EOF."""
+    if not plan_path.is_file():
+        raise ValueError(f"Plan file not found: {plan_path}")
+
+    with plan_path.open("r", encoding="utf-8", newline="") as fh:
+        lines = fh.read().splitlines()
+
+    sec12_start: int | None = None
+    collected: list[tuple[int, str]] = []
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if sec12_start is None:
+            if re.match(r"^##\s+12\.\s+Change\s*log\b", stripped, re.IGNORECASE):
+                sec12_start = lineno
+            continue
+        if re.match(r"^##\s+\d+\.", stripped):
+            break
+        collected.append((lineno, line))
+
+    if sec12_start is None:
+        raise ValueError("Section 12 heading not found in EXPERIMENT_PLAN_M2.md")
+    return collected
+
+
+def _extract_section2_fallback_sha(plan_path: Path) -> str:
+    """Extract original splits sha256 from Section 2 of plan_path, or fall back to constant."""
+    if not plan_path.is_file():
+        return EXPECTED_PLAN_SPLITS_SHA.lower()
+
+    with plan_path.open("r", encoding="utf-8", newline="") as fh:
+        lines = fh.read().splitlines()
+
+    in_sec2 = False
+    for line in lines:
+        stripped = line.strip()
+        if not in_sec2:
+            if re.match(r"^##\s+2\.", stripped):
+                in_sec2 = True
+            continue
+        if re.match(r"^##\s+\d+\.", stripped):
+            break
+        m = _SECTION2_SPLITS_RE.search(line)
+        if m:
+            return m.group(1).lower()
+
+    return EXPECTED_PLAN_SPLITS_SHA.lower()
+
+
+def parse_section12_splits_entries(plan_path: Path) -> list[Section12SplitsEntry]:
+    """Parse and strictly validate SPLITS_SHA256 entries in Section 12 of EXPERIMENT_PLAN_M2.md."""
+    sec12_lines = _extract_section12_lines(plan_path)
+    entries: list[Section12SplitsEntry] = []
+    date_to_sha: dict[str, str] = {}
+
+    for lineno, raw_line in sec12_lines:
+        stripped = raw_line.strip()
+        if not (_SECTION12_CANDIDATE_RE.match(stripped) or "SPLITS_SHA256:" in stripped):
+            continue
+
+        m = _SECTION12_ENTRY_RE.match(raw_line.rstrip())
+        if not m:
+            raise ValueError(
+                f"Malformed SPLITS_SHA256 entry at line {lineno}: "
+                "expected 'SPLITS_SHA256: <64 hex> | <YYYY-MM-DD> | <reason>'"
+            )
+
+        sha_raw = m.group("sha")
+        date_raw = m.group("date")
+        reason = m.group("reason").strip()
+
+        if not _HEX64_RE.match(sha_raw):
+            raise ValueError(
+                f"Invalid SPLITS_SHA256 hash (expected 64 hex chars) at line {lineno}: {sha_raw!r}"
+            )
+        sha = sha_raw.lower()
+
+        if not _DATE_RE.match(date_raw):
+            raise ValueError(
+                f"Invalid date format (expected YYYY-MM-DD) at line {lineno}: {date_raw!r}"
+            )
+        try:
+            datetime.strptime(date_raw, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid calendar date in SPLITS_SHA256 entry at line {lineno}: {date_raw!r}"
+            ) from exc
+
+        if "|" in reason:
+            raise ValueError(
+                f"Malformed SPLITS_SHA256 entry at line {lineno}: reason must not contain '|'"
+            )
+        if not reason or not reason.isascii():
+            raise ValueError(
+                f"Invalid reason in SPLITS_SHA256 entry at line {lineno}: must be non-empty ASCII"
+            )
+
+        if date_raw in date_to_sha and date_to_sha[date_raw] != sha:
+            raise ValueError(
+                f"Duplicate-date conflict on {date_raw}: "
+                f"{date_to_sha[date_raw]} != {sha}"
+            )
+        date_to_sha[date_raw] = sha
+        entries.append(
+            Section12SplitsEntry(
+                sha256=sha,
+                date=date_raw,
+                reason=reason,
+                line_no=lineno,
+            )
+        )
+
+    return entries
+
+
+def select_latest_section12_entry(
+    entries: Sequence[Section12SplitsEntry],
+) -> Section12SplitsEntry | None:
+    """Select the latest Section 12 splits entry by (date, line_no)."""
+    if not entries:
+        return None
+    return max(entries, key=lambda e: (e.date, e.line_no))
+
+
 def check_artifact_hashes(root: Path, preflight_hashes_path: Path | None = None) -> CheckResult:
-    """Check 5: Five artifact hashes match committed PREFLIGHT_HASHES.json."""
+    """Check 5: Five artifact hashes match latest generation in PREFLIGHT_HASHES.json."""
     hashes_file = preflight_hashes_path or (root / "docs" / "phase6_shaurya" / "PREFLIGHT_HASHES.json")
     if not hashes_file.is_file():
         return CheckResult("Artifact hashes", False, "PREFLIGHT_HASHES.json not found at docs/phase6_shaurya/PREFLIGHT_HASHES.json")
 
     try:
-        expected = json.loads(hashes_file.read_text(encoding="utf-8"))
+        with hashes_file.open("r", encoding="utf-8", newline="") as fh:
+            data = json.load(fh)
     except Exception as e:
         return CheckResult("Artifact hashes", False, f"Failed to parse PREFLIGHT_HASHES.json: {e}")
 
-    required_keys = {"m2.joblib", "model_card.json", "splits.json", "tau_star.json", "val_metrics.json"}
-    missing_keys = required_keys - set(expected.keys())
-    if missing_keys:
-        return CheckResult("Artifact hashes", False, f"Missing required keys in PREFLIGHT_HASHES: {missing_keys}")
+    try:
+        gen_num, latest = validate_preflight_hashes_chain(data)
+    except ValueError as e:
+        return CheckResult("Artifact hashes", False, f"Invalid PREFLIGHT_HASHES.json chain: {e}")
 
-    for key, info in expected.items():
-        rel_path = info.get("path")
-        exp_sha = info.get("sha256", "").upper()
-        if not rel_path or not exp_sha:
-            return CheckResult("Artifact hashes", False, f"Invalid info for {key}: {info}")
+    artifacts = latest["artifacts"]
+    for key in sorted(REQUIRED_ARTIFACT_KEYS):
+        info = artifacts[key]
+        rel_path = info["path"].replace("\\", "/")
+        exp_sha = info["sha256"].upper()
         file_path = root / rel_path
         if not file_path.is_file():
             return CheckResult("Artifact hashes", False, f"Artifact file {rel_path} not found")
-        actual_sha = hashlib.sha256(file_path.read_bytes()).hexdigest().upper()
+        actual_sha = sha256_file(file_path).upper()
         if actual_sha != exp_sha:
             return CheckResult(
                 "Artifact hashes",
                 False,
-                f"Hash mismatch on {rel_path}: actual {actual_sha} != expected {exp_sha}",
+                f"Hash mismatch on {rel_path} (generation {gen_num}): actual {actual_sha} != expected {exp_sha}",
             )
 
-    return CheckResult("Artifact hashes", True, "All 5 artifact hashes match PREFLIGHT_HASHES.json")
+    return CheckResult(
+        "Artifact hashes",
+        True,
+        f"All 5 artifact hashes match PREFLIGHT_HASHES.json (generation {gen_num})",
+    )
 
 
 def check_splits_hash(root: Path) -> CheckResult:
-    """Check 6: splits.json internal hash matches and equals plan hash."""
+    """Check 6: splits.json internal hash matches and equals latest Section 12 or plan default."""
     splits_file = root / "ml" / "train_m2" / "out" / "m2" / "splits.json"
     if not splits_file.is_file():
         return CheckResult("Splits internal hash", False, "splits.json not found at ml/train_m2/out/m2/splits.json")
 
     try:
-        s = json.loads(splits_file.read_text(encoding="utf-8"))
+        with splits_file.open("r", encoding="utf-8", newline="") as fh:
+            s = json.load(fh)
         computed = splits_hash(s)
         recorded = s.get("sha256")
-        if computed != recorded:
+        if not isinstance(recorded, str) or computed.lower() != recorded.lower():
             return CheckResult(
                 "Splits internal hash",
                 False,
                 f"Splits internal hash mismatch: computed {computed} != recorded {recorded}",
             )
-        if recorded != EXPECTED_PLAN_SPLITS_SHA:
+
+        plan_file = root / "ml" / "train_m2" / "EXPERIMENT_PLAN_M2.md"
+        entries = parse_section12_splits_entries(plan_file)
+        latest = select_latest_section12_entry(entries)
+        if latest is not None:
+            expected_sha = latest.sha256
+            source_desc = f"Section 12 ({latest.date})"
+        else:
+            expected_sha = _extract_section2_fallback_sha(plan_file)
+            source_desc = "plan Section 2 default"
+
+        if recorded.lower() != expected_sha.lower():
             return CheckResult(
                 "Splits internal hash",
                 False,
-                f"Splits hash {recorded} != plan expected {EXPECTED_PLAN_SPLITS_SHA}",
+                f"Splits hash {recorded} != {source_desc} expected {expected_sha}",
             )
         return CheckResult(
             "Splits internal hash",
             True,
-            f"Splits internal hash matches and equals plan ({recorded})",
+            f"Splits internal hash matches and equals {source_desc} ({recorded.lower()})",
         )
     except Exception as e:
         return CheckResult("Splits internal hash", False, f"Failed checking splits hash: {e}")
