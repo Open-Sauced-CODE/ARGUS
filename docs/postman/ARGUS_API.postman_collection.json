@@ -1,0 +1,150 @@
+{
+  "info": {
+    "name": "ARGUS local agent — Phase 7 API",
+    "description": "Phase 7 backend assembly: one finding end to end (airlock -> T0 -> T1 -> [T2] -> rehydrate -> four-part gate -> M2 decide -> auto-apply or approval queue), with a privacy receipt and an audit entry for every finding.\n\nRun the local agent (ARGUS desktop app, or `python -m local_engine.desktop_main`). Every /api route except /api/health needs the per-launch session token in the X-Argus-Token header: set ARGUS_SESSION_TOKEN before starting the agent and put the same value in the `argusToken` variable, or copy it from the <meta name=\"argus-token\"> tag of the page the agent serves.\n\nOrder: Health -> Scan sample Terraform -> Findings -> Approval queue -> Remediate one finding -> Audit log -> Trust status.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {"key": "baseUrl", "value": "http://127.0.0.1:8742"},
+    {"key": "argusToken", "value": "set-me"},
+    {"key": "sampleDir", "value": "testbeds/sample_dpdp_infra"},
+    {"key": "findingId", "value": "F-TF-005"},
+    {"key": "trustRecordId", "value": ""}
+  ],
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      {"key": "key", "value": "X-Argus-Token", "type": "string"},
+      {"key": "value", "value": "{{argusToken}}", "type": "string"},
+      {"key": "in", "value": "header", "type": "string"}
+    ]
+  },
+  "item": [
+    {
+      "name": "Health (no token)",
+      "request": {"method": "GET", "url": "{{baseUrl}}/api/health", "auth": {"type": "noauth"}},
+      "event": [{"listen": "test", "script": {"exec": [
+        "pm.test('agent is up', () => pm.response.to.have.status(200));"
+      ]}}]
+    },
+    {
+      "name": "Scan sample Terraform (synchronous)",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/scan/terraform",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\"directory\": \"{{sampleDir}}\", \"region\": \"ap-south-1\"}"}
+      },
+      "event": [{"listen": "test", "script": {"exec": [
+        "pm.test('scan succeeded', () => { pm.response.to.have.status(200); pm.expect(pm.response.json().success).to.eql(true); });"
+      ]}}]
+    },
+    {
+      "name": "GET /api/findings",
+      "request": {"method": "GET", "url": "{{baseUrl}}/api/findings"},
+      "event": [{"listen": "test", "script": {"exec": [
+        "const f = pm.response.json();",
+        "pm.test('every finding is routed, never dropped', () => {",
+        "  pm.expect(f.length).to.be.above(0);",
+        "  f.forEach(x => pm.expect(['auto_applied', 'queued', 'escalated']).to.include(x.route));",
+        "});",
+        "pm.test('every finding has a receipt and a trust record', () => f.forEach(x => {",
+        "  pm.expect(x.privacy_receipt_id).to.be.a('string');",
+        "  pm.expect(x.trust_record_id).to.be.a('string');",
+        "}));",
+        "const q = f.find(x => x.route === 'queued') || f[0];",
+        "pm.collectionVariables.set('findingId', q.finding_id);",
+        "pm.collectionVariables.set('trustRecordId', q.trust_record_id);"
+      ]}}]
+    },
+    {
+      "name": "GET /api/findings/{id}",
+      "request": {"method": "GET", "url": "{{baseUrl}}/api/findings/{{findingId}}"}
+    },
+    {
+      "name": "GET /api/approval-queue",
+      "request": {"method": "GET", "url": "{{baseUrl}}/api/approval-queue"},
+      "event": [{"listen": "test", "script": {"exec": [
+        "const q = pm.response.json();",
+        "pm.test('queue items carry diff, risk delta and receipt', () => q.items.forEach(i => {",
+        "  pm.expect(i.plain_diff).to.be.an('array');",
+        "  pm.expect(i).to.have.property('risk_delta');",
+        "  pm.expect(i.privacy_receipt.receipt_id).to.eql(i.privacy_receipt_id);",
+        "}));",
+        "pm.test('uncertified banner shown while autonomy is off', () => {",
+        "  if (q.autonomy.autonomy === 'OFF') pm.expect(q.autonomy.banner).to.eql('Autonomous Apply: Disabled (Awaiting Certification)');",
+        "});"
+      ]}}]
+    },
+    {
+      "name": "POST /api/findings/{id}/remediate",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/findings/{{findingId}}/remediate",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{}"}
+      },
+      "event": [{"listen": "test", "script": {"exec": [
+        "const r = pm.response.json();",
+        "pm.test('re-remediated with a new trust record', () => {",
+        "  pm.response.to.have.status(200);",
+        "  pm.expect(r.trust_record.record_id).to.eql(r.finding.trust_record_id);",
+        "  pm.expect(['auto_applied', 'queued', 'escalated']).to.include(r.outcome.route);",
+        "});",
+        "pm.collectionVariables.set('trustRecordId', r.finding.trust_record_id);"
+      ]}}]
+    },
+    {
+      "name": "GET /api/trust-records/{id}",
+      "request": {"method": "GET", "url": "{{baseUrl}}/api/trust-records/{{trustRecordId}}"}
+    },
+    {
+      "name": "GET /api/audit-log",
+      "request": {"method": "GET", "url": {"raw": "{{baseUrl}}/api/audit-log?limit=200", "host": ["{{baseUrl}}"],
+                  "path": ["api", "audit-log"], "query": [{"key": "limit", "value": "200"},
+                  {"key": "finding_id", "value": "", "disabled": true}, {"key": "kind", "value": "remediation_decision", "disabled": true}]}},
+      "event": [{"listen": "test", "script": {"exec": [
+        "pm.test('hash chain intact', () => pm.expect(pm.response.json().chain.ok).to.eql(true));"
+      ]}}]
+    },
+    {
+      "name": "POST /api/approvals/{id}/approve",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/approvals/{{findingId}}/approve",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{}"}
+      }
+    },
+    {
+      "name": "GET /api/trust/status",
+      "request": {"method": "GET", "url": "{{baseUrl}}/api/trust/status"},
+      "event": [{"listen": "test", "script": {"exec": [
+        "const s = pm.response.json();",
+        "pm.test('autonomy and breaker reported', () => { pm.expect(['ON', 'OFF']).to.include(s.autonomy); pm.expect(s.breaker.state).to.be.a('string'); });"
+      ]}}]
+    },
+    {
+      "name": "POST /api/trust/breaker/outcome",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/trust/breaker/outcome",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\"finding_id\": \"{{findingId}}\", \"ok\": true, \"note\": \"change verified by reviewer\"}"}
+      }
+    },
+    {
+      "name": "POST /api/trust/breaker/reset",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/api/trust/breaker/reset",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\"by\": \"security-lead\"}"}
+      }
+    },
+    {
+      "name": "GET /api/receipts/{id}",
+      "request": {"method": "GET", "url": "{{baseUrl}}/api/receipts/{{findingId}}"}
+    }
+  ]
+}

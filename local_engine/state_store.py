@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -85,6 +86,34 @@ class LocalStateStore:
                         saved_at TEXT NOT NULL,
                         kind TEXT NOT NULL,
                         params_json TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS audit_log (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        at TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        finding_id TEXT,
+                        actor TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        prev_hash TEXT NOT NULL,
+                        hash TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS approval_queue (
+                        finding_id TEXT PRIMARY KEY,
+                        queued_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        route TEXT NOT NULL,
+                        item_json TEXT NOT NULL,
+                        resolved_by TEXT,
+                        resolution TEXT
                     )
                     """
                 )
@@ -277,3 +306,135 @@ class LocalStateStore:
                         _now(),
                     ),
                 )
+
+    # ------------------------------------------------------------------ audit log (append-only, hash-chained)
+    @staticmethod
+    def _audit_hash(prev: str, at: str, kind: str, finding_id: Optional[str], actor: str, payload_json: str) -> str:
+        blob = json.dumps([prev, at, kind, finding_id, actor, payload_json], separators=(",", ":"))
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def append_audit(self, kind: str, payload: Dict[str, Any], *, finding_id: Optional[str] = None,
+                     actor: str = "argus-pipeline") -> Dict[str, Any]:
+        """Append one entry. Each entry's hash covers the previous entry's hash, so an edit anywhere breaks the chain."""
+        payload_json = json.dumps(payload, sort_keys=True, default=str)
+        at = _now()
+        conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+            prev = row[0] if row else "0" * 64
+            digest = self._audit_hash(prev, at, kind, finding_id, actor, payload_json)
+            cur = conn.execute(
+                "INSERT INTO audit_log (at, kind, finding_id, actor, payload_json, prev_hash, hash) VALUES (?,?,?,?,?,?,?)",
+                (at, kind, finding_id, actor, payload_json, prev, digest),
+            )
+            seq = cur.lastrowid
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        return {"seq": seq, "at": at, "kind": kind, "finding_id": finding_id, "actor": actor, "payload": payload,
+                "prev_hash": prev, "hash": digest}
+
+    def list_audit(self, limit: int = 200, *, finding_id: Optional[str] = None, kind: Optional[str] = None,
+                   after_seq: int = 0) -> List[Dict[str, Any]]:
+        sql = "SELECT seq, at, kind, finding_id, actor, payload_json, prev_hash, hash FROM audit_log WHERE seq > ?"
+        args: List[Any] = [int(after_seq)]
+        if finding_id:
+            sql += " AND finding_id = ?"
+            args.append(finding_id)
+        if kind:
+            sql += " AND kind = ?"
+            args.append(kind)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 5000)))
+        with closing(sqlite3.connect(str(self.db_path))) as conn:
+            rows = conn.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            try:
+                payload = json.loads(r[5])
+            except Exception:
+                payload = None
+            out.append({"seq": r[0], "at": r[1], "kind": r[2], "finding_id": r[3], "actor": r[4], "payload": payload,
+                        "prev_hash": r[6], "hash": r[7]})
+        return out
+
+    def verify_audit_chain(self) -> Dict[str, Any]:
+        with closing(sqlite3.connect(str(self.db_path))) as conn:
+            rows = conn.execute(
+                "SELECT seq, at, kind, finding_id, actor, payload_json, prev_hash, hash FROM audit_log ORDER BY seq"
+            ).fetchall()
+        prev = "0" * 64
+        for r in rows:
+            if r[6] != prev or self._audit_hash(prev, r[1], r[2], r[3], r[4], r[5]) != r[7]:
+                return {"ok": False, "entries": len(rows), "broken_at": r[0]}
+            prev = r[7]
+        return {"ok": True, "entries": len(rows), "head": prev}
+
+    # ------------------------------------------------------------------ approval queue
+    def upsert_queue_item(self, finding_id: str, item: Dict[str, Any], *, route: str, status: str = "pending") -> None:
+        """Queue (or refresh) a finding for a person. A re-scan refreshes a pending item but never reopens a resolved one."""
+        now = _now()
+        with closing(sqlite3.connect(str(self.db_path))) as conn:
+            with conn:
+                row = conn.execute("SELECT status FROM approval_queue WHERE finding_id = ?", (finding_id,)).fetchone()
+                if row and row[0] != "pending":
+                    conn.execute(
+                        "UPDATE approval_queue SET item_json = ?, route = ?, updated_at = ? WHERE finding_id = ?",
+                        (json.dumps(item, default=str), route, now, finding_id),
+                    )
+                    return
+                conn.execute(
+                    """
+                    INSERT INTO approval_queue (finding_id, queued_at, updated_at, status, route, item_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(finding_id) DO UPDATE SET
+                        updated_at = excluded.updated_at, status = excluded.status, route = excluded.route,
+                        item_json = excluded.item_json
+                    """,
+                    (finding_id, now, now, status, route, json.dumps(item, default=str)),
+                )
+
+    def list_queue(self, *, status: Optional[str] = "pending", limit: int = 500) -> List[Dict[str, Any]]:
+        sql = "SELECT finding_id, queued_at, updated_at, status, route, item_json, resolved_by, resolution FROM approval_queue"
+        args: List[Any] = []
+        if status:
+            sql += " WHERE status = ?"
+            args.append(status)
+        sql += " ORDER BY queued_at, finding_id LIMIT ?"
+        args.append(max(1, min(int(limit), 5000)))
+        with closing(sqlite3.connect(str(self.db_path))) as conn:
+            rows = conn.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            try:
+                item = json.loads(r[5])
+            except Exception:
+                item = {}
+            out.append({"finding_id": r[0], "queued_at": r[1], "updated_at": r[2], "status": r[3], "route": r[4],
+                        "item": item, "resolved_by": r[6], "resolution": r[7]})
+        return out
+
+    def resolve_queue_item(self, finding_id: str, *, status: str, by: str, resolution: str = "") -> bool:
+        if status not in ("approved", "rejected", "applied", "dismissed"):
+            raise ValueError(f"unknown queue status: {status}")
+        with closing(sqlite3.connect(str(self.db_path))) as conn:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE approval_queue SET status = ?, resolved_by = ?, resolution = ?, updated_at = ? WHERE finding_id = ?",
+                    (status, by[:120], resolution[:500], _now(), finding_id),
+                )
+                return cur.rowcount > 0
+
+    def remove_queue_items_not_in(self, finding_ids: Iterable[str]) -> int:
+        """Drop pending items whose finding no longer exists after a scan; resolved items stay as history."""
+        keep = set(finding_ids)
+        with closing(sqlite3.connect(str(self.db_path))) as conn:
+            with conn:
+                rows = conn.execute("SELECT finding_id FROM approval_queue WHERE status = 'pending'").fetchall()
+                gone = [r[0] for r in rows if r[0] not in keep]
+                conn.executemany("DELETE FROM approval_queue WHERE finding_id = ?", [(g,) for g in gone])
+        return len(gone)

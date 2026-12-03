@@ -168,6 +168,19 @@ except Exception:
     scan_aws_account = None
     run_local_scan_pipeline = None
 
+# Phase 7: single-finding re-remediation and the trust layer (M2 status, drift breaker).
+try:
+    from local_engine.pipeline_orchestrator import remediate_single_finding
+except Exception:
+    remediate_single_finding = None
+try:
+    from remediate.pipeline.breaker import default_breaker
+    from remediate.pipeline.trust import UNCERTIFIED_BANNER, get_engine as get_trust_engine
+except Exception:
+    default_breaker = None
+    get_trust_engine = None
+    UNCERTIFIED_BANNER = "Autonomous Apply: Disabled (Awaiting Certification)"
+
 # Newer local-engine helpers. Each is optional so the API keeps working (with a clear
 # "unavailable" error) in builds that predate them.
 try:
@@ -1350,6 +1363,33 @@ def carry_over_findings(
     return {"carried_over": carried, "newly_verified": newly_verified, "verified": verified}
 
 
+def _audit_chain_hash(prev: str, at: str, kind: str, finding_id: Optional[str], actor: str, payload_json: str) -> str:
+    """Same chain rule as LocalStateStore.append_audit, for the in-memory fallback."""
+    import hashlib
+
+    blob = json.dumps([prev, at, kind, finding_id, actor, payload_json], separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def trust_status_payload(*, include_breaker: bool = True) -> Dict[str, Any]:
+    """M2 + drift-breaker state for the console: autonomy ON/OFF, the banner, and why."""
+    if get_trust_engine is None:
+        out: Dict[str, Any] = {"autonomy": "OFF", "certified": False, "banner": UNCERTIFIED_BANNER,
+                               "problems": ["Phase 7 trust layer unavailable in this build"]}
+    else:
+        try:
+            out = get_trust_engine().status()
+        except Exception as exc:
+            out = {"autonomy": "OFF", "certified": False, "banner": UNCERTIFIED_BANNER,
+                   "problems": [f"trust engine failed to load ({type(exc).__name__})"]}
+    if include_breaker:
+        try:
+            out["breaker"] = default_breaker().snapshot() if default_breaker else {"state": "OPEN"}
+        except Exception:
+            out["breaker"] = {"state": "OPEN", "history": [{"event": "breaker state unreadable: open (fail closed)"}]}
+    return out
+
+
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -1359,6 +1399,11 @@ class StateManager:
         self._lock = threading.RLock()
         self._mem_marks: Dict[str, Dict[str, Optional[bool]]] = {}
         self._mem_scan_params: Optional[Dict[str, Any]] = None
+        # Phase 7: audit log + approval queue fall back to memory when there is no SQLite store
+        self._mem_audit: List[Dict[str, Any]] = []
+        self._mem_queue: Dict[str, Dict[str, Any]] = {}
+        self.remediation_ctx: Dict[str, Any] = {}
+        self.trust_records: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self.last_iam_guard: Optional[Dict[str, Any]] = None
         self._init_scan_meta()
         self.store = persist_store
@@ -1527,6 +1572,184 @@ class StateManager:
             if isinstance(f, dict):
                 f.setdefault("remediation_status", None)
 
+    # ------------------------------------------------------------------ Phase 7: audit log, queue, trust records
+    def audit_append(self, kind: str, payload: Dict[str, Any], *, finding_id: Optional[str] = None,
+                     actor: str = "argus-pipeline") -> Dict[str, Any]:
+        if self.store is not None and hasattr(self.store, "append_audit"):
+            try:
+                return self.store.append_audit(kind, payload, finding_id=finding_id, actor=actor)
+            except Exception:
+                pass
+        with self._lock:
+            prev = self._mem_audit[-1]["hash"] if self._mem_audit else "0" * 64
+            at = _now_iso()
+            payload_json = json.dumps(payload, sort_keys=True, default=str)
+            digest = _audit_chain_hash(prev, at, kind, finding_id, actor, payload_json)
+            entry = {"seq": len(self._mem_audit) + 1, "at": at, "kind": kind, "finding_id": finding_id,
+                     "actor": actor, "payload": json.loads(payload_json), "prev_hash": prev, "hash": digest}
+            self._mem_audit.append(entry)
+            return entry
+
+    def audit_list(self, limit: int = 200, *, finding_id: Optional[str] = None,
+                   kind: Optional[str] = None) -> List[Dict[str, Any]]:
+        if self.store is not None and hasattr(self.store, "list_audit"):
+            try:
+                return self.store.list_audit(limit, finding_id=finding_id, kind=kind)
+            except Exception:
+                pass
+        with self._lock:
+            rows = [e for e in reversed(self._mem_audit)
+                    if (not finding_id or e["finding_id"] == finding_id) and (not kind or e["kind"] == kind)]
+            return copy.deepcopy(rows[: max(1, int(limit))])
+
+    def audit_verify(self) -> Dict[str, Any]:
+        if self.store is not None and hasattr(self.store, "verify_audit_chain"):
+            try:
+                return self.store.verify_audit_chain()
+            except Exception:
+                pass
+        with self._lock:
+            prev = "0" * 64
+            for e in self._mem_audit:
+                payload_json = json.dumps(e["payload"], sort_keys=True, default=str)
+                if e["prev_hash"] != prev or _audit_chain_hash(prev, e["at"], e["kind"], e["finding_id"], e["actor"],
+                                                               payload_json) != e["hash"]:
+                    return {"ok": False, "entries": len(self._mem_audit), "broken_at": e["seq"]}
+                prev = e["hash"]
+            return {"ok": True, "entries": len(self._mem_audit), "head": prev}
+
+    def _queue_upsert(self, finding_id: str, item: Dict[str, Any], route: str) -> None:
+        if self.store is not None and hasattr(self.store, "upsert_queue_item"):
+            try:
+                self.store.upsert_queue_item(finding_id, item, route=route)
+                return
+            except Exception:
+                pass
+        with self._lock:
+            cur = self._mem_queue.get(finding_id)
+            now = _now_iso()
+            if cur and cur["status"] != "pending":
+                cur.update(item=item, route=route, updated_at=now)
+            else:
+                self._mem_queue[finding_id] = {"finding_id": finding_id, "queued_at": (cur or {}).get("queued_at", now),
+                                               "updated_at": now, "status": "pending", "route": route, "item": item,
+                                               "resolved_by": None, "resolution": None}
+
+    def _queue_rows(self) -> Dict[str, Dict[str, Any]]:
+        if self.store is not None and hasattr(self.store, "list_queue"):
+            try:
+                return {r["finding_id"]: r for r in self.store.list_queue(status=None, limit=5000)}
+            except Exception:
+                pass
+        with self._lock:
+            return copy.deepcopy(self._mem_queue)
+
+    def _queue_resolve(self, finding_id: str, status: str, by: str, resolution: str = "") -> None:
+        if self.store is not None and hasattr(self.store, "resolve_queue_item"):
+            try:
+                self.store.resolve_queue_item(finding_id, status=status, by=by, resolution=resolution)
+                return
+            except Exception:
+                pass
+        with self._lock:
+            if finding_id in self._mem_queue:
+                self._mem_queue[finding_id].update(status=status, resolved_by=by, resolution=resolution,
+                                                   updated_at=_now_iso())
+
+    def _queue_item(self, f: Dict[str, Any]) -> Dict[str, Any]:
+        rcpt = next((r for r in self.receipts if r.get("receipt_id") == f.get("privacy_receipt_id")), None)
+        keys = ("finding_id", "rule_id", "title", "resource_name", "resource_type", "resource_address", "severity",
+                "source", "account_id", "region", "auto_apply_status", "tier_used", "generator_model", "gate_status",
+                "gate_checks", "gate_reasons", "plain_diff", "diff", "risk_delta", "change_plan", "m2_confidence",
+                "threshold_used", "top_contributors", "decision", "decision_reasons", "breaker_state", "reason",
+                "privacy_receipt_id", "trust_record_id", "autonomy", "certified", "escalated")
+        item = {k: copy.deepcopy(f.get(k)) for k in keys}
+        item["route"] = f.get("route") or ("escalated" if f.get("escalated") else "queued")
+        item["p_hat"] = f.get("m2_confidence")
+        item["privacy_receipt"] = copy.deepcopy(rcpt)
+        return item
+
+    def record_remediation(self, payload: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> None:
+        """After a scan: one audit entry per finding, the queue refreshed, auto-applied changes logged."""
+        outcomes = payload.get("remediation_outcomes")
+        if context:
+            with self._lock:
+                self.remediation_ctx = dict(context)
+        if not outcomes:
+            return
+        scan_id = payload.get("scan_id")
+        by_id = {f.get("finding_id"): f for f in self.findings_snapshot()}
+        for o in outcomes:
+            fid = o.get("finding_id")
+            rec = o.get("trust_record")
+            if rec and o.get("trust_record_id"):
+                with self._lock:
+                    self.trust_records[o["trust_record_id"]] = rec
+                    while len(self.trust_records) > 5000:
+                        self.trust_records.popitem(last=False)
+            entry = {k: v for k, v in o.items() if k != "trust_record"}
+            entry["scan_id"] = scan_id
+            entry["model_sha256"] = ((rec or {}).get("context") or {}).get("model_sha256")
+            self.audit_append("remediation_decision", entry, finding_id=fid)
+            if o.get("route") == "auto_applied":
+                self.audit_append("auto_applied", {"scan_id": scan_id, "trust_record_id": o.get("trust_record_id"),
+                                                   "patch_sha": o.get("patch_sha"), "applied": o.get("applied")},
+                                  finding_id=fid)
+            elif fid in by_id:
+                self._queue_upsert(fid, self._queue_item(by_id[fid]), o.get("route") or "queued")
+        if self.store is not None and hasattr(self.store, "remove_queue_items_not_in"):
+            try:
+                self.store.remove_queue_items_not_in(by_id.keys())
+            except Exception:
+                pass
+        with self._lock:
+            for gone in [k for k, v in self._mem_queue.items() if k not in by_id and v["status"] == "pending"]:
+                self._mem_queue.pop(gone, None)
+
+    def approval_queue(self) -> Dict[str, Any]:
+        rows = self._queue_rows()
+        items = []
+        with self._lock:
+            self._normalize_findings()
+            for f in self.findings:
+                if f.get("auto_apply_status") not in ("NEEDS_APPROVAL", "ESCALATED"):
+                    continue
+                item = self._queue_item(f)
+                row = rows.get(f["finding_id"]) or {}
+                item["queued_at"] = row.get("queued_at") or self.scanned_time
+                item["queue_status"] = row.get("status") or "pending"
+                items.append(item)
+        return {"items": items, "count": len(items),
+                "queued": sum(1 for i in items if i["route"] == "queued"),
+                "escalated": sum(1 for i in items if i["route"] == "escalated"),
+                "autonomy": trust_status_payload(include_breaker=False)}
+
+    def remediate_again(self, finding_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """POST /api/findings/{id}/remediate: one finding through the Phase 7 pipeline again."""
+        if remediate_single_finding is None:
+            return None, "Phase 7 pipeline unavailable in this build"
+        with self._lock:
+            ctx = dict(self.remediation_ctx)
+        raw = (ctx.get("raw_findings") or {}).get(finding_id)
+        if raw is None:
+            return None, "This finding has no scanner record in this session: run the scan again, then retry"
+        result = remediate_single_finding(raw, graph_ctx=ctx.get("graph_ctx"), entry_ctx=ctx.get("entry_ctx"))
+        entry, outcome, rcpt = result["finding"], result["outcome"], result["receipt"]
+        with self._lock:
+            for i, f in enumerate(self.findings):
+                if f.get("finding_id") == finding_id:
+                    entry.setdefault("remediation_status", f.get("remediation_status"))
+                    self.findings[i] = entry
+                    break
+            else:
+                self.findings.append(entry)
+            self.receipts = [r for r in self.receipts if r.get("receipt_id") != rcpt["receipt_id"]] + [rcpt]
+            self.recalculate()
+            self._persist()
+        self.record_remediation({"scan_id": self.scan_id, "remediation_outcomes": [outcome]})
+        return {"finding": entry, "outcome": {k: v for k, v in outcome.items() if k != "trust_record"},
+                "trust_record": outcome.get("trust_record"), "receipt": rcpt, "warnings": result["warnings"]}, None
+
     def findings_snapshot(self) -> List[Dict[str, Any]]:
         with self._lock:
             self._normalize_findings()
@@ -1561,6 +1784,10 @@ class StateManager:
     def reset(self):
         with self._lock:
             self._init_scan_meta()
+            # workspace-scoped Phase 7 state; the audit log itself is append-only and is never reset
+            self.remediation_ctx = {}
+            self.trust_records = OrderedDict()
+            self._mem_queue = {}
             self.findings = copy.deepcopy(INITIAL_FINDINGS)
             self.compliance = copy.deepcopy(INITIAL_COMPLIANCE)
             self.interdiction = copy.deepcopy(INITIAL_INTERDICTION)
@@ -1816,7 +2043,13 @@ class StateManager:
                     self.receipts.append(new_rcpt)
                 self.recalculate()
                 self._persist()
-            return target
+        if target:
+            self.audit_append("human_approved", {"trust_record_id": target.get("trust_record_id"),
+                                                 "route": target.get("route"), "gate_status": target.get("gate_status"),
+                                                 "patch_sha": (target.get("change_plan") or {}).get("patch_sha")},
+                              finding_id=finding_id, actor="reviewer")
+            self._queue_resolve(finding_id, "approved", "reviewer", "approved in the dashboard")
+        return target
 
     def get_overview(self, budget: int = 3) -> Dict[str, Any]:
         with self._lock:
@@ -2408,12 +2641,14 @@ def _execute_scan(
         },
     )
 
+    remediation_ctx: Dict[str, Any] = {}
     pipeline_res, _ = _call_with_supported_kwargs(
         run_local_scan_pipeline,
         scan_res,
         region=region,
         marks=_marks_for_pipeline(),
         on_progress=pipeline_cb,
+        context_out=remediation_ctx,
     )
     pipeline_res = dict(pipeline_res)
     pipeline_res["scan_id"] = scan_id
@@ -2447,6 +2682,10 @@ def _execute_scan(
         rescan_of=rescan_of,
     )
     STATE.save_scan_params(kind, params)
+    try:
+        STATE.record_remediation(pipeline_res, remediation_ctx)
+    except Exception as exc:  # the scan result stands; the console says the audit write failed
+        pipeline_res["warnings"].append(f"Audit log / approval queue update failed ({type(exc).__name__})")
 
     findings_n = len(pipeline_res.get("findings") or [])
     nodes_n = len((pipeline_res.get("graph") or {}).get("nodes", []))
@@ -4026,6 +4265,34 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             self.send_json(_slice_interdiction_for_budget(STATE.interdiction, b))
             return
 
+        if url_path == "/api/approval-queue":
+            self.send_json(STATE.approval_queue())
+            return
+
+        if url_path == "/api/audit-log":
+            try:
+                limit = int((query.get("limit") or ["200"])[0])
+            except ValueError:
+                limit = 200
+            fid = (query.get("finding_id") or [None])[0]
+            kind = (query.get("kind") or [None])[0]
+            self.send_json({"entries": STATE.audit_list(limit, finding_id=fid, kind=kind),
+                            "chain": STATE.audit_verify()})
+            return
+
+        if url_path == "/api/trust/status":
+            self.send_json(trust_status_payload())
+            return
+
+        if url_path.startswith("/api/trust-records/"):
+            rid = unquote(url_path[len("/api/trust-records/"):]).strip("/")
+            rec = STATE.trust_records.get(rid)
+            if rec:
+                self.send_json(rec)
+            else:
+                self.send_json({"error": "Trust record not found in this session"}, status=HTTPStatus.NOT_FOUND)
+            return
+
         if url_path == "/api/approvals":
             pending = [
                 f for f in STATE.findings_snapshot()
@@ -4109,6 +4376,51 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
+
+        # 0. Phase 7: run one finding through the tiered pipeline again
+        if url_path.startswith("/api/findings/") and url_path.endswith("/remediate"):
+            if not self._require_local_agent():
+                return
+            finding_id = unquote(url_path[len("/api/findings/") : -len("/remediate")]).strip("/")
+            if not STATE.get_finding(finding_id):
+                self.send_json({"error": "Finding not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            try:
+                result, err = STATE.remediate_again(finding_id)
+            except Exception as exc:
+                self.send_json({"error": f"Remediation failed ({type(exc).__name__}): {str(exc)[:200]}"},
+                               status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            if err:
+                self.send_json({"error": err}, status=HTTPStatus.CONFLICT)
+                return
+            self.send_json({"success": True, **result})
+            return
+
+        # 0b. Phase 7: drift breaker (a person reports how an auto-applied change went, or re-arms autonomy)
+        if url_path in ("/api/trust/breaker/outcome", "/api/trust/breaker/reset"):
+            if not self._require_local_agent():
+                return
+            if default_breaker is None:
+                self.send_json({"error": "Drift breaker unavailable in this build"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+                return
+            breaker = default_breaker()
+            if url_path.endswith("/reset"):
+                by = str(payload.get("by") or "reviewer")[:60]
+                state = breaker.reset(by=by)
+                STATE.audit_append("breaker_reset", {"state": state}, actor=by)
+            else:
+                fid = str(payload.get("finding_id") or "")
+                if not fid:
+                    self.send_json({"error": "finding_id is required"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                ok, severe = bool(payload.get("ok")), bool(payload.get("severe"))
+                note = str(payload.get("note") or "")
+                state = breaker.record_outcome(ok, finding_id=fid, note=note, severe=severe)
+                STATE.audit_append("breaker_outcome", {"ok": ok, "severe": severe, "note": note[:200], "state": state},
+                                   finding_id=fid, actor="reviewer")
+            self.send_json({"success": True, "breaker": breaker.snapshot()})
+            return
 
         # 1. Approve a finding
         if url_path.startswith("/api/approvals/") and url_path.endswith("/approve"):
