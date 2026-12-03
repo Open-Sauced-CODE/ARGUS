@@ -1,1 +1,3 @@
 docs/decisions-log.md merge=union
+# Hashed Phase 6 artifacts: keep committed bytes exactly (no CRLF conversion on Windows checkouts)
+docs/phase6_shaurya/crossfit/** -text
