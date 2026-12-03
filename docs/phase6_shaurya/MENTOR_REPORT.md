@@ -36,15 +36,14 @@ Across Phase 6, we delivered an end-to-end trust architecture:
 ## 5. Data Limitations & Honest Caveats
 
 - **Stop Rule S1 Triggered:** Only 66 distinct usable natural negative patches exist in non-test data (rft_v2: 55, zeroshot: 4, sft: 3, rft: 3). SFT is essentially never wrong on seen inputs (pass@1 of 96.7%), preventing discrimination evaluation on SFT alone.
-- **Stop Rule S4 Active:** Pre-OOF non-test data provides only 15 clean unseen clusters for SFT. With 50 total calibration clusters, the calibration pool is below the rule of 59 (`n_min = 59`). Autonomy is therefore OFF (`certified = false`, `tau = null`).
+- **Stop Rule S4 Active (Not Closed):** Pre-OOF non-test data provides 15 clean unseen clusters for SFT (`n_total = 50 < 59`). The 5-fold `sft_oof` harvest (1,840 rows, Ollama `0.40.19`; folds 2 and 4 retrained with unverified recipe) yielded 168 clean clusters (165 decision clusters, 32 decision-level negatives; 31 wrong greedy: fold 2 `18/30`, fold 4 `12/33`, folds `{0,1,3}` `1/105`), with fold confound (`0.7924` macro OVR AUC). Pre-registered criteria `C4` (`cp_upper=0.2143 > 0.05`, `n_acc=98 < 434`), `C5` (`cp_upper=0.2763 > 0.05`, `n_acc=75 < 434`), and `C6` (single-class `val` on `folds_013`, `A_val` in `train`/`val`/`cal`) failed. Certification is **NOT CERTIFIED; auto-apply OFF**, and S4 is **not closed**.
 - **Inherited Contamination:** 56 training inputs overlap with held-out test clusters from Phase 5. Primary held-out evaluation is strictly limited to the 92 unseen held-out clusters.
 - **Ollama Logprob Semantics:** The audit found chosen-token == top-1 on greedy rows at 0.931 (zeroshot) and 0.916 (rft_v2) vs 1.000 for sft/rft; this is consistent with penalty or masking acting post-logprob, but is not proven without running Ollama.
 - **Base Model Licence:** Foundation model `unsloth/Qwen3.5-4B` licence remains UNVERIFIED.
 
 ## 6. What Is Pending
 
-Held-out test sets (`B1`, `B2`, `C_verifier`, `gold`) remain strictly sealed under Hard Rule 5. The following components remain **PENDING**:
-- out-of-fold folds delivered: PENDING (up to 5 planned; minimum 2 give 72 clean clusters)
-- Post-OOF re-split and threshold re-calibration via `post_oof.py`.
-- One-shot evaluation execution on unseen held-out clusters.
-- Final held-out metrics and certification status: **PENDING**.
+Held-out test sets (`B1`, `B2`, `C_verifier`, `gold`) remain strictly sealed under Hard Rule 5:
+- out-of-fold folds delivered: 5 folds (1,840 rows); audit verdict **NOT CERTIFIED; auto-apply OFF**; S4 **not closed** (`C4`, `C5`, `C6` failed).
+- One-shot evaluation execution on unseen held-out clusters (`PATH B` in `HELDOUT_DECISION.md`).
+- Final held-out metrics: **PENDING**.

@@ -154,7 +154,11 @@ def test_visible_pending_section_when_run_log_absent():
     md = render_phase6_results(root)
     assert "Held-Out Evaluation Status (PENDING)" in md
     assert "### Status: PENDING" in md
-    assert "### Certification Status: PENDING" in md
-    assert "Certification: PENDING" in md
+    if (root / "ml" / "train_m2" / "out" / "reports" / "oof_unseen_clean.json").is_file():
+        assert "### Certification Status: NOT CERTIFIED; auto-apply OFF" in md
+        assert "Certification: NOT CERTIFIED; auto-apply OFF" in md
+    else:
+        assert "### Certification Status: PENDING" in md
+        assert "Certification: PENDING" in md
     assert md.isascii()
 

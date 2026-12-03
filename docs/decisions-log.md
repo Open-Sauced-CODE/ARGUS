@@ -95,3 +95,5 @@ Work / Methodology sections) will thank present-you for this.
 
 2026-11-23 (Shaurya) Phase 6: pre-flight and partial-fold post-OOF added; doc wording fixed; held-out still unopened.
 
+2026-12-03 (Shaurya) Phase 6 P6N-FINAL: 5-fold sft_oof audit completed; C1/C2/C3 passed (LOFO AUROC 0.9104, within-fold 0.8026/0.9683, no-size 0.8275), C4/C5/C6 failed (LOFO cp_upper 0.2143/0.2763 > 0.05 at n_acc 98/75 < 434; fold-ID macro AUC 0.7924; single-class val on {0,1,3} and A_val in train/val/cal). NOT CERTIFIED; auto-apply OFF; S4 not closed; production artifacts unchanged; held-out still unopened.
+

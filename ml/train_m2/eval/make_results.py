@@ -196,12 +196,24 @@ def render_phase6_results(root: Path) -> str:
     else:
         lines.append("Cross-fit folds report not available.")
 
+    oof_rep_path = root / "ml" / "train_m2" / "out" / "reports" / "oof_unseen_clean.json"
+    oof_delivered = oof_rep_path.is_file()
+
     lines += [
         "",
-        "## 4. Calibration & LTT Guarantee Status (tau_star.json)" + ("" if run_log_active else " (PENDING)"),
+        "## 4. Calibration & LTT Guarantee Status (tau_star.json)" + ("" if (run_log_active or oof_delivered) else " (PENDING)"),
         "",
     ]
-    if not run_log_active:
+    if not run_log_active and oof_delivered and not (tau or {}).get("certified"):
+        lines += [
+            "### Certification Status: NOT CERTIFIED; auto-apply OFF",
+            "",
+            "- Certification: NOT CERTIFIED; auto-apply OFF",
+            "- Stop Rule S4: not closed (failed pre-registered criteria C4 [n_acc=98, k_acc=14, cp_upper=0.2143 > 0.05, cp_min_n=434], C5 [n_acc=75, k_acc=14, cp_upper=0.2763 > 0.05, cp_min_n=434], C6 [single-class val on {0,1,3} and A_val in train/val/cal])",
+            "- OOF findings: 168 clean clusters (165 decision clusters, 32 decision-level negatives; 31 wrong greedy: fold 2 18/30, fold 4 12/33, folds {0,1,3} 1/105); fold-ID macro OVR AUC 0.7924; 87 non-test decision-level natural negatives across all generators (rft_v2 50, sft_oof 32, zeroshot 4, rft 1, sft 0) plus 144 corruptor negatives (< 300)",
+            "",
+        ]
+    elif not run_log_active:
         lines += [
             "### Certification Status: PENDING",
             "",

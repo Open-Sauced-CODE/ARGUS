@@ -25,7 +25,7 @@
 - **Out-of-Fold (OOF) Harvest:**
   - Specification: cross-fit (`docs/phase6_shaurya/crossfit/folds.json`).
   - Total inputs across folds: 230 train inputs (expected 1,840 OOF rows at 8 samples per input).
-  - Status: out-of-fold folds delivered: PENDING (up to 5 planned; minimum 2 give 72 clean clusters).
+  - Status: 5 folds delivered (1,840 rows, Ollama `0.40.19`; folds 2 and 4 retrained by Prabhav with unverified recipe). Audit result: **NOT CERTIFIED; auto-apply OFF**; Stop Rule S4 **not closed** (failed `C4`, `C5`, `C6`).
 
 ## 3. Partitions & Split Methodology
 
@@ -83,8 +83,8 @@ Audited via `ml/train_m2/licence_audit.py` (documented in `ml/train_m2/out/repor
    Production SFT achieves 96.7% pass@1 on seen inputs. Natural incorrect completions are rare on SFT (only 3 negative clusters in non-test data).
 2. **Inherited Cluster Overlap:**
    Phase 5 training inputs share 56 clusters with the held-out test partitions. Unseen held-out clusters total 92 (C_verifier 76 + gold 16).
-3. **Small Non-Test Clean Pool:**
-   Pre-OOF non-test clean unseen inputs total only 15 clusters. Stop rule S4 requires 44 additional clean clusters from OOF harvest to reach the rule-of-59 threshold.
+3. **Small Non-Test Clean Pool & Post-OOF Audit:**
+   Pre-OOF non-test clean unseen inputs total only 15 clusters. The 5-fold `sft_oof` harvest delivered 168 clean clusters (165 decision clusters, 32 decision-level negatives; 31 wrong greedy: fold 2 `18/30`, fold 4 `12/33`, folds `{0,1,3}` `1/105`), with cross-fold confound (fold-ID macro OVR AUC `0.7924`), 30/168 near-duplicates, and `87` non-test decision-level natural negatives across all generators (`rft_v2`: 50, `sft_oof`: 32, `zeroshot`: 4, `rft`: 1, `sft`: 0) plus `144` corruptor negatives (< `300` bar). Pre-registered criteria `C4` (`cp_upper=0.2143 > 0.05`, `n_acc=98 < cp_min_n=434`), `C5` (`cp_upper=0.2763 > 0.05`, `n_acc=75 < cp_min_n=434`), and `C6` (single-class `val` on `folds_013`; `A_val` in `train`/`val`/`cal`) failed. Certification is **NOT CERTIFIED; auto-apply OFF**, and Stop Rule S4 is **not closed**.
 4. **Logprob Discrepancy under Presence Penalty:**
    In Ollama 0.40.11 (recorded in committed harvest manifests, e.g. sft_A.json), the audit found chosen-token == top-1 on greedy rows at 0.931 (zeroshot) and 0.916 (rft_v2) vs 1.000 for sft/rft, consistent with penalty acting post-logprob, but not proven without running Ollama.
 

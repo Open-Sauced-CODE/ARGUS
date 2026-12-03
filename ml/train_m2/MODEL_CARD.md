@@ -57,7 +57,7 @@
   - Certified: `false`
   - Threshold `tau`: `null` (autonomy OFF, all gate-passing patches route to human review)
   - Current calibration sample size: `n_total = 50` clusters (50 < 59)
-  - Certification Status: **PENDING OOF + one-shot run**
+  - Certification Status: **NOT CERTIFIED; auto-apply OFF** (S4 **not closed**; failed pre-registered criteria `C4` [`n_acc=98`, `k_acc=14`, `cp_upper=0.2143 > 0.05`, `cp_min_n=434`], `C5` [`n_acc=75`, `k_acc=14`, `cp_upper=0.2763 > 0.05`, `cp_min_n=434`], `C6` [`folds_013` single-class `val` `val_neg=0` and `A_val` clusters present in `train`/`val`/`cal`])
 
 ## 6. Known Limitations & Audit Findings
 
@@ -65,10 +65,10 @@
    The Phase 5 training set shared 56 input clusters with the held-out test sets (B1: 36/36, B2: 10/10, C_verifier: 32/108, gold: 14/30). While row hashes differ, cluster keys overlap. Primary held-out evaluation is strictly confined to the 92 unseen held-out clusters (76 C_verifier + 16 gold).
 2. **Logprob Semantics (A1-S Audit Check K13):**
    The audit found chosen-token == top-1 on greedy rows at 0.931 (zeroshot) and 0.916 (rft_v2) vs 1.000 for sft/rft; this is consistent with the penalty (or grammar masking) acting after the reported logprobs, which cannot be separated without running Ollama, so it is NOT proven. Token logprob features reflect pre-penalty logits rather than the exact sampled token distribution.
-3. **Tiny Clean Unseen Pool (A1-S Audit Check K12 & Stop Rule S4):**
-   Before out-of-fold (OOF) harvesting, only 15 clean unseen clusters exist in non-test data for SFT (A_val-only inputs). This yields an uncertified Upper Confidence Bound (UCB) of 0.181 at 0 errors, leaving 44 clean clusters needed to close stop rule S4.
+3. **Tiny Clean Unseen Pool & Post-OOF Findings (A1-S Audit Check K12 & Stop Rule S4):**
+   Before out-of-fold (OOF) harvesting, only 15 clean unseen clusters existed in non-test data for SFT (`A_val`-only inputs). After delivering the 5-fold `sft_oof` harvest (1,840 rows, Ollama `0.40.19`; folds 2 and 4 retrained by Prabhav with unverified recipe), `sft_oof` yielded 168 clean clusters (165 decision clusters, 32 decision-level negatives; 31 wrong greedy clusters: fold 2 `18/30`, fold 4 `12/33`, folds `{0,1,3}` `1/105`), with strong cross-fold confound (5-class fold-ID macro OVR AUC `0.7924`). Pre-registered criteria `C4`, `C5`, and `C6` failed, so Stop Rule S4 is **not closed** and autonomy remains OFF.
 4. **Natural Negative Scarcity (Stop Rule S1 Triggered):**
-   Only 66 distinct usable natural negative patches exist across 61 clusters (rft_v2: 55, zeroshot: 4, sft: 3, rft: 3). With 144 corruptor negatives, the total is 210, missing the pre-registered bar of 300. Primary discrimination evaluation is restricted to generators with non-trivial error rates (rft_v2).
+   Across non-test decision-level clusters, natural negatives total 87 (`rft_v2`: 50, `sft_oof`: 32, `zeroshot`: 4, `rft`: 1, `sft`: 0) vs the 59-natural-cluster bar; corruptor negatives total 144 rows (103 non-test clusters) vs the 300 bar. Primary discrimination evaluation is restricted to generators with non-trivial error rates.
 5. **Base Model Licence UNVERIFIED:**
    Base model `unsloth/Qwen3.5-4B` lacks an in-repository licence declaration or commercial grant; its licence status remains UNVERIFIED.
 
@@ -85,5 +85,5 @@
 - **Held-Out Evaluation:**
   - Held-out test sets remain sealed.
   - Held-out evaluation metrics: **PENDING**
-  - Certified threshold `tau_star`: **PENDING**
-  - Stop Rule S4 resolution: **PENDING**
+  - Certification status: **NOT CERTIFIED; auto-apply OFF** (`tau = null`)
+  - Stop Rule S4 resolution: **not closed** (failed `C4`, `C5`, `C6`)
