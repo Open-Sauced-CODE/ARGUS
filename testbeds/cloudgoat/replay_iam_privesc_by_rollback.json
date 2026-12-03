@@ -1,0 +1,56 @@
+{
+  "_about": "Offline replay of the CloudGoat iam_privesc_by_rollback account for the Phase 7 integration tests. The attack graph rows reproduce the verified path in ground_truth_paths.json (raynor -> cg-raynor-policy -> iam:SetDefaultPolicyVersion -> ADMIN_EQUIV) with a fake cgid and the AWS documentation account id. The resource items are what the read-only AWS scanner evaluates with the Rego rules: the account's default-VPC SSH security group, a personal-data bucket and the account-level controls. No credentials, no AWS call: a live CloudGoat run is still pending (the team's AWS account hosts the submitted demo and is not to be changed).",
+  "scenario": "iam_privesc_by_rollback",
+  "account_id": "111122223333",
+  "region": "us-east-1",
+  "cgid": "cgidreplay00000",
+  "session": {
+    "principals": [
+      {"id": "arn:aws:iam::111122223333:user/raynor-cgidreplay00000", "name": "raynor-cgidreplay00000",
+       "labels": ["AWSUser", "AWSPrincipal"]}
+    ],
+    "keys": [
+      {"uid": "arn:aws:iam::111122223333:user/raynor-cgidreplay00000", "kid": "AKIAREPLAYREPLAY0001", "status": "Active"}
+    ],
+    "trusts": [],
+    "buckets": [
+      {"id": "arn:aws:s3:::cg-cardholder-data-cgidreplay00000", "name": "cg-cardholder-data-cgidreplay00000",
+       "props": {"name": "cg-cardholder-data-cgidreplay00000", "contains_personal_data": "true"}}
+    ],
+    "bucket_tags": [
+      {"id": "arn:aws:s3:::cg-cardholder-data-cgidreplay00000", "k": "DataClassification", "v": "personal"}
+    ],
+    "statements": [
+      {"pid": "arn:aws:iam::111122223333:user/raynor-cgidreplay00000",
+       "polid": "arn:aws:iam::111122223333:policy/cg-raynor-policy-cgidreplay00000",
+       "polname": "cg-raynor-policy-cgidreplay00000",
+       "stmt_id": "arn:aws:iam::111122223333:policy/cg-raynor-policy-cgidreplay00000#stmt0", "stmt_sid": "IAMPrivilegeEscalationByRollback",
+       "effect": "Allow", "action": ["iam:Get*", "iam:List*", "iam:SetDefaultPolicyVersion"], "resource": ["*"]}
+    ],
+    "net_rules": [
+      {"rgid": "0.0.0.0/0", "rgrange": "0.0.0.0/0", "ruleid": "sg-0cgreplay000001/in/tcp/22", "fp": 22, "tp": 22,
+       "proto": "tcp", "sgid": "sg-0cgreplay000001", "sgname": "cg-ec2-ssh-cgidreplay00000"}
+    ],
+    "sg_vpcs": [
+      {"sgid": "sg-0cgreplay000001", "vpcid": "vpc-0cgreplay000001"}
+    ]
+  },
+  "items": [
+    {"resource": {"resource_type": "AWSIpPermissionInbound", "ip_range": "0.0.0.0/0", "protocol": "tcp",
+                  "fromport": 22, "toport": 22},
+     "meta": {"id": "sg-0cgreplay000001", "name": "cg-ec2-ssh-cgidreplay00000",
+              "source_file": "aws://111122223333/us-east-1/ec2/sg-0cgreplay000001"}},
+    {"resource": {"resource_type": "AWSS3Bucket", "name": "cg-cardholder-data-cgidreplay00000",
+                  "arn": "arn:aws:s3:::cg-cardholder-data-cgidreplay00000", "region": "us-east-1",
+                  "approved_regions": ["us-east-1"], "personal_data": true, "default_encryption": true,
+                  "encryption_algorithm": "AES256", "block_public_acls": true, "block_public_policy": true,
+                  "ignore_public_acls": true, "restrict_public_buckets": true, "versioning_status": "Suspended",
+                  "logging_enabled": false, "has_lifecycle_expiration": false},
+     "meta": {"id": "arn:aws:s3:::cg-cardholder-data-cgidreplay00000", "name": "cg-cardholder-data-cgidreplay00000",
+              "source_file": "aws://111122223333/us-east-1/s3/cg-cardholder-data-cgidreplay00000"}},
+    {"resource": {"resource_type": "AWSAccount", "account_mfa_enabled": true, "cloudtrail_enabled": false,
+                  "guardduty_enabled": false},
+     "meta": {"id": "111122223333:us-east-1", "name": "aws-account-111122223333 (us-east-1)",
+              "source_file": "aws://111122223333/us-east-1/account"}}
+  ]
+}

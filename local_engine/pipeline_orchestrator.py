@@ -13,6 +13,7 @@ from local_engine.hcl_writer import render_hcl_diff
 from local_engine.ollama_manager import cached_ollama_status, check_ollama_status
 from local_engine.paths import find_opa_binary, get_m2_status, get_policy_dir, get_vault_paths
 from local_engine.scanners.terraform_scanner import data_class_from_tags, is_crown_jewel_tagged
+from remediate.pipeline import remediate_finding
 
 try:
     from cryptography.fernet import Fernet
@@ -374,6 +375,7 @@ def _compute_graph_and_interdiction(
         "ppr_pct": ppr_pct,
         "node_ids": set(G.nodes()),
         "counts": counts,
+        "G": G,
     }
     return graph_payload, interdiction_payload, meta
 
@@ -683,12 +685,243 @@ def _airlock_failure_reason(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {msg}"[:300] if msg else type(exc).__name__
 
 
+ROUTE_STATUS = {"auto_applied": ("APPLIED", "APPLIED"), "queued": ("NEEDS_APPROVAL", "NEEDS_REVIEW"),
+                "escalated": ("ESCALATED", "ESCALATED")}
+
+
+def build_remediation_hooks(
+    *,
+    graph_ctx: Optional[Dict[str, Any]] = None,
+    ollama: Optional[Dict[str, Any]] = None,
+    opa_bin: Optional[str] = None,
+    policy_dir: Optional[Path] = None,
+    vault_paths: Optional[Tuple[Path, Path]] = None,
+    warnings: Optional[List[str]] = None,
+) -> Tuple[Any, Dict[str, Any]]:
+    """The Phase 7 hooks for this machine. Reads this module's globals at call time, so tests can replace any stage.
+
+    Returns (Hooks, trust_status). `warnings`, when given, receives what the user must know (airlock, OPA, T2).
+    """
+    from remediate import remote_opt
+    from remediate.pipeline import Hooks
+    from remediate.pipeline.breaker import default_breaker
+    from remediate.pipeline.t1 import sample_profile_a
+    from remediate.pipeline.trust import get_engine
+
+    warn = warnings.append if warnings is not None else (lambda _w: None)
+    ollama = ollama if ollama is not None else cached_ollama_status()
+    if opa_bin is None:
+        opa_bin = find_opa_binary()
+    policy_dir = policy_dir or get_policy_dir()
+    vault_db, vault_key = vault_paths or get_vault_paths()
+
+    vault = None
+    airlock_available = AIRLOCK_OK and run_airlock is not None and TokenVault is not None
+    if airlock_available:
+        try:
+            vault = TokenVault(db_path=vault_db, key_path=vault_key)
+        except Exception as exc:
+            airlock_available = False
+            warn(f"Privacy vault could not be opened ({type(exc).__name__}); local model tier (T1) disabled.")
+    else:
+        warn("Privacy airlock unavailable: local model tier (T1) disabled; only deterministic templates run.")
+
+    selected_m1 = (
+        "argus-m1-sft"
+        if ollama.get("argus_sft_ready")
+        else ("argus-m1-rft" if ollama.get("argus_rft_ready") else None)
+    )
+    t1_ready = bool(airlock_available and T1_OK and t1_generate is not None and ollama.get("running") and selected_m1)
+
+    gate_can_run = bool(GATE_OK and gate_many is not None and opa_bin)
+    if not gate_can_run:
+        warn(OPA_MISSING_WARNING if not opa_bin else "Verification gate module unavailable: verification gate skipped")
+
+    engine = get_engine()
+    trust_status = engine.status()
+    try:
+        breaker_state = default_breaker().state
+    except Exception:
+        breaker_state = "OPEN"  # fail closed
+    trust_status["breaker_state"] = breaker_state
+    t2_on = remote_opt.enabled()
+    if t2_on:
+        warn("T2 remote tier is ON (ARGUS_T2_ENABLED=true): sanitized records may leave this machine.")
+
+    def _airlock(rec: Dict[str, Any], rule: str):
+        return run_airlock(rec, rule, vault=vault, policy_dir=policy_dir)
+
+    def _rehydrate(obj: Any, refs: Dict[str, str]) -> Any:
+        try:
+            from privacy.vault.tokenizer import rehydrate
+
+            return rehydrate(obj, refs, vault=vault)
+        except Exception:
+            return obj  # tokens stay in place; the principal check then refuses to pass the patch
+
+    def _t1_simple(sanitized: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return list(t1_generate(sanitized, n=1, model=selected_m1) or [])
+
+    def _t1_cohort(sanitized: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return sample_profile_a(sanitized, selected_m1, host=ollama.get("host"))
+
+    try:
+        from local_engine.paths import get_exports_dir
+
+        auto_dir: Optional[Path] = Path(get_exports_dir()) / "auto_apply"
+    except Exception:
+        auto_dir = None
+
+    hooks = Hooks(
+        airlock=_airlock if (airlock_available and vault is not None) else None,
+        rehydrate=_rehydrate if vault is not None else None,
+        t0=t0_match if (T0_OK and t0_match is not None) else None,
+        # profile-A sampling (8 drafts with logprobs) only when M2 can score them; otherwise one draft is enough
+        t1_cohort=_t1_cohort if (t1_ready and engine.usable) else None,
+        t1_simple=_t1_simple if t1_ready else None,
+        t1_model=selected_m1,
+        t2=(lambda s: remote_opt.generate(s, n=1)) if t2_on else None,
+        gate_many=gate_many if gate_can_run else None,
+        graph_ctx=graph_ctx,
+        engine=engine,
+        breaker_state=breaker_state,
+        exports_dir=auto_dir,
+        t1_allowed=t1_ready,
+    )
+    return hooks, trust_status
+
+
+def finding_entry_from_outcome(
+    raw: Dict[str, Any],
+    out: Dict[str, Any],
+    *,
+    certified: bool = False,
+    trust_status: Optional[Dict[str, Any]] = None,
+    scan_source: Optional[str] = None,
+    account_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """The dashboard finding object (dashboard/src/types iamFindings) for one Phase 7 outcome."""
+    fid, rule_id = raw["finding_id"], raw["rule_id"]
+    account_ids = account_ids or []
+    route = out["route"]
+    decision = out["decision"]
+    is_escalated = route == "escalated"
+    auto_apply_status, status = ROUTE_STATUS.get(route, ROUTE_STATUS["escalated"])
+    p_hat = decision.get("p_hat")
+    compiled = out.get("compiled") or {}
+    attrs = raw.get("attributes") or {}
+    entry = {
+        "finding_id": fid,
+        "rule_id": rule_id,
+        "rule_title": rule_id,
+        "title": f"Remediate {rule_id} on {raw.get('resource_name', raw.get('resource_id'))}",
+        "resource_id": out.get("resource_ref") or "RESOURCE_1",
+        "resource_name": raw.get("resource_name", raw.get("resource_id")),
+        "resource_type": raw.get("resource_type", "AWSS3Bucket"),
+        "severity": "MEDIUM" if raw.get("is_warning") else ("CRITICAL" if "public" in rule_id or "admin" in rule_id or "rule6a" in rule_id else "HIGH"),
+        "status": status,
+        "auto_apply_status": auto_apply_status,
+        "m2_confidence": p_hat,
+        "confidence": round(float(p_hat), 4) if p_hat is not None else "n/a",
+        "threshold": decision.get("threshold_used") or decision.get("bayes_cutoff") or 0.95,
+        "conformal_threshold": decision.get("tau") if decision.get("tau") is not None else 0.95,
+        "threshold_used": decision.get("threshold_used"),
+        "top_contributors": decision.get("top_contributors") or [],
+        "decision": decision.get("action"),
+        "decision_reasons": decision.get("reasons") or [],
+        "breaker_state": decision.get("breaker_state"),
+        "certified": certified,
+        "autonomy": (trust_status or {}).get("autonomy", "OFF"),
+        "reason": out["reason"],
+        "escalated": is_escalated,
+        "route": route,
+        "tier_used": "T3" if is_escalated else out["tier_used"],
+        "generator_model": "human" if is_escalated else out["generator_model"],
+        "candidates_considered": out.get("candidates_considered", 0),
+        "latency_ms": out["latency_ms"],
+        "cost": 2 if is_escalated else 1,
+        "source_file": raw.get("source_file"),
+        "hcl_before": raw.get("hcl_before"),
+        "patch_ir": out["candidate"],
+        "privacy_receipt_id": out["receipt"]["receipt_id"],
+        "trust_record_id": out["trust_record_id"],
+        "source": raw.get("source") or scan_source,
+        "account_id": raw.get("account_id") or (account_ids[0] if scan_source == "live" and len(account_ids) == 1 else None),
+        "region": raw.get("region") or (attrs.get("region") if isinstance(attrs, dict) else None),
+        "resource_address": raw.get("resource_address"),
+        "gate_status": out["gate"]["status"],
+        "gate_checks": out["gate"].get("checks"),
+        "gate_reasons": out["gate"].get("reasons") or [],
+        "risk_delta": out.get("risk_delta"),
+        "plain_diff": out.get("plain_diff") or [],
+        "change_plan": {
+            "compilable": compiled.get("compilable"),
+            "disruptive": compiled.get("disruptive"),
+            "inverse_exact": compiled.get("inverse_exact"),
+            "requires_input": compiled.get("requires_input") or [],
+            "boto3": compiled.get("boto3") or [],
+            "rollback_boto3": compiled.get("rollback_boto3") or [],
+            "notes": compiled.get("notes") or [],
+            "patch_sha": compiled.get("patch_sha"),
+        } if compiled else None,
+        "applied": out.get("applied"),
+        "remediation_status": "APPLIED" if route == "auto_applied" else None,
+    }
+    if raw.get("plan_file"):
+        entry["plan_file"] = raw.get("plan_file")
+    entry["diff"] = render_hcl_diff(entry)
+    return entry
+
+
+def outcome_summary(out: Dict[str, Any]) -> Dict[str, Any]:
+    """The compact per-finding record the API writes to the audit log and the approval queue."""
+    decision = out["decision"]
+    return {
+        "finding_id": out["finding_id"], "rule_id": out["rule_id"], "route": out["route"],
+        "tier_used": "T3" if out["route"] == "escalated" else out["tier_used"],
+        "gate_status": out["gate"]["status"], "gate_checks": out["gate"].get("checks"),
+        "action": decision.get("action"), "p_hat": decision.get("p_hat"),
+        "threshold_used": decision.get("threshold_used"), "top_contributors": decision.get("top_contributors") or [],
+        "decision_reasons": decision.get("reasons") or [], "breaker_state": decision.get("breaker_state"),
+        "reason": out["reason"], "receipt_id": out["receipt"]["receipt_id"],
+        "trust_record_id": out["trust_record_id"], "trust_record": out["trust_record"],
+        "patch_sha": (out.get("compiled") or {}).get("patch_sha"), "applied": out.get("applied"),
+        "risk_delta": out.get("risk_delta"), "plain_diff": out.get("plain_diff") or [],
+        "latency_ms": out["latency_ms"],
+    }
+
+
+def remediate_single_finding(
+    raw: Dict[str, Any],
+    *,
+    graph_ctx: Optional[Dict[str, Any]] = None,
+    entry_ctx: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run one finding through the Phase 7 pipeline again (POST /api/findings/{id}/remediate).
+
+    Returns {"finding": dashboard entry, "outcome": summary, "receipt": ..., "warnings": [...]}.
+    """
+    from remediate.pipeline import remediate_finding
+
+    warnings: List[str] = []
+    hooks, trust_status = build_remediation_hooks(graph_ctx=graph_ctx, warnings=warnings)
+    if graph_ctx is None:
+        warnings.append("No attack graph for this finding in this session: graph risk check (b) not run.")
+    ctx = dict(entry_ctx or {})
+    ctx["trust_status"] = trust_status
+    ctx.setdefault("certified", bool(get_m2_status().get("certified")) and bool(trust_status.get("certified")))
+    out = remediate_finding(raw, hooks)
+    return {"finding": finding_entry_from_outcome(raw, out, **ctx), "outcome": outcome_summary(out),
+            "receipt": out["receipt"], "warnings": warnings}
+
+
 def run_local_scan_pipeline(
     scan_result: Dict[str, Any],
     *,
     region: str = "ap-south-1",
     marks: Optional[Dict[str, Any]] = None,
     on_progress: Optional[ProgressFn] = None,
+    context_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run Attack Graph + MILP + Airlock + T0/T1 + OPA Gate + M2 check on real scanner output.
 
@@ -754,251 +987,40 @@ def run_local_scan_pipeline(
             _emit(on_progress, stage, 1.0, counts)
     pipeline_warnings.extend(graph_meta.get("warnings") or [])
 
-    # 2. Remediate: Airlock (fail closed) -> T0 template -> T1 local model -> escalate fallback
-    vault = None
-    airlock_available = AIRLOCK_OK and run_airlock is not None and TokenVault is not None
-    if airlock_available:
-        try:
-            vault = TokenVault(db_path=vault_db, key_path=vault_key)
-        except Exception as exc:
-            airlock_available = False
-            pipeline_warnings.append(f"Privacy vault could not be opened ({type(exc).__name__}); local model tier (T1) disabled.")
-    elif raw_findings:
-        pipeline_warnings.append("Privacy airlock unavailable: local model tier (T1) disabled; only deterministic templates run.")
-
-    selected_m1 = (
-        "argus-m1-sft"
-        if ollama.get("argus_sft_ready")
-        else ("argus-m1-rft" if ollama.get("argus_rft_ready") else None)
+    # 2. Remediate, verify, decide: one finding at a time through the Phase 7 pipeline (remediate.pipeline).
+    #    Airlock (fail closed) -> T0 template -> T1 local model -> [T2 remote, opt-in] -> rehydrate + compile
+    #    -> verification gate (OPA a/c/d + graph risk b + graph principal d) -> M2 decide() -> route.
+    graph_ctx = None
+    if graph_meta.get("G") is not None:
+        graph_ctx = {"G": graph_meta["G"], "entries": graph_meta.get("entries") or [],
+                     "crowns": graph_meta.get("crowns") or []}
+    hooks, trust_status = build_remediation_hooks(
+        graph_ctx=graph_ctx, ollama=ollama, opa_bin=opa_bin, policy_dir=policy_dir,
+        vault_paths=(vault_db, vault_key), warnings=pipeline_warnings if raw_findings else None,
     )
-    total = max(1, len(raw_findings))
-    states: List[Dict[str, Any]] = []
-    _emit(on_progress, "remediate", 0.0, counts)
-    for i, raw in enumerate(raw_findings):
-        fid = raw["finding_id"]
-        rule_id = raw["rule_id"]
-        t0 = time.time()
-
-        sanitized = {
-            "finding_id": fid,
-            "rule_id": rule_id,
-            "resource_id": raw.get("resource_id", "RESOURCE_1"),
-            "resource_ref": "RESOURCE_1",
-            "fields": dict(raw.get("attributes", {})),
-        }
-        rcpt_obj: Dict[str, Any] = {
-            "receipt_id": f"rcpt-{fid}",
-            "finding_id": fid,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-            "rule_id": rule_id,
-            "projected_fields": dict(raw.get("attributes", {})),
-            "tokens": {},
-            "scrub_result": {"presidio_hits": 0, "secret_scan_hits": 0},
-            "tier_used": "T0 (Deterministic Template)",
-            "leaked_to_network": False,
-        }
-
-        airlock_error: Optional[str] = None
-        if airlock_available and vault is not None:
-            try:
-                air_record = {
-                    "finding_id": fid,
-                    "resource_id": raw.get("resource_id", fid),
-                    "resource_type": raw.get("resource_type", "AWSS3Bucket"),
-                    "attributes": dict(raw.get("attributes", {})),
-                }
-                san_out, air_rcpt = run_airlock(air_record, rule_id, vault=vault, policy_dir=policy_dir)
-                sanitized = san_out
-                rcpt_obj["projected_fields"] = air_rcpt.get("projected_fields", {})
-                rcpt_obj["tokens"] = air_rcpt.get("tokens", {})
-                rcpt_obj["scrub_result"] = air_rcpt.get("scrub_result", {"presidio_hits": 0, "secret_scan_hits": 0})
-                rcpt_obj["record_sha256"] = air_rcpt.get("record_sha256")
-                rcpt_obj["leaked_to_network"] = bool(air_rcpt.get("leaked_to_network", False))
-            except Exception as exc:
-                # FAIL CLOSED: nothing that was not sanitized reaches T0/T1; human review instead.
-                airlock_error = _airlock_failure_reason(exc)
-                rcpt_obj["airlock_error"] = str(exc)
-                rcpt_obj["projected_fields"] = {}
-
-        patch_ir = None
-        tier_used = "T0"
-        generator_model = "deterministic_template"
-        if airlock_error is None:
-            if T0_OK and t0_match is not None:
-                try:
-                    patch_ir = t0_match(sanitized)
-                except Exception:
-                    patch_ir = None
-            if (
-                patch_ir is None
-                and airlock_available
-                and T1_OK
-                and t1_generate is not None
-                and ollama.get("running")
-                and selected_m1
-            ):
-                try:
-                    candidates = t1_generate(sanitized, n=1, model=selected_m1)
-                    if candidates:
-                        patch_ir = candidates[0]
-                        tier_used = "T1"
-                        generator_model = selected_m1
-                except Exception:
-                    patch_ir = None
-
-        if patch_ir is None:
-            tier_used = "T3"
-            generator_model = "human"
-            esc_reason = (
-                f"airlock_error: {airlock_error}" if airlock_error else f"Requires architect review for {rule_id}"
-            )
-            patch_ir = {
-                "finding_id": fid,
-                "resource_ref": sanitized.get("resource_ref", "RESOURCE_1"),
-                "ops": [{"op": "escalate", "reason": esc_reason}],
-                "rationale_ref": rule_id,
-            }
-        states.append(
-            {
-                "raw": raw,
-                "sanitized": sanitized,
-                "rcpt": rcpt_obj,
-                "patch_ir": patch_ir,
-                "tier_used": tier_used,
-                "generator_model": generator_model,
-                "airlock_error": airlock_error,
-                "t0": t0,
-            }
-        )
-        _emit(on_progress, "remediate", (i + 1) / total, counts)
-    _emit(on_progress, "remediate", 1.0, counts)
-
-    # 3. Verification Gate (OPA). Missing OPA is visible, never treated as "passed".
-    gate_can_run = bool(GATE_OK and gate_many is not None and opa_bin)
-    if raw_findings and not gate_can_run:
-        if not opa_bin:
-            pipeline_warnings.append(OPA_MISSING_WARNING)
-        else:
-            pipeline_warnings.append("Verification gate module unavailable: verification gate skipped")
-    certified = bool(m2_status.get("certified", False))
+    certified = bool(m2_status.get("certified", False)) and bool(trust_status.get("certified"))
+    entry_ctx = {"certified": certified, "trust_status": trust_status, "scan_source": scan_source,
+                 "account_ids": account_ids}
     dashboard_findings: List[Dict[str, Any]] = []
     receipts: List[Dict[str, Any]] = []
+    trust_records: List[Dict[str, Any]] = []
+    outcomes: List[Dict[str, Any]] = []
+    total = max(1, len(raw_findings))
+    _emit(on_progress, "remediate", 0.0, counts)
+    for i, raw in enumerate(raw_findings):
+        out = remediate_finding(raw, hooks)
+        receipts.append(out["receipt"])
+        trust_records.append(out["trust_record"])
+        dashboard_findings.append(finding_entry_from_outcome(raw, out, **entry_ctx))
+        outcomes.append(outcome_summary(out))
+        _emit(on_progress, "remediate", (i + 1) / total, counts)
+    _emit(on_progress, "remediate", 1.0, counts)
+    # the gate runs inside each finding's pipeline above; the stage is kept for the progress contract
     _emit(on_progress, "gate", 0.0, counts)
-    for i, st in enumerate(states):
-        raw = st["raw"]
-        fid = raw["finding_id"]
-        rule_id = raw["rule_id"]
-        sanitized = st["sanitized"]
-        patch_ir = st["patch_ir"]
-        tier_used = st["tier_used"]
-        generator_model = st["generator_model"]
-        rcpt_obj = st["rcpt"]
-
-        gate_passed = True
-        gate_outcome = "escalated" if tier_used == "T3" else "fixed"
-        gate_reasons: List[str] = []
-        if tier_used == "T3":
-            gate_status = "NOT_RUN"  # escalated before the gate (no candidate patch or airlock error)
-        elif not gate_can_run:
-            gate_status = "SKIPPED_NO_OPA"
-        else:
-            try:
-                verdict = gate_many([(sanitized, patch_ir)])[0]
-                gate_passed = bool(verdict.passed)
-                gate_outcome = verdict.outcome
-                gate_reasons = list(verdict.reasons)
-                gate_status = "PASSED" if gate_passed else "REJECTED"
-            except Exception as exc:
-                gate_passed = False
-                gate_outcome = "rejected"
-                gate_reasons = [f"gate_error: {type(exc).__name__}: {str(exc)[:200]}"]
-                gate_status = "REJECTED"
-
-        is_escalated = (gate_outcome == "escalated") or not gate_passed or tier_used == "T3"
-        if not gate_passed:
-            rej_reason = gate_reasons[0] if gate_reasons else f"OPA verification gate rejected candidate for {rule_id}"
-            tier_used = "T3"
-            generator_model = "human"
-            patch_ir = {
-                "finding_id": fid,
-                "resource_ref": sanitized.get("resource_ref", "RESOURCE_1"),
-                "ops": [
-                    {
-                        "op": "escalate",
-                        "reason": f"Verification Gate rejected candidate ({rej_reason}); escalated for human architect review.",
-                    }
-                ],
-                "rationale_ref": rule_id,
-            }
-        elif gate_outcome == "escalated" and tier_used != "T3":
-            tier_used = "T3"
-            generator_model = "human"
-
-        # Strict M2 Certification Guardrail (Phase 7 Handoff)
-        # While m2_status['certified'] is False, autonomy MUST stay OFF (never auto-apply).
-        auto_apply_status = "ESCALATED" if is_escalated else "NEEDS_APPROVAL"
-        status = "ESCALATED" if is_escalated else "NEEDS_REVIEW"
-        if st["airlock_error"]:
-            reason = f"airlock_error: {st['airlock_error']}"
-        elif is_escalated:
-            reason = gate_reasons[0] if gate_reasons else f"Escalated {rule_id} for human architect review."
-        elif gate_status == "SKIPPED_NO_OPA":
-            reason = (
-                "Verification gate skipped (OPA not found): this candidate patch was NOT verified. "
-                f"Autonomy OFF: awaiting M2 LTT certification ({m2_status.get('message')})"
-            )
-        else:
-            reason = f"Autonomy OFF: awaiting M2 LTT certification ({m2_status.get('message')})"
-
-        latency_ms = round((time.time() - st["t0"]) * 1000, 2)
-        rcpt_obj["tier_used"] = (
-            "T3 (Security Architect Review Queue)"
-            if tier_used == "T3"
-            else (f"T1 (Local Ollama {generator_model})" if tier_used == "T1" else "T0 (Deterministic Template)")
-        )
-        rcpt_obj["gate_status"] = gate_status
-        receipts.append(rcpt_obj)
-
-        attrs = raw.get("attributes") or {}
-        finding_entry = {
-            "finding_id": fid,
-            "rule_id": rule_id,
-            "rule_title": rule_id,
-            "title": f"Remediate {rule_id} on {raw.get('resource_name', raw.get('resource_id'))}",
-            "resource_id": sanitized.get("resource_ref", raw.get("resource_id", "RESOURCE_1")),
-            "resource_name": raw.get("resource_name", raw.get("resource_id")),
-            "resource_type": raw.get("resource_type", "AWSS3Bucket"),
-            "severity": "MEDIUM" if raw.get("is_warning") else ("CRITICAL" if "public" in rule_id or "admin" in rule_id or "rule6a" in rule_id else "HIGH"),
-            "status": status,
-            "auto_apply_status": auto_apply_status,
-            "m2_confidence": None,
-            "confidence": "n/a",
-            "threshold": 0.95,
-            "conformal_threshold": 0.95,
-            "certified": certified,
-            "reason": reason,
-            "escalated": is_escalated,
-            "tier_used": tier_used,
-            "generator_model": generator_model,
-            "latency_ms": latency_ms,
-            "cost": 2 if is_escalated else 1,
-            "source_file": raw.get("source_file"),
-            "hcl_before": raw.get("hcl_before"),
-            "patch_ir": patch_ir,
-            "privacy_receipt_id": rcpt_obj["receipt_id"],
-            "source": raw.get("source") or scan_source,
-            "account_id": raw.get("account_id") or (account_ids[0] if scan_source == "live" and len(account_ids) == 1 else None),
-            "region": raw.get("region") or (attrs.get("region") if isinstance(attrs, dict) else None),
-            "resource_address": raw.get("resource_address"),
-            "gate_status": gate_status,
-            "remediation_status": None,
-        }
-        if raw.get("plan_file"):
-            finding_entry["plan_file"] = raw.get("plan_file")
-        finding_entry["diff"] = render_hcl_diff(finding_entry)
-        dashboard_findings.append(finding_entry)
-        _emit(on_progress, "gate", (i + 1) / max(1, len(states)), counts)
     _emit(on_progress, "gate", 1.0, counts)
+    if context_out is not None:  # for re-remediating one finding later (POST /api/findings/{id}/remediate)
+        context_out.update(raw_findings={r["finding_id"]: r for r in raw_findings}, graph_ctx=graph_ctx,
+                           entry_ctx=entry_ctx)
 
     compliance = _build_compliance_summary(dashboard_findings, region=region)
     inventory = _build_inventory(resources, raw_findings, graph_meta)
@@ -1030,6 +1052,10 @@ def run_local_scan_pipeline(
         "interdiction": interdiction_payload,
         "graph": graph_payload,
         "receipts": receipts,
+        "trust_records": trust_records,
+        "remediation_outcomes": outcomes,
+        "trust_status": trust_status,
+        "breaker_state": trust_status.get("breaker_state"),
         "warnings": warnings,
         "inventory": inventory,
         "crown_jewel_source": graph_meta.get("crown_jewel_source", "fallback_all_buckets"),

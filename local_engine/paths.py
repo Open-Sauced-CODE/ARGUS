@@ -47,6 +47,9 @@ def find_opa_binary() -> Optional[str]:
         r"D:\opa\opa.exe" if os.name == "nt" else None,
         shutil.which("opa"),
     ]
+    # Source checkouts: the pinned, SHA-256-verified OPA that packaging/build_win.ps1 caches under build/opa/vX.Y.Z/
+    cached = sorted((bundle_root / "build" / "opa").glob("v*/" + ("opa.exe" if os.name == "nt" else "opa")), reverse=True)
+    candidates.extend(str(p) for p in cached)
     for cand in candidates:
         if not cand:
             continue
