@@ -183,7 +183,7 @@ def test_api_approvals_and_action(live_server):
     )
     assert status == HTTPStatus.OK
     assert res["success"] is True
-    assert res["finding"]["auto_apply_status"] == "APPLIED"
+    assert res["finding"]["auto_apply_status"] == "APPROVED"
 
     # Pending count should have decreased
     assert res["pending_count"] == initial_pending_count - 1
@@ -232,8 +232,9 @@ def test_live_pipeline_execution(live_server):
     assert status == HTTPStatus.OK
     live_f = next((f for f in findings if f["finding_id"] == "F-LIVE-12"), None)
     assert live_f is not None
-    assert live_f["auto_apply_status"] == "APPROVED"
-    assert live_f["status"] == "APPLIED"
+    # M2 is uncertified, so even a high-scoring fix waits for a human (no auto-apply).
+    assert live_f["auto_apply_status"] == "NEEDS_APPROVAL"
+    assert live_f["status"] == "NEEDS_REVIEW"
 
 
 def test_live_pipeline_admin_scenario(live_server):

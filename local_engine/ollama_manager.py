@@ -98,6 +98,7 @@ def normalize_model_ref(model_ref: str) -> str:
 
 def ensure_ollama_running(endpoint: str = DEFAULT_OLLAMA_URL, start_timeout: float = 8.0) -> Dict[str, Any]:
     """Ensure local Ollama daemon is reachable; start `ollama serve` detached if installed."""
+    invalidate_ollama_status_cache()
     status = check_ollama_status(endpoint=endpoint, timeout=1.5)
     if status.get("running"):
         return status
@@ -133,6 +134,33 @@ def ensure_ollama_running(endpoint: str = DEFAULT_OLLAMA_URL, start_timeout: flo
         if proc.poll() is not None:
             break
     return check_ollama_status(endpoint=endpoint, timeout=1.5)
+
+
+_STATUS_CACHE: Dict[str, Any] = {}
+_STATUS_CACHE_LOCK = threading.Lock()
+
+
+def invalidate_ollama_status_cache() -> None:
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.clear()
+
+
+def cached_ollama_status(endpoint: str = DEFAULT_OLLAMA_URL, max_age: float = 15.0) -> Dict[str, Any]:
+    """Status probe reused for `max_age` seconds.
+
+    On Windows a refused loopback connect only fails after the probe timeout (about 1.5 s), so
+    probing on every scan made each scan that much slower when Ollama is not running. Scans use
+    this cached form; health and setup pages keep calling check_ollama_status() directly.
+    """
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        hit = _STATUS_CACHE.get(endpoint)
+        if hit is not None and now - hit[0] < max_age:
+            return dict(hit[1])
+    status = check_ollama_status(endpoint=endpoint)
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE[endpoint] = (time.monotonic(), dict(status))
+    return status
 
 
 def check_ollama_status(endpoint: str = DEFAULT_OLLAMA_URL, timeout: float = 1.5) -> Dict[str, Any]:

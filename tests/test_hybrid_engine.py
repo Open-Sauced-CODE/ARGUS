@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.api_server import ArgusAppHandler, STATE, StateManager
+from backend.api_server import ArgusAppHandler, STATE, StateManager, get_session_token
 from local_engine.graph.inmemory_session import LocalCartographySession
 from local_engine.hcl_writer import build_audit_bundle_zip, export_finding_patch
 from local_engine.pipeline_orchestrator import run_local_scan_pipeline
@@ -98,9 +98,18 @@ resource "aws_db_instance" "main_pg" {
 """
 
 
-def _request_json(url: str, method: str = "GET", data: dict | None = None, headers: dict | None = None):
+def _request_json(
+    url: str,
+    method: str = "GET",
+    data: dict | None = None,
+    headers: dict | None = None,
+    with_token: bool = True,
+):
     req = urllib.request.Request(url, method=method)
     req.add_header("Content-Type", "application/json")
+    if with_token:
+        # local_agent requires the per-launch session token; cloud_showcase ignores it.
+        req.add_header("X-Argus-Token", get_session_token())
     if headers:
         for k, v in headers.items():
             req.add_header(k, v)
@@ -323,8 +332,9 @@ def test_cloud_showcase_endpoints_and_local_blocks(cloud_server):
 
     code, _, bench = _request_json(f"{cloud_server}/api/benchmarks")
     assert code == 200
-    assert bench["headline_metrics"]["oof_pass_at_1_pct"] == 94.48
-    assert bench["headline_metrics"]["clean_unseen_clusters"] == 150
+    expected_bench = json.loads((REPO_ROOT / "releases" / "benchmarks.json").read_text(encoding="utf-8"))
+    assert bench["headline_metrics"]["oof_pass_at_1_pct"] == expected_bench["headline_metrics"]["oof_pass_at_1_pct"]
+    assert bench["headline_metrics"]["clean_unseen_clusters"] == expected_bench["headline_metrics"]["clean_unseen_clusters"]
     assert bench["m2_ltt_governance"]["certified"] is False
 
     code, _, docs = _request_json(f"{cloud_server}/api/docs")
@@ -408,13 +418,105 @@ def test_local_agent_cors_pna_and_terraform_scan_and_export(local_server):
     assert Path(patch_res["patch_path"]).exists()
 
     # Export DPDP Audit ZIP
-    with urllib.request.urlopen(f"{base_url}/api/audit/export", timeout=10) as resp:
+    with urllib.request.urlopen(f"{base_url}/api/audit/export?argus_token={get_session_token()}", timeout=10) as resp:
         assert resp.status == 200
         assert "application/zip" in resp.headers.get("Content-Type", "")
         zbytes = resp.read()
     with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
         names = set(zf.namelist())
         assert {"audit_manifest.json", "findings.json", "compliance_dpdp.json", "privacy_receipts.json"} <= names
+
+
+def test_local_agent_requires_session_token_and_loopback_host(local_server):
+    base_url, tmp_path = local_server
+
+    # No token -> 401 on data and action routes
+    code, _, body = _request_json(f"{base_url}/api/findings", with_token=False)
+    assert code == 401 and body["code"] == "TOKEN_REQUIRED"
+    code, _, _ = _request_json(
+        f"{base_url}/api/scan/terraform", method="POST", data={"directory": str(tmp_path)}, with_token=False
+    )
+    assert code == 401
+    code, _, _ = _request_json(f"{base_url}/api/findings", headers={"X-Argus-Token": "wrong"}, with_token=False)
+    assert code == 401
+
+    # Health stays open (desktop single-instance probe); status is open but redacted
+    code, _, _ = _request_json(f"{base_url}/api/health", with_token=False)
+    assert code == 200
+    code, _, redacted = _request_json(f"{base_url}/api/local/status", with_token=False)
+    assert code == 200 and redacted["can_scan_local"] is True and redacted["auth_required"] is True
+    for secret_field in ("aws_profiles", "opa_path", "recent_scans", "exports_dir", "discovered_ggufs"):
+        assert secret_field not in redacted
+    code, _, full = _request_json(f"{base_url}/api/local/status")
+    assert code == 200 and "aws_profiles" in full
+
+    # DNS rebinding: a non-loopback Host header is refused even with a valid token
+    code, _, body = _request_json(f"{base_url}/api/findings", headers={"Host": "evil.example"})
+    assert code == 403 and body["code"] == "HOST_NOT_ALLOWED"
+
+
+def test_local_agent_cors_only_exposes_probes_to_the_portal(local_server):
+    base_url, _ = local_server
+
+    def preflight(path: str, origin: str):
+        req = urllib.request.Request(f"{base_url}{path}", method="OPTIONS")
+        req.add_header("Origin", origin)
+        req.add_header("Access-Control-Request-Method", "POST")
+        req.add_header("Access-Control-Request-Private-Network", "true")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.headers
+
+    # A random website gets no CORS grant for anything
+    hdrs = preflight("/api/scan/aws", "https://evil.example")
+    assert hdrs.get("Access-Control-Allow-Origin") is None
+    assert hdrs.get("Access-Control-Allow-Private-Network") is None
+    hdrs = preflight("/api/local/status", "https://evil.example")
+    assert hdrs.get("Access-Control-Allow-Origin") is None
+
+    # The public portal may probe status, but not call action routes
+    hdrs = preflight("/api/scan/aws", "http://13.201.224.53")
+    assert hdrs.get("Access-Control-Allow-Origin") is None
+    hdrs = preflight("/api/local/status", "http://13.201.224.53")
+    assert hdrs.get("Access-Control-Allow-Origin") == "http://13.201.224.53"
+    # Prefix tricks are not accepted
+    hdrs = preflight("/api/local/status", "http://13.201.224.53.evil.example")
+    assert hdrs.get("Access-Control-Allow-Origin") is None
+
+
+def test_local_agent_index_embeds_token_and_blocks_framing(local_server, monkeypatch, tmp_path):
+    import backend.api_server as srv_mod
+
+    base_url, _ = local_server
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!doctype html><html><head><title>t</title></head><body></body></html>", encoding="utf-8")
+    monkeypatch.setattr(srv_mod, "DIST_DIR", dist)
+
+    for path in ("/", "/approvals"):
+        with urllib.request.urlopen(f"{base_url}{path}", timeout=10) as resp:
+            page = resp.read().decode("utf-8")
+            assert f'<meta name="argus-token" content="{get_session_token()}">' in page
+            assert resp.headers.get("X-Frame-Options") == "DENY"
+            assert resp.headers.get("Cache-Control") == "no-store"
+
+
+def test_local_agent_rejects_local_git_urls_over_api(local_server, tmp_path):
+    base_url, _ = local_server
+    for url in (tmp_path.resolve().as_uri(), "http://127.0.0.1/repo.git"):
+        code, _, body = _request_json(f"{base_url}/api/scan/github", method="POST", data={"repoUrl": url})
+        assert code == 400
+        assert "https://" in body["error"]
+
+
+def test_cloud_showcase_pipeline_never_claims_auto_apply(cloud_server):
+    code, _, pipe = _request_json(f"{cloud_server}/api/pipeline/run", method="POST", data={"scenario": "public"})
+    assert code == 200 and pipe["success"] is True
+    code, _, findings = _request_json(f"{cloud_server}/api/findings")
+    assert code == 200
+    latest = findings[0]
+    assert latest["auto_apply_status"] in ("NEEDS_APPROVAL", "ESCALATED")
+    assert latest["m2_confidence"] is None
+    assert latest["confidence"] == "n/a"
 
 
 def test_cloud_showcase_works_with_zero_optional_deps(monkeypatch):
@@ -764,7 +866,7 @@ def test_list_aws_cli_profiles_never_returns_secrets(tmp_path):
     assert "ANOTHER_SECRET" not in serialized
 
 
-def test_clone_terraform_repo_validation_and_bare_git_scan(tmp_path, local_server):
+def test_clone_terraform_repo_validation_and_bare_git_scan(tmp_path, local_server, monkeypatch):
     import subprocess
     from local_engine.repo_manager import clone_terraform_repo, validate_git_url
 
@@ -800,11 +902,23 @@ def test_clone_terraform_repo_validation_and_bare_git_scan(tmp_path, local_serve
     assert cloned["tf_count"] >= 1
     assert Path(cloned["scan_dir"]).exists()
 
-    # Exercise /api/scan/github end-to-end against local_server
-    code, _, gh_res = _request_json(
+    # The API refuses local file:// repositories outright
+    code, _, _ = _request_json(
         f"{base_url}/api/scan/github",
         method="POST",
         data={"repoUrl": file_url, "subpath": "infra", "region": "ap-south-1"},
+    )
+    assert code == 400
+
+    # Exercise /api/scan/github end-to-end: an https URL, with the clone served from the local bare repo
+    import backend.api_server as srv_mod
+
+    real_clone = srv_mod.clone_terraform_repo
+    monkeypatch.setattr(srv_mod, "clone_terraform_repo", lambda _url, **kw: real_clone(file_url, **kw))
+    code, _, gh_res = _request_json(
+        f"{base_url}/api/scan/github",
+        method="POST",
+        data={"repoUrl": "https://github.com/acme/cloud-infra.git", "subpath": "infra", "region": "ap-south-1"},
     )
     assert code == 200
     assert gh_res["success"] is True

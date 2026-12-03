@@ -434,17 +434,87 @@ The persona is a founder-engineer at a fictional Mumbai health-tech startup. The
 
 This was found in the code audit. Not scheduled until Phase 6 closes, **except §12.0**.
 
-### 12.0 Do now (small, high-impact, no `ml/` changes)
-1. **Local-agent lockdown** (`backend/api_server.py`, `local_engine/desktop_main.py`, `local_engine/paths.py`, `local_engine/repo_manager.py`):
-   - per-launch token (`X-Argus-Token`; the browser receives it via the URL fragment `#t=`)
-   - Host allowlist
-   - no `*` CORS; `Allow-Private-Network` only on `/api/local/status`
-   - reject `file://` clone URLs
-2. **Showcase honesty:**
-   - remove the 0.98 auto-apply branch
-   - add the mock/live source pill
-   - stale 94.5% → value from `/api/benchmarks`
-3. **Build:** move `@rollup/rollup-win32-x64-msvc` to `optionalDependencies`.
+### 12.0 Do now (small, high-impact, no `ml/` changes): **implemented 2 Dec 2026, pending review**
+
+1. ✅ **Local-agent lockdown** (`backend/api_server.py`):
+   - **Session token.** A per-launch token (`ARGUS_SESSION_TOKEN` overrides it) is required on every `/api/*` route except `/api/health` and `/api/local/status`.
+     - The local agent embeds the token as `<meta name="argus-token">` in the `index.html` it serves. Other origins cannot read that page.
+     - The SPA sends it as `X-Argus-Token`. The audit ZIP download link passes it as `?argus_token=`.
+   - **Host allowlist.** Only loopback Host values are accepted, which blocks DNS rebinding. Extra hosts can be added with `ARGUS_ALLOWED_HOSTS`.
+   - **Strict CORS.**
+     - No `*`.
+     - Loopback dev origins are allowed, but still need the token.
+     - Portal origins (exact match, plus `ARGUS_PORTAL_ORIGINS`) may reach only the two probes.
+     - `Allow-Private-Network` is sent only on those probes.
+   - **Redacted status.** Without a token, `/api/local/status` returns a redacted payload: no AWS profiles, paths or scan history.
+   - **Framing blocked.** The local `index.html` is served with `X-Frame-Options: DENY`, `frame-ancestors 'none'` and `no-store`.
+   - **Local repo URLs rejected.** `/api/scan/github` rejects `file://` and `http://` repo URLs. Local folders go through the Terraform folder option.
+   - **Portal → local switch.** "Switch to local engine" on the public portal now **navigates to** `http://127.0.0.1:8742/` instead of calling it cross-origin (`dashboard/src/store/workspaceStore.ts`).
+   - **Tests.** New tests are in `tests/test_hybrid_engine.py` (token, Host, CORS, index token, git URL rejection).
+2. ✅ **Showcase honesty:**
+   - **0.98 auto-apply branch removed.** Every gate-passing candidate is `NEEDS_APPROVAL` in both modes until M2 `decide()` is wired.
+   - **New `DataSourcePill` in the header** shows one of:
+     - "Offline demo data": an API call failed and bundled mock JSON is shown; it names the endpoints.
+     - "Sample data · local engine".
+     - "Live scan · local engine".
+     - "Showcase · sample data".
+   - **Stale metrics fixed.** The stale 94.5% / 94.48% / "4-Fold" / "Folds 0–3" copy now reads from the benchmark data (`dashboard/src/lib/metrics.ts`).
+3. ✅ **Build:** `@rollup/rollup-win32-x64-msvc` moved to `optionalDependencies` (package.json + lockfile). `npm ci && npm run typecheck && npm run build` verified.
+
+**Follow-ups from 12.0 (status as of 2 Dec 2026):**
+- ✅ Seed findings (`F-auto-01..03` and the rest) in `backend/api_server.py` and `dashboard/src/mock/mockFindings.json` no longer claim auto-apply or carry M2 scores: `confidence: "n/a"`, `m2_confidence: null`, `certified: false`. The three "auto" ones are now "approved and applied by a human reviewer".
+- ✅ Approving a finding records `APPROVED` (a human decision), not `APPLIED`; ARGUS never deploys a change itself. A showcase approval made while the server is unreachable is returned with `demo: true`.
+- ✅ `test_cloud_showcase_endpoints_and_local_blocks` now compares against `releases/benchmarks.json` instead of hardcoded 94.48 / 150.
+- ⏳ `releases/manifest.json` and `mockReleases.json` model-pack notes still say "94.48% (4-Fold)". The Downloads page now labels that as the release note at publish time and shows the current figure next to it. Fix it in `packaging/update_manifest.py` at the next public release.
+- ⏳ `test_desktop_main_smoke_test_function` needs OPA on PATH or `OPA_BIN` (the packaged `ARGUS.exe` bundles it).
+
+### 12.0b Dashboard and desktop functional pass (2 Dec 2026, local only, not deployed)
+The "Pro SecOps dark" redesign was built and then **reverted at the team's request**: the dashboard keeps the original light UI (Newsreader + Hanken Grotesk). The redesign is kept in `git stash` ("dashboard redesign (Pro SecOps dark) - backup before revert to old UI"), so §12.1 is open again. Everything below was added **inside the existing UI**. The EC2 showcase was **not** updated.
+
+**Connect and scan (§3.2 Connect/Setup, §3.4, §7.2)**
+- ✅ Async scans: `POST /api/scan/{terraform|tfplan|github|aws}` with `async: true` returns `202 {scan_id}`. `GET /api/scan/{id}/status` reports the real stages (parse → graph → plan → gate → done), counts and warnings. A second scan while one runs gets `409 SCAN_IN_PROGRESS`. Also `GET /api/scans` and `POST /api/scan/rescan`.
+- ✅ The Connect modal shows real progress (no more fake "48 nodes / 112 edges"), and accepts a `plan.json` file, several regions and extra role/profile targets.
+- ✅ `scanners/tfplan_scanner.py` reads `terraform show -json` output. Sample: `testbeds/sample_tfplan/`.
+- ✅ AWS scanner: several accounts (profile or role + ExternalId per target), several regions, EC2 instances, instance profiles, Lambda roles and S3 lifecycle. Each scan is preceded by the `iam_guard` identity check.
+
+**Real data on every page (§3.2)**
+- ✅ Crown jewels come from tags (`DataClassification`, `argus:pii`, …) or from manual marks (Auto/Yes/No in the map's node panel, stored in SQLite, applied by a re-scan). Without either, every bucket is treated as sensitive and a warning says so.
+- ✅ Entry points come from real exposure: internet-facing security groups, EC2 instances with a public IP, Lambda function URLs without auth.
+- ✅ The Privacy Airlock fails closed. The OPA gate result is shown as PASSED / REJECTED / SKIPPED_NO_OPA / NOT_RUN instead of being assumed.
+- ✅ Header pill shows "Live scan · <source>" vs demo data. The Overview banner shows the real last-scan source, time, accounts and regions (no demo tenant text in local mode).
+- ✅ The Plan and Overview headlines are honest when no fix lowers the modelled likelihood. If an attack path runs through an **AWS-managed policy** (for example `AdministratorAccess` on a Lambda role), the MILP cannot cut it, because `prioritize/` treats managed statements as non-actionable. The plan now names the policy and the principal to detach it from, and adds a scan warning.
+- ✅ New **Inventory** page (`/inventory`): resources by account, region, type and source (IaC/live), with entry/crown flags and findings count.
+- ✅ New **Setup & Health** page (`/setup`, `GET /api/local/doctor`): engine, OPA, Ollama/model, M2 autonomy, connected source, AWS identity safety and disk space, plus the scanner-role helper.
+- ✅ Compliance % is recomputed after fixes; a re-scan moves fixed findings to a **Verified** tab.
+
+**Fixes (§3.2 Approvals, Part 5 step 6)**
+- ✅ `local_engine/remediation.py` builds a **real unified diff** against the user's `.tf` files, checked with `git apply --check`.
+  - **Export patch:** writes the `.patch` file.
+  - **Open PR:** creates branch `argus/fix-<id>` with git plumbing (the user's working tree and branch are never touched), pushes with the user's own git credentials, and opens a PR with `gh` if it is installed and logged in.
+  - **AWS CLI fix:** for live-only (ClickOps) findings, shows the equivalent command for a human to run.
+  - Nothing is ever auto-applied.
+- ⏳ `cis.iam_no_full_admin` (wildcard IAM statements) has no automatic patch by design: a human must scope the policy.
+
+**Scanner role (§2, Part 6)**
+- ✅ `deploy/aws/argus-scanner-role.yaml` (SecurityAudit + ViewOnlyAccess + explicit data-plane Deny, ExternalId, 1 h sessions), `argus-scanner-stackset.yaml` for Organizations, and `argus-readonly-permission-set.md` for IAM Identity Center. The ExternalId is generated per install (`local_engine/paths.py`). The files are bundled in the desktop app; `GET /api/local/scanner-role` returns the deploy commands.
+- ⏳ No one-click "Launch Stack" URL yet. That needs the template in a public bucket (§9).
+
+**Desktop build**
+- ✅ `packaging/build_win.ps1` and `argus.spec`: no hardcoded `D:\opa`. OPA comes from `-OpaBin`, `OPA_BIN`, PATH, or a pinned, SHA-256-checked download. Default builds go to `dist\local-release\` and never touch `releases\`. `deploy/aws` is bundled.
+
+**Verified (2 Dec 2026)**
+- ✅ pytest (`tests`, `risk/tests`, `privacy/tests`, `prioritize/tests`, contracts): all pass except `prioritize/tests/test_hygiene.py::test_allowed_paths_only_changed`, which fails whenever there are uncommitted changes outside `prioritize/`. `tools/check_frozen.py` OK. Dashboard typecheck and build are clean.
+- ✅ The packaged `ARGUS.exe`:
+  - `--smoke-test` passes 6/6 with the bundled OPA.
+  - A 34-check end-to-end run passes: lockdown, async scan, 409, stages, inventory, export patch + `git apply`, PR branch push to a bare remote, approve, re-scan verify, compliance recompute, marks, `plan.json`, bad AWS profile.
+  - A headless browser pass over all 13 routes shows 0 console errors and 0 failed API calls.
+
+**Still open**
+- ⏳ A real AWS scan against the multi-account testbed (§10) has not been run. The AWS path is covered by botocore Stubber tests only.
+- ⏳ The `gh` PR path is untested here: `gh` is not installed. The git branch push is tested.
+- ⏳ EC2 and Lambda appear in Inventory, and their roles become entry points. They are **not** graph nodes, because the frozen Cypher graph has no node types for them.
+- ⏳ The scan job registry is in memory: a restart forgets running jobs (finished scans are in SQLite).
+- ⏳ From 12.2: ESLint + Vitest, splitting the `api/index.ts` fallbacks, `Placeholders.tsx`. Also `Dockerfile.agent`, `pyproject` + CLI, portal Terraform and `release.yml` (Part 4).
 
 ### 12.1 Later: visual system ("Pro SecOps dark")
 - CSS-variable tokens with dark as default and light as an option. Starting palette:

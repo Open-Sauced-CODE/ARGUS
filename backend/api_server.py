@@ -10,18 +10,25 @@ Provides live REST API endpoints for the ARGUS Web Dashboard, connecting:
 
 from __future__ import annotations
 
+import calendar
 import copy
+import hmac
+import html
+import inspect
 import json
 import os
+import secrets
+import shutil
 import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
 
 # Ensure root ARGUS repo (or PyInstaller _MEIPASS) is on sys.path
 _MEIPASS = getattr(sys, "_MEIPASS", None)
@@ -33,6 +40,57 @@ if str(REPO_ROOT) not in sys.path:
 def get_runtime_mode() -> str:
     mode = os.getenv("ARGUS_RUNTIME_MODE", "cloud_showcase").strip().lower()
     return "local_agent" if mode == "local_agent" else "cloud_showcase"
+
+
+# -----------------------------------------------------------------------------
+# LOCAL AGENT ACCESS CONTROL
+# -----------------------------------------------------------------------------
+# In local_agent mode the server holds the user's scan results and can drive AWS
+# scans, git clones and native dialogs. Browsers let any website send requests to
+# 127.0.0.1, so every /api/* call (except the two probes below) must carry a
+# per-launch session token, and the Host header must be a loopback name (blocks
+# DNS rebinding). The token is only handed out inside the index.html this server
+# serves to loopback hosts; other origins cannot read that page.
+
+_SESSION_TOKEN = os.environ.get("ARGUS_SESSION_TOKEN", "").strip() or secrets.token_urlsafe(32)
+
+# Reachable without a token. /api/local/status returns a reduced payload when unauthenticated.
+TOKEN_EXEMPT_API_PATHS = frozenset({"/api/health", "/api/local/status"})
+
+# POST bodies above this size are not read for requests without a valid session token.
+_MAX_UNAUTHENTICATED_BODY = 1 << 20
+
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+# Public ARGUS portal origins allowed to probe a running local agent (status only).
+_DEFAULT_PORTAL_ORIGINS = (
+    "http://13.201.224.53",
+    "http://ec2-13-201-224-53.ap-south-1.compute.amazonaws.com",
+)
+
+
+def get_session_token() -> str:
+    """Per-process local-agent session token (or ARGUS_SESSION_TOKEN when set)."""
+    return _SESSION_TOKEN
+
+
+def _portal_origins() -> tuple:
+    extra = os.environ.get("ARGUS_PORTAL_ORIGINS", "")
+    configured = tuple(o.strip().rstrip("/") for o in extra.split(",") if o.strip())
+    return configured + _DEFAULT_PORTAL_ORIGINS
+
+
+def _allowed_local_hostnames() -> frozenset:
+    extra = os.environ.get("ARGUS_ALLOWED_HOSTS", "")
+    return _LOOPBACK_HOSTNAMES | {h.strip().lower() for h in extra.split(",") if h.strip()}
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_HOSTNAMES
 
 
 # Import real ARGUS engines with safe fallbacks (zero mandatory pip deps in cloud_showcase mode)
@@ -109,6 +167,27 @@ except Exception:
     IamGuardBlockedError = PermissionError
     scan_aws_account = None
     run_local_scan_pipeline = None
+
+# Newer local-engine helpers. Each is optional so the API keeps working (with a clear
+# "unavailable" error) in builds that predate them.
+try:
+    from local_engine.scanners.tfplan_scanner import scan_terraform_plan
+except Exception:
+    scan_terraform_plan = None
+
+try:
+    from local_engine.remediation import aws_cli_fix, export_patch_file, open_pull_request
+except Exception:
+    aws_cli_fix = None
+    export_patch_file = None
+    open_pull_request = None
+
+try:
+    from local_engine.paths import get_data_dir, get_deploy_dir, get_or_create_external_id
+except Exception:
+    get_data_dir = None
+    get_deploy_dir = None
+    get_or_create_external_id = None
 
 BUILTIN_SCENARIOS = {
     "encryption": {
@@ -412,12 +491,12 @@ INITIAL_FINDINGS = [
         "severity": "CRITICAL",
         "status": "NEEDS_REVIEW",
         "auto_apply_status": "NEEDS_APPROVAL",
-        "m2_confidence": 0.87,
-        "confidence": 0.87,
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
         "certified": False,
-        "reason": "Below the 95% auto-apply threshold. Citizen health records require human verification.",
+        "reason": "Human approval required. Citizen health records require human verification.",
         "escalated": False,
         "tier_used": "T1",
         "generator_model": "argus-m1-sft",
@@ -451,12 +530,12 @@ INITIAL_FINDINGS = [
         "severity": "HIGH",
         "status": "NEEDS_REVIEW",
         "auto_apply_status": "NEEDS_APPROVAL",
-        "m2_confidence": 0.91,
-        "confidence": 0.91,
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
         "certified": False,
-        "reason": "Below the 95% auto-apply threshold",
+        "reason": "Human approval required (autonomy is off until M2 is calibrated).",
         "escalated": False,
         "tier_used": "T0",
         "generator_model": "deterministic_template",
@@ -486,8 +565,8 @@ INITIAL_FINDINGS = [
         "severity": "CRITICAL",
         "status": "NEEDS_REVIEW",
         "auto_apply_status": "NEEDS_APPROVAL",
-        "m2_confidence": 0.89,
-        "confidence": 0.89,
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
         "certified": False,
@@ -522,7 +601,7 @@ INITIAL_FINDINGS = [
         "severity": "CRITICAL",
         "status": "ESCALATED",
         "auto_apply_status": "ESCALATED",
-        "m2_confidence": "n/a",
+        "m2_confidence": None,
         "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
@@ -558,12 +637,12 @@ INITIAL_FINDINGS = [
         "severity": "HIGH",
         "status": "NEEDS_REVIEW",
         "auto_apply_status": "NEEDS_APPROVAL",
-        "m2_confidence": 0.92,
-        "confidence": 0.92,
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
         "certified": False,
-        "reason": "Below 95% threshold. S3 Data Events impact AWS operational cost.",
+        "reason": "Human approval required. S3 Data Events impact AWS operational cost.",
         "escalated": False,
         "tier_used": "T1",
         "generator_model": "argus-m1-sft",
@@ -593,12 +672,12 @@ INITIAL_FINDINGS = [
         "severity": "MEDIUM",
         "status": "NEEDS_REVIEW",
         "auto_apply_status": "NEEDS_APPROVAL",
-        "m2_confidence": 0.93,
-        "confidence": 0.93,
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
         "certified": False,
-        "reason": "Below 95% threshold. Requires confirmation of statutory retention period.",
+        "reason": "Human approval required. Requires confirmation of statutory retention period.",
         "escalated": False,
         "tier_used": "T0",
         "generator_model": "deterministic_template",
@@ -628,8 +707,8 @@ INITIAL_FINDINGS = [
         "severity": "HIGH",
         "status": "NEEDS_REVIEW",
         "auto_apply_status": "NEEDS_APPROVAL",
-        "m2_confidence": 0.88,
-        "confidence": 0.88,
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
         "certified": False,
@@ -663,12 +742,12 @@ INITIAL_FINDINGS = [
         "severity": "CRITICAL",
         "status": "NEEDS_REVIEW",
         "auto_apply_status": "NEEDS_APPROVAL",
-        "m2_confidence": 0.94,
-        "confidence": 0.94,
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
         "certified": False,
-        "reason": "Boundary value: 94% is right under the 95% certified threshold.",
+        "reason": "Human approval required. Policy change affects production access.",
         "escalated": False,
         "tier_used": "T1",
         "generator_model": "argus-m1-sft",
@@ -699,7 +778,7 @@ INITIAL_FINDINGS = [
         "severity": "HIGH",
         "status": "ESCALATED",
         "auto_apply_status": "ESCALATED",
-        "m2_confidence": "n/a",
+        "m2_confidence": None,
         "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
@@ -724,7 +803,8 @@ INITIAL_FINDINGS = [
         },
         "privacy_receipt_id": "rcpt-F-7744ee55"
     },
-    # The 3 findings already applied automatically because confidence was >= 0.95
+    # 3 seed findings a human reviewer approved and applied. M2 (the confidence model) is not
+    # calibrated yet, so nothing in ARGUS is auto-applied and these carry no M2 score.
     {
         "finding_id": "F-auto-01",
         "rule_id": "dpdp.rule6_public_exposure",
@@ -734,13 +814,13 @@ INITIAL_FINDINGS = [
         "resource_type": "AWSS3Bucket",
         "severity": "HIGH",
         "status": "APPLIED",
-        "auto_apply_status": "APPROVED",
-        "m2_confidence": 0.98,
-        "confidence": 0.98,
+        "auto_apply_status": "APPLIED",
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
-        "certified": True,
-        "reason": "Exceeded 95% threshold (0.98). Auto-applied via Tier 0 template.",
+        "certified": False,
+        "reason": "Approved and applied by a human reviewer (Tier 0 template). M2 confidence pending calibration.", "approved_by": "human_reviewer",
         "escalated": False,
         "tier_used": "T0",
         "generator_model": "deterministic_template",
@@ -767,13 +847,13 @@ INITIAL_FINDINGS = [
         "resource_type": "AWSS3BucketPolicy",
         "severity": "MEDIUM",
         "status": "APPLIED",
-        "auto_apply_status": "APPROVED",
-        "m2_confidence": 0.99,
-        "confidence": 0.99,
+        "auto_apply_status": "APPLIED",
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
-        "certified": True,
-        "reason": "Exceeded 95% threshold (0.99). Safe non-destructive TLS policy.",
+        "certified": False,
+        "reason": "Approved and applied by a human reviewer. Non-destructive TLS policy. M2 confidence pending calibration.", "approved_by": "human_reviewer",
         "escalated": False,
         "tier_used": "T0",
         "generator_model": "deterministic_template",
@@ -800,13 +880,13 @@ INITIAL_FINDINGS = [
         "resource_type": "AWSCloudTrail",
         "severity": "LOW",
         "status": "APPLIED",
-        "auto_apply_status": "APPROVED",
-        "m2_confidence": 0.97,
-        "confidence": 0.97,
+        "auto_apply_status": "APPLIED",
+        "m2_confidence": None,
+        "confidence": "n/a",
         "threshold": 0.95,
         "conformal_threshold": 0.95,
-        "certified": True,
-        "reason": "Exceeded 95% threshold (0.97). Zero-risk audit enhancement.",
+        "certified": False,
+        "reason": "Approved and applied by a human reviewer. Audit-only change. M2 confidence pending calibration.", "approved_by": "human_reviewer",
         "escalated": False,
         "tier_used": "T0",
         "generator_model": "deterministic_template",
@@ -1193,9 +1273,94 @@ INITIAL_RECEIPTS = [
 # IN-MEMORY STATE MANAGER
 # -----------------------------------------------------------------------------
 
+_HUMAN_DECISION_STATES = ("APPROVED", "APPLIED")
+_REMEDIATED_STATUSES = ("PATCH_EXPORTED", "PR_OPENED")
+
+
+def _finding_match_keys(finding: Dict[str, Any]) -> List[Tuple[str, str, str]]:
+    """Keys used to recognise "the same finding" across two scans (rule + resource)."""
+    rule = str(finding.get("rule_id") or "")
+    keys: List[Tuple[str, str, str]] = []
+    addr = finding.get("resource_address")
+    if addr:
+        keys.append(("addr", rule, str(addr)))
+    name = finding.get("resource_name") or finding.get("resource_id")
+    if name:
+        keys.append(("name", rule, str(name)))
+    return keys
+
+
+def carry_over_findings(
+    prev_findings: List[Dict[str, Any]],
+    prev_verified: List[Dict[str, Any]],
+    new_findings: List[Dict[str, Any]],
+    *,
+    scan_id: str,
+    verified_at: str,
+) -> Dict[str, Any]:
+    """Merge human decisions from the previous scan into a re-scan (mutates new_findings).
+
+    - A finding that still exists keeps its human decision (APPROVED / APPLIED) and its
+      remediation_status (PATCH_EXPORTED / PR_OPENED).
+    - A finding that was APPROVED / PATCH_EXPORTED / PR_OPENED and is gone from the new scan
+      is recorded as remediation_status VERIFIED.
+    - Earlier VERIFIED entries are kept unless the finding came back (regression).
+    """
+    index: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for nf in new_findings:
+        for k in _finding_match_keys(nf):
+            index.setdefault(k, nf)
+
+    carried = 0
+    verified: List[Dict[str, Any]] = []
+    seen: set = set()
+    for pf in prev_findings:
+        if pf.get("demo_scenario"):
+            continue  # pipeline-demo findings are not part of any scanned source
+        human = pf.get("auto_apply_status") in _HUMAN_DECISION_STATES
+        remediated = pf.get("remediation_status") in _REMEDIATED_STATUSES
+        acted = human or remediated
+        keys = _finding_match_keys(pf)
+        match = next((index[k] for k in keys if k in index), None)
+        if match is not None:
+            if human:
+                match["auto_apply_status"] = pf["auto_apply_status"]
+                match["status"] = pf.get("status") or pf["auto_apply_status"]
+            if pf.get("remediation_status") and pf.get("remediation_status") != "VERIFIED":
+                match["remediation_status"] = pf["remediation_status"]
+                if pf.get("remediation"):
+                    match["remediation"] = copy.deepcopy(pf["remediation"])
+            if acted:
+                carried += 1
+        elif acted and not any(k in seen for k in keys):
+            v = copy.deepcopy(pf)
+            v["previous_remediation_status"] = pf.get("remediation_status")
+            v["remediation_status"] = "VERIFIED"
+            v["verified_at"] = verified_at
+            v["verified_by_scan_id"] = scan_id
+            verified.append(v)
+            seen.update(keys)
+    newly_verified = len(verified)
+    for old in prev_verified or []:
+        keys = _finding_match_keys(old)
+        if any(k in index for k in keys) or any(k in seen for k in keys):
+            continue
+        verified.append(old)
+        seen.update(keys)
+    return {"carried_over": carried, "newly_verified": newly_verified, "verified": verified}
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 class StateManager:
     def __init__(self, persist_store: Optional[Any] = None):
         self._lock = threading.RLock()
+        self._mem_marks: Dict[str, Dict[str, Optional[bool]]] = {}
+        self._mem_scan_params: Optional[Dict[str, Any]] = None
+        self.last_iam_guard: Optional[Dict[str, Any]] = None
+        self._init_scan_meta()
         self.store = persist_store
         if self.store is None and get_runtime_mode() == "local_agent" and LOCAL_ENGINE_AVAILABLE and LocalStateStore:
             try:
@@ -1214,9 +1379,42 @@ class StateManager:
                 self.scanned_time = saved.get("scanned_time", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
                 self.tenant = saved.get("tenant", {})
                 self.source_mode = saved.get("source_mode", "demo_seed")
+                self.inventory = list(saved.get("inventory") or [])
+                self.scan_warnings = list(saved.get("scan_warnings") or [])
+                self.account_ids = list(saved.get("account_ids") or [])
+                self.regions = list(saved.get("regions") or [])
+                self.crown_jewel_source = saved.get("crown_jewel_source")
+                self.verified_findings = list(saved.get("verified_findings") or [])
+                self.last_iam_guard = saved.get("last_iam_guard")
+                self.scan_key = saved.get("scan_key")
+                self.last_scan = saved.get("last_scan") or self._derive_last_scan()
                 self.recalculate()
                 return
         self.reset()
+
+    def _init_scan_meta(self) -> None:
+        """Fields that describe the last real scan (empty while showing sample data)."""
+        self.inventory: List[Dict[str, Any]] = []
+        self.scan_warnings: List[str] = []
+        self.account_ids: List[str] = []
+        self.regions: List[str] = []
+        self.crown_jewel_source: Optional[str] = None
+        self.verified_findings: List[Dict[str, Any]] = []
+        self.last_scan: Optional[Dict[str, Any]] = None
+        self.scan_key: Optional[str] = None
+
+    def _derive_last_scan(self) -> Optional[Dict[str, Any]]:
+        """Older saved workspaces have no last_scan block; rebuild it from the scan fields."""
+        if getattr(self, "source_mode", "demo_seed") in ("demo_seed", None, ""):
+            return None
+        return {
+            "scan_id": self.scan_id,
+            "scanned_at": self.scanned_time,
+            "source_type": self.source_mode,
+            "target": "",
+            "account_ids": list(self.account_ids),
+            "regions": list(self.regions or [self.tenant.get("region", "ap-south-1")]),
+        }
 
     def _persist(self):
         with self._lock:
@@ -1233,14 +1431,136 @@ class StateManager:
                             "scanned_time": self.scanned_time,
                             "tenant": self.tenant,
                             "source_mode": getattr(self, "source_mode", "demo_seed"),
+                            "inventory": self.inventory,
+                            "scan_warnings": self.scan_warnings,
+                            "account_ids": self.account_ids,
+                            "regions": self.regions,
+                            "crown_jewel_source": self.crown_jewel_source,
+                            "verified_findings": self.verified_findings,
+                            "last_scan": self.last_scan,
+                            "last_iam_guard": self.last_iam_guard,
+                            "scan_key": self.scan_key,
                         },
                         source_mode=getattr(self, "source_mode", "demo_seed"),
                     )
                 except Exception:
                     pass
 
+    # ------------------------------------------------------------------ data source
+    def has_live_scan(self) -> bool:
+        return self.last_scan is not None and getattr(self, "source_mode", "demo_seed") != "demo_seed"
+
+    def data_source(self) -> str:
+        if get_runtime_mode() != "local_agent":
+            return "showcase"
+        return "live_scan" if self.has_live_scan() else "sample"
+
+    def last_scan_info(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self.last_scan) if self.has_live_scan() else None
+
+    # ------------------------------------------------------------------ marks & scan params
+    def get_marks(self) -> Dict[str, Dict[str, Optional[bool]]]:
+        if self.store is not None and hasattr(self.store, "get_node_marks"):
+            try:
+                return self.store.get_node_marks()
+            except Exception:
+                pass
+        with self._lock:
+            return copy.deepcopy(self._mem_marks)
+
+    def set_mark(self, node_id: str, crown_jewel: Optional[bool], entry: Optional[bool]) -> Dict[str, Dict[str, Optional[bool]]]:
+        stored = False
+        if self.store is not None and hasattr(self.store, "set_node_mark"):
+            try:
+                self.store.set_node_mark(node_id, crown_jewel, entry)
+                stored = True
+            except Exception:
+                stored = False
+        if not stored:
+            with self._lock:
+                if crown_jewel is None and entry is None:
+                    self._mem_marks.pop(node_id, None)
+                else:
+                    self._mem_marks[node_id] = {"crown_jewel": crown_jewel, "entry": entry}
+        # Reflect the override on the current graph straight away; the re-scan recomputes paths.
+        with self._lock:
+            for node in self.graph.get("nodes", []):
+                if node.get("id") == node_id:
+                    if crown_jewel is not None:
+                        node["isCrownJewel"] = bool(crown_jewel)
+                    if entry is not None:
+                        node["isEntry"] = bool(entry)
+                    node["userMarks"] = {"crown_jewel": crown_jewel, "entry": entry}
+            self._persist()
+        return self.get_marks()
+
+    def save_scan_params(self, kind: str, params: Dict[str, Any]) -> None:
+        if self.store is not None and hasattr(self.store, "save_scan_params"):
+            try:
+                self.store.save_scan_params(kind, params)
+                return
+            except Exception:
+                pass
+        with self._lock:
+            self._mem_scan_params = {"kind": kind, "params": copy.deepcopy(params), "saved_at": _now_iso()}
+
+    def load_scan_params(self) -> Optional[Dict[str, Any]]:
+        if self.store is not None and hasattr(self.store, "load_scan_params"):
+            try:
+                saved = self.store.load_scan_params()
+                if saved:
+                    return saved
+            except Exception:
+                pass
+        with self._lock:
+            return copy.deepcopy(self._mem_scan_params)
+
+    def record_iam_guard(self, result: Dict[str, Any]) -> None:
+        with self._lock:
+            self.last_iam_guard = dict(result, checked_at=_now_iso())
+            self._persist()
+
+    # ------------------------------------------------------------------ findings helpers
+    def _normalize_findings(self) -> None:
+        for f in self.findings:
+            if isinstance(f, dict):
+                f.setdefault("remediation_status", None)
+
+    def findings_snapshot(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            self._normalize_findings()
+            return copy.deepcopy(self.findings)
+
+    def verified_snapshot(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self.verified_findings)
+
+    def get_finding(self, finding_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            self._normalize_findings()
+            found = next((f for f in self.findings if f.get("finding_id") == finding_id), None)
+            return copy.deepcopy(found) if found else None
+
+    def set_remediation_status(
+        self, finding_id: str, status: str, detail: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            target = next((f for f in self.findings if f.get("finding_id") == finding_id), None)
+            if target is None:
+                return None
+            target["remediation_status"] = status
+            rem = dict(target.get("remediation") or {})
+            rem.update({k: v for k, v in (detail or {}).items()})
+            rem["updated_at"] = _now_iso()
+            target["remediation"] = rem
+            self.recalculate()
+            self._persist()
+            return copy.deepcopy(target)
+
     def reset(self):
         with self._lock:
+            self._init_scan_meta()
             self.findings = copy.deepcopy(INITIAL_FINDINGS)
             self.compliance = copy.deepcopy(INITIAL_COMPLIANCE)
             self.interdiction = copy.deepcopy(INITIAL_INTERDICTION)
@@ -1278,22 +1598,71 @@ class StateManager:
             self.recalculate()
             self._persist()
 
-    def apply_scan_payload(self, payload: Dict[str, Any], org_name: Optional[str] = None, region: str = "ap-south-1"):
+    def apply_scan_payload(
+        self,
+        payload: Dict[str, Any],
+        org_name: Optional[str] = None,
+        region: str = "ap-south-1",
+        *,
+        carry_over: bool = False,
+        scan_key: Optional[str] = None,
+        rescan_of: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Replace the workspace with a pipeline result.
+
+        carry_over=True (re-scan of the same source) keeps human decisions on findings that
+        still exist and records fixed ones as VERIFIED. Returns carry-over statistics.
+        """
         with self._lock:
-            self.findings = copy.deepcopy(payload.get("findings", []))
+            new_findings = copy.deepcopy(payload.get("findings", []))
+            for f in new_findings:
+                if isinstance(f, dict):
+                    f.setdefault("remediation_status", None)
+            new_scan_id = payload.get("scan_id", f"scan-local-{int(time.time())}")
+            stats: Dict[str, Any] = {"carried_over": 0, "newly_verified": 0}
+            if carry_over and self.has_live_scan():
+                self._normalize_findings()
+                merged = carry_over_findings(
+                    self.findings,
+                    self.verified_findings,
+                    new_findings,
+                    scan_id=new_scan_id,
+                    verified_at=_now_iso(),
+                )
+                self.verified_findings = merged["verified"]
+                stats = {"carried_over": merged["carried_over"], "newly_verified": merged["newly_verified"]}
+            else:
+                self.verified_findings = []
+            self.findings = new_findings
             self.compliance = copy.deepcopy(payload.get("compliance", []))
             self.interdiction = copy.deepcopy(payload.get("interdiction", INITIAL_INTERDICTION))
             self.graph = copy.deepcopy(payload.get("graph", {"nodes": [], "edges": []}))
             self.receipts = copy.deepcopy(payload.get("receipts", []))
-            self.scan_id = payload.get("scan_id", f"scan-local-{int(time.time())}")
+            self.scan_id = new_scan_id
             self.scanned_time = payload.get("scanned_time", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             self.source_mode = payload.get("source_type", "local_scan")
+            self.inventory = copy.deepcopy(payload.get("inventory") or [])
+            self.scan_warnings = list(payload.get("warnings") or [])
+            self.account_ids = [str(a) for a in (payload.get("account_ids") or ([payload["account_id"]] if payload.get("account_id") else [])) if a]
+            self.regions = [str(r) for r in (payload.get("regions") or [region]) if r]
+            self.crown_jewel_source = payload.get("crown_jewel_source")
+            self.scan_key = scan_key
+            self.last_scan = {
+                "scan_id": self.scan_id,
+                "scanned_at": self.scanned_time,
+                "source_type": self.source_mode,
+                "target": str(payload.get("target", "")),
+                "account_ids": list(self.account_ids),
+                "regions": list(self.regions),
+            }
+            stats["verified_count"] = len(self.verified_findings)
             nodes_n = len(self.graph.get("nodes", []))
             edges_n = len(self.graph.get("edges", []))
-            acct = payload.get("account_id") or ("local-tf" if self.source_mode == "terraform" else self.tenant.get("aws_account_id", "local"))
+            is_iac = self.source_mode in ("terraform", "tfplan")
+            acct = payload.get("account_id") or ("local-tf" if is_iac else self.tenant.get("aws_account_id", "local"))
             role_display = (
-                "Local Terraform HCL Scanner (0-egress)"
-                if self.source_mode == "terraform"
+                ("Local Terraform plan scanner (0-egress)" if self.source_mode == "tfplan" else "Local Terraform HCL Scanner (0-egress)")
+                if is_iac
                 else (payload.get("identity") or self.tenant.get("iam_role_arn", ""))
             )
             self.tenant.update(
@@ -1320,16 +1689,34 @@ class StateManager:
             self._persist()
             if self.store is not None:
                 try:
-                    self.store.record_scan(
-                        self.scan_id,
-                        self.source_mode,
-                        str(payload.get("target", "")),
-                        len(self.findings),
-                        nodes_n,
-                        edges_n,
-                    )
+                    try:
+                        self.store.record_scan(
+                            self.scan_id,
+                            self.source_mode,
+                            str(payload.get("target", "")),
+                            len(self.findings),
+                            nodes_n,
+                            edges_n,
+                            state="done",
+                            account_ids=self.account_ids,
+                            regions=self.regions,
+                            warnings_count=len(self.scan_warnings),
+                            resources_count=len(self.inventory),
+                            rescan_of=rescan_of,
+                        )
+                    except TypeError:
+                        # Older store without the extended history columns.
+                        self.store.record_scan(
+                            self.scan_id,
+                            self.source_mode,
+                            str(payload.get("target", "")),
+                            len(self.findings),
+                            nodes_n,
+                            edges_n,
+                        )
                 except Exception:
                     pass
+            return stats
 
     def connect_tenant(self, data: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1372,6 +1759,7 @@ class StateManager:
 
     def recalculate(self):
         with self._lock:
+            self._normalize_findings()
             # Update compliance failing counts based on current findings status
             for rule in self.compliance:
                 if rule.get("is_visibility_flag"):
@@ -1399,8 +1787,9 @@ class StateManager:
             target = None
             for f in self.findings:
                 if f["finding_id"] == finding_id:
-                    f["auto_apply_status"] = "APPLIED"
-                    f["status"] = "APPLIED"
+                    # Approval records a human decision; ARGUS never deploys the change itself.
+                    f["auto_apply_status"] = "APPROVED"
+                    f["status"] = "APPROVED"
                     target = f
                     break
             if target:
@@ -1414,7 +1803,7 @@ class StateManager:
                         "rule_id": target.get("rule_id", "dpdp.remediation"),
                         "projected_fields": {
                             "resource_ref": target.get("resource_id", "RESOURCE_1"),
-                            "status": "APPLIED_ON_DEVICE"
+                            "status": "APPROVED_BY_REVIEWER"
                         },
                         "tokens": {
                             "ACTION": "Remediation verified by OPA Rego gate",
@@ -1446,11 +1835,29 @@ class StateManager:
             inter_data = _slice_interdiction_for_budget(self.interdiction, budget)
 
             total_reduction = inter_data["baseline_likelihood"] - inter_data["residual_likelihood"]
-            headline = f"{word} fixes remove most of your exposure." if budget > 1 else "One fix removes most of your exposure."
+            n_selected = len(inter_data.get("selected_fixes") or inter_data.get("selected_findings") or [])
+            if 0 < n_selected < budget:
+                word = num_words[n_selected]
+            headline = f"{word} fixes remove most of your exposure." if budget > 1 and n_selected != 1 else "One fix removes most of your exposure."
 
             base_pct = round(inter_data["baseline_likelihood"] * 100)
             res_pct = round(inter_data["residual_likelihood"] * 100)
             subline = f"Modelled attack likelihood drops from {base_pct}% to {res_pct}%."
+            if self.findings and total_reduction <= 1e-6:
+                managed = (self.interdiction or {}).get("non_actionable") or []
+                if base_pct <= 0:
+                    headline = "No modelled attack path reaches a crown jewel."
+                    subline = "Modelled attack likelihood is 0%. Findings below are still worth fixing."
+                else:
+                    headline = "No fix in the plan lowers this exposure yet."
+                    if managed:
+                        m = managed[0]
+                        subline = (
+                            f"Modelled attack likelihood stays at {base_pct}%: a path runs through the AWS-managed "
+                            f"{m.get('policy')} policy on {', '.join(m.get('principals') or [])}. Detach it by hand."
+                        )
+                    else:
+                        subline = f"Modelled attack likelihood stays at {base_pct}% at this budget."
 
             m2_certified = False
             if LOCAL_ENGINE_AVAILABLE and get_m2_status is not None:
@@ -1479,12 +1886,1019 @@ class StateManager:
                 "graph_summary": {
                     "total_nodes": len(self.graph["nodes"]),
                     "total_edges": len(self.graph["edges"])
-                }
+                },
+                "data_source": self.data_source(),
+                "last_scan": self.last_scan_info(),
+                "verified_count": len(self.verified_findings),
+                "warnings": list(self.scan_warnings),
             }
 
 
 # Global state singleton
 STATE = StateManager()
+
+# -----------------------------------------------------------------------------
+# SCAN JOBS (local_agent): background scans with real progress, history and re-scan
+# -----------------------------------------------------------------------------
+
+SCAN_KINDS = ("terraform", "tfplan", "github", "aws")
+_SCAN_COUNT_KEYS = ("accounts", "regions", "resources", "nodes", "edges", "findings")
+# Scanner callbacks fill 0..40 % of the bar, the analysis pipeline 40..100 %.
+_SCANNER_SHARE = 0.4
+
+
+class ScanUnavailableError(RuntimeError):
+    """The scanner needed for this source is not part of this build."""
+
+
+def _new_scan_id() -> str:
+    return f"scan-local-{int(time.time())}-{secrets.token_hex(3)}"
+
+
+def _clamp01(value: Any) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if v != v else max(0.0, min(1.0, v))
+
+
+def _dedupe(items: List[Any]) -> List[Any]:
+    out: List[Any] = []
+    for it in items:
+        if it and it not in out:
+            out.append(it)
+    return out
+
+
+def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Tuple[Any, List[str]]:
+    """Call fn with only the keyword arguments its signature accepts.
+
+    Lets the API pass newer options (marks, on_progress, regions, targets) to engine
+    functions while still working with builds that predate them. Returns the result and
+    the names of the arguments that were dropped.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs), []
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs), []
+    accepted = {k: v for k, v in kwargs.items() if k in params}
+    dropped = [k for k in kwargs if k not in params]
+    return fn(*args, **accepted), dropped
+
+
+class ScanJobRegistry:
+    """Thread-safe registry of scan jobs. At most one scan runs at a time."""
+
+    def __init__(self, max_jobs: int = 50):
+        self._lock = threading.Lock()
+        self._jobs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._threads: Dict[str, threading.Thread] = {}
+        self._active: Optional[str] = None
+        self._max_jobs = max_jobs
+
+    def begin(
+        self,
+        source_type: str,
+        target: str,
+        *,
+        rescan_of: Optional[str] = None,
+        scan_id: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Reserve the scan slot. Returns (job, None) or (None, active_scan_id)."""
+        with self._lock:
+            if self._active is not None and self._jobs.get(self._active, {}).get("state") == "running":
+                return None, self._active
+            sid = scan_id or _new_scan_id()
+            job = {
+                "scan_id": sid,
+                "state": "running",
+                "stage": "queued",
+                "progress": 0.0,
+                "counts": {k: 0 for k in _SCAN_COUNT_KEYS},
+                "warnings": [],
+                "error": None,
+                "error_code": None,
+                "forbidden_permissions": [],
+                "started_at": _now_iso(),
+                "finished_at": None,
+                "source_type": source_type,
+                "target": target,
+                "rescan_of": rescan_of,
+                "result": None,
+            }
+            self._jobs[sid] = job
+            self._active = sid
+            while len(self._jobs) > self._max_jobs:
+                oldest = next(iter(self._jobs))
+                if oldest == sid:
+                    break
+                self._jobs.pop(oldest, None)
+                self._threads.pop(oldest, None)
+            return copy.deepcopy(job), None
+
+    def attach_thread(self, scan_id: str, thread: threading.Thread) -> None:
+        with self._lock:
+            self._threads[scan_id] = thread
+
+    def progress(
+        self,
+        scan_id: str,
+        stage: Optional[str],
+        progress: Optional[float] = None,
+        counts: Optional[Dict[str, Any]] = None,
+        warnings: Optional[List[str]] = None,
+    ) -> None:
+        with self._lock:
+            job = self._jobs.get(scan_id)
+            if job is None or job["state"] != "running":
+                return
+            if stage:
+                job["stage"] = str(stage)
+            if progress is not None:
+                job["progress"] = round(max(job["progress"], _clamp01(progress)), 4)
+            for k, v in (counts or {}).items():
+                if k in job["counts"]:
+                    try:
+                        job["counts"][k] = int(v)
+                    except (TypeError, ValueError):
+                        pass
+            if warnings:
+                job["warnings"] = _dedupe(job["warnings"] + [str(w) for w in warnings])
+
+    def finish(self, scan_id: str, *, state: str, **fields: Any) -> None:
+        with self._lock:
+            job = self._jobs.get(scan_id)
+            if job is not None:
+                job["state"] = state
+                job["finished_at"] = _now_iso()
+                if state == "done":
+                    job["stage"] = "done"
+                    job["progress"] = 1.0
+                for k, v in fields.items():
+                    if k == "counts" and isinstance(v, dict):
+                        job["counts"].update({ck: cv for ck, cv in v.items() if ck in job["counts"]})
+                    elif k == "warnings" and v:
+                        job["warnings"] = _dedupe(job["warnings"] + [str(w) for w in v])
+                    else:
+                        job[k] = v
+            if self._active == scan_id:
+                self._active = None
+
+    def get(self, scan_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get(scan_id)
+            return copy.deepcopy(job) if job else None
+
+    def active_ids(self) -> List[str]:
+        with self._lock:
+            return [sid for sid, j in self._jobs.items() if j.get("state") == "running"]
+
+    def wait(self, scan_id: str, timeout: float = 60.0) -> Optional[Dict[str, Any]]:
+        """Block until the job's worker thread exits (tests / CLI)."""
+        with self._lock:
+            thread = self._threads.get(scan_id)
+        if thread is not None:
+            thread.join(timeout)
+        return self.get(scan_id)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._jobs.clear()
+            self._threads.clear()
+            self._active = None
+
+
+SCAN_JOBS = ScanJobRegistry()
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _normalize_scan_params(kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate a scan request body and return the parameters stored for re-scan."""
+    region = str(payload.get("region") or "ap-south-1").strip() or "ap-south-1"
+    org = payload.get("orgName") or payload.get("org_name") or None
+    if kind == "terraform":
+        directory = str(payload.get("directory") or "").strip()
+        if not directory:
+            raise ValueError("Missing required field: directory")
+        return {"directory": directory, "region": region, "orgName": org}
+    if kind == "tfplan":
+        plan_path = str(payload.get("planPath") or payload.get("plan_path") or "").strip()
+        plan_json = payload.get("planJson", payload.get("plan_json"))
+        if plan_json is not None and not isinstance(plan_json, dict):
+            raise ValueError("planJson must be the JSON object printed by `terraform show -json`")
+        if not plan_path and plan_json is None:
+            raise ValueError("Missing required field: planPath or planJson")
+        config_dir = str(payload.get("configDir") or payload.get("config_dir") or "").strip() or None
+        return {"planPath": plan_path or None, "planJson": plan_json, "configDir": config_dir, "region": region, "orgName": org}
+    if kind == "github":
+        repo_url = str(payload.get("repoUrl") or payload.get("repo_url") or "").strip()
+        if not repo_url:
+            raise ValueError("Missing required field: repoUrl")
+        # Only remote repositories over the API: file:// and loopback http:// would let a
+        # request read arbitrary local git directories.
+        url_scheme = (urlparse(repo_url).scheme or "").lower()
+        if url_scheme in ("file", "http"):
+            raise ValueError(
+                "Only https://, ssh:// or git@ repository URLs are accepted. Scan local folders with the Terraform folder option."
+            )
+        return {
+            "repoUrl": repo_url,
+            "branch": (str(payload.get("branch") or "").strip() or None),
+            "subpath": (str(payload.get("subpath") or "").strip() or None),
+            "region": region,
+            "orgName": org,
+        }
+    if kind == "aws":
+        regions_raw = payload.get("regions") or []
+        if isinstance(regions_raw, str):
+            regions_raw = [r for r in regions_raw.split(",")]
+        if not isinstance(regions_raw, list):
+            raise ValueError("regions must be a list of AWS region names")
+        regions = _dedupe([str(r).strip() for r in regions_raw if str(r).strip()])
+        targets_raw = payload.get("targets") or []
+        if not isinstance(targets_raw, list):
+            raise ValueError("targets must be a list of {profile?, roleArn?, externalId?, label?}")
+        targets: List[Dict[str, Any]] = []
+        for t in targets_raw:
+            if not isinstance(t, dict):
+                raise ValueError("Each target must be an object {profile?, roleArn?, externalId?, label?}")
+            tgt = {
+                "profile": (str(t.get("profile") or "").strip() or None),
+                "role_arn": (str(t.get("roleArn") or t.get("role_arn") or "").strip() or None),
+                "external_id": (str(t.get("externalId") or t.get("external_id") or "").strip() or None),
+                "label": (str(t.get("label") or "").strip() or None),
+            }
+            if not tgt["profile"] and not tgt["role_arn"]:
+                raise ValueError("Each target needs a profile or a roleArn")
+            targets.append({k: v for k, v in tgt.items() if v is not None})
+        return {
+            "profile": payload.get("profile") or None,
+            "roleArn": payload.get("roleArn") or payload.get("role_arn") or None,
+            "externalId": payload.get("externalId") or payload.get("external_id") or None,
+            "region": regions[0] if regions and not payload.get("region") else region,
+            "regions": regions,
+            "targets": targets,
+            "orgName": org,
+        }
+    raise ValueError(f"Unknown scan source: {kind}")
+
+
+def _scan_target_label(kind: str, params: Dict[str, Any]) -> str:
+    if kind == "terraform":
+        return str(params.get("directory") or "")
+    if kind == "tfplan":
+        return str(params.get("planPath") or "plan.json (uploaded)")
+    if kind == "github":
+        return str(params.get("repoUrl") or "")
+    if kind == "aws":
+        labels = [params.get("roleArn") or params.get("profile") or "default credentials"]
+        labels += [t.get("label") or t.get("role_arn") or t.get("profile") for t in params.get("targets") or []]
+        return ", ".join(str(x) for x in labels if x)
+    return ""
+
+
+def _scan_key(kind: str, params: Dict[str, Any]) -> str:
+    """Identity of a scan source: the same key means a later scan is a re-scan of it."""
+    if kind == "terraform":
+        try:
+            ident: Any = str(Path(params.get("directory") or "").expanduser().resolve()).lower()
+        except Exception:
+            ident = str(params.get("directory") or "")
+    elif kind == "tfplan":
+        ident = params.get("planPath") or "inline"
+    elif kind == "github":
+        ident = [params.get("repoUrl"), params.get("branch"), params.get("subpath")]
+    else:
+        ident = [
+            params.get("profile"),
+            params.get("roleArn"),
+            sorted(params.get("regions") or [params.get("region")]),
+            sorted((t.get("role_arn") or t.get("profile") or "") for t in params.get("targets") or []),
+        ]
+    return f"{kind}:{json.dumps(ident, sort_keys=True, default=str)}"
+
+
+def _scanner_unavailable_message(kind: str) -> Optional[str]:
+    if not LOCAL_ENGINE_AVAILABLE or run_local_scan_pipeline is None:
+        return {
+            "terraform": "Local Terraform scanner unavailable",
+            "tfplan": "Local Terraform plan scanner unavailable",
+            "github": "Local GitHub scanner unavailable",
+            "aws": "Local AWS scanner unavailable",
+        }.get(kind, "Local scanner unavailable")
+    if kind == "terraform" and scan_terraform_directory is None:
+        return "Local Terraform scanner unavailable"
+    if kind == "tfplan" and scan_terraform_plan is None:
+        return "Local Terraform plan scanner unavailable"
+    if kind == "github" and (clone_terraform_repo is None or scan_terraform_directory is None):
+        return "Local GitHub scanner unavailable"
+    if kind == "aws" and scan_aws_account is None:
+        return "Local AWS scanner unavailable"
+    return None
+
+
+def _marks_for_pipeline() -> Dict[str, Dict[str, Optional[bool]]]:
+    return {
+        node_id: {"crown_jewel": m.get("crown_jewel"), "entry": m.get("entry")}
+        for node_id, m in STATE.get_marks().items()
+        if m.get("crown_jewel") is not None or m.get("entry") is not None
+    }
+
+
+def _fallback_inventory(scan_res: Dict[str, Any], pipeline_res: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Inventory rows when the pipeline does not return them (older engine builds)."""
+    nodes = {n.get("id"): n for n in (pipeline_res.get("graph") or {}).get("nodes", []) if isinstance(n, dict)}
+    findings = pipeline_res.get("findings") or []
+    rows: List[Dict[str, Any]] = []
+    resources = scan_res.get("resources") or []
+    if resources:
+        for r in resources:
+            if not isinstance(r, dict):
+                continue
+            rid = r.get("resource_id")
+            node = nodes.get(rid) or {}
+            count = sum(
+                1
+                for f in findings
+                if rid and (f.get("resource_address") == rid or f.get("resource_name") == r.get("name"))
+            )
+            rows.append(
+                dict(
+                    r,
+                    kind=node.get("kind"),
+                    node_id=rid if node else None,
+                    is_entry=bool(node.get("isEntry")),
+                    is_crown_jewel=bool(node.get("isCrownJewel")),
+                    findings_count=count,
+                    risk=node.get("risk"),
+                )
+            )
+        return rows
+    source = "live" if scan_res.get("source_type") == "aws" else "iac"
+    for nid, node in nodes.items():
+        details = node.get("details") or {}
+        rows.append(
+            {
+                "resource_id": nid,
+                "name": node.get("label") or nid,
+                "type": node.get("kind") or "unknown",
+                "account_id": details.get("account_id") or scan_res.get("account_id"),
+                "region": details.get("region"),
+                "source": details.get("source") or source,
+                "tags": details.get("tags") or {},
+                "data_class": details.get("data_class"),
+                "source_file": None,
+                "address": None,
+                "kind": node.get("kind"),
+                "node_id": nid,
+                "is_entry": bool(node.get("isEntry")),
+                "is_crown_jewel": bool(node.get("isCrownJewel")),
+                "findings_count": 0,
+                "risk": node.get("risk"),
+            }
+        )
+    return rows
+
+
+def _execute_scan(
+    kind: str,
+    params: Dict[str, Any],
+    *,
+    scan_id: str,
+    progress: Optional[Callable[..., None]] = None,
+    rescan: bool = False,
+    rescan_of: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run scanner + analysis pipeline, apply the result to STATE and return the summary.
+
+    Raises on failure (callers map exceptions to HTTP errors or to a failed job).
+    """
+    unavailable = _scanner_unavailable_message(kind)
+    if unavailable:
+        raise ScanUnavailableError(unavailable)
+
+    def emit(stage: str, value: float, counts: Optional[Dict[str, Any]] = None) -> None:
+        if progress is None:
+            return
+        try:
+            progress(stage, value, counts)
+        except Exception:
+            pass
+
+    def scanner_cb(stage: str, value: float = 0.0, counts: Optional[Dict[str, Any]] = None, *_: Any) -> None:
+        emit(stage, _SCANNER_SHARE * _clamp01(value), counts)
+
+    def pipeline_cb(stage: str, value: float = 0.0, counts: Optional[Dict[str, Any]] = None, *_: Any) -> None:
+        overall = 1.0 if stage == "done" else _SCANNER_SHARE + (1.0 - _SCANNER_SHARE) * _clamp01(value)
+        # "done" from the pipeline means analysis finished; the job is done once STATE is updated.
+        emit("gate" if stage == "done" else stage, min(overall, 0.99), counts)
+
+    region = params.get("region") or "ap-south-1"
+    github_org: Optional[str] = None
+    extra_warnings: List[str] = []
+    extra_summary: Dict[str, Any] = {}
+
+    if kind == "terraform":
+        emit("parse", 0.05)
+        scan_res = scan_terraform_directory(params["directory"], approved_regions=[region])
+    elif kind == "tfplan":
+        emit("parse", 0.05)
+        plan_input: Any = params.get("planJson") if params.get("planJson") is not None else params.get("planPath")
+        plan_kwargs: Dict[str, Any] = {"approved_regions": [region]}
+        if params.get("configDir"):
+            plan_kwargs["config_dir"] = params["configDir"]
+        scan_res, _ = _call_with_supported_kwargs(scan_terraform_plan, plan_input, **plan_kwargs)
+    elif kind == "github":
+        emit("clone", 0.02)
+        cloned = clone_terraform_repo(params["repoUrl"], branch=params.get("branch"), subpath=params.get("subpath"))
+        emit("parse", 0.15)
+        scan_res = scan_terraform_directory(cloned["scan_dir"], approved_regions=[region])
+        github_org = f"GitHub ({Path(str(cloned.get('clone_dir') or params['repoUrl'])).name.rsplit('-', 1)[0]})"
+        extra_summary = {
+            "repo_url": cloned.get("repo_url", params["repoUrl"]),
+            "branch": cloned.get("branch"),
+            "subpath": cloned.get("subpath"),
+            "commit": cloned.get("commit"),
+        }
+    elif kind == "aws":
+        emit("auth_check", 0.01)
+        targets = [dict(t) for t in params.get("targets") or []]
+        kwargs: Dict[str, Any] = {
+            "profile": params.get("profile"),
+            "role_arn": params.get("roleArn"),
+            "external_id": params.get("externalId"),
+            "region": region,
+            "regions": params.get("regions") or None,
+            "targets": None,
+            "on_progress": scanner_cb,
+        }
+        if targets:
+            primary = {}
+            if kwargs["profile"] or kwargs["role_arn"]:
+                primary = {"profile": kwargs["profile"], "role_arn": kwargs["role_arn"], "external_id": kwargs["external_id"], "label": "primary"}
+                primary = {k: v for k, v in primary.items() if v}
+            kwargs["targets"] = ([primary] if primary else []) + targets
+        try:
+            scan_res, dropped = _call_with_supported_kwargs(scan_aws_account, **kwargs)
+        except IamGuardBlockedError as exc:
+            STATE.record_iam_guard(
+                {
+                    "blocked": True,
+                    "identity": getattr(exc, "identity", ""),
+                    "forbidden": list(getattr(exc, "forbidden", []) or []),
+                    "watchlist": [],
+                    "scan_id": scan_id,
+                }
+            )
+            raise
+        if "targets" in dropped and targets:
+            extra_warnings.append(
+                "This engine build scans one AWS identity per scan; extra targets were ignored."
+            )
+            if not (kwargs["profile"] or kwargs["role_arn"]):
+                first = targets[0]
+                scan_res, _ = _call_with_supported_kwargs(
+                    scan_aws_account,
+                    profile=first.get("profile"),
+                    role_arn=first.get("role_arn"),
+                    external_id=first.get("external_id"),
+                    region=region,
+                )
+        if "regions" in dropped and len(params.get("regions") or []) > 1:
+            extra_warnings.append(f"This engine build scans one region per scan; only {region} was scanned.")
+        watch = list(scan_res.get("watchlist_warnings") or [])
+        STATE.record_iam_guard(
+            {
+                "blocked": False,
+                "identity": scan_res.get("identity"),
+                "forbidden": [],
+                "watchlist": watch,
+                "account_ids": scan_res.get("account_ids") or [scan_res.get("account_id")],
+                "scan_id": scan_id,
+            }
+        )
+        extra_warnings += [f"{w} granted (watchlist)" if ":" in str(w) and " " not in str(w) else str(w) for w in watch]
+        extra_summary = {
+            "account_id": scan_res.get("account_id"),
+            "identity": scan_res.get("identity"),
+            "watchlist_warnings": watch,
+        }
+    else:
+        raise ValueError(f"Unknown scan source: {kind}")
+
+    resources_n = len(scan_res.get("resources") or [])
+    scan_accounts = scan_res.get("account_ids") or ([scan_res["account_id"]] if scan_res.get("account_id") else [])
+    scan_regions = scan_res.get("regions") or ([region] if kind == "aws" else [])
+    emit(
+        "graph",
+        _SCANNER_SHARE,
+        {
+            "resources": resources_n,
+            "accounts": len(scan_accounts),
+            "regions": len(scan_regions),
+            "findings": len(scan_res.get("raw_findings") or []),
+        },
+    )
+
+    pipeline_res, _ = _call_with_supported_kwargs(
+        run_local_scan_pipeline,
+        scan_res,
+        region=region,
+        marks=_marks_for_pipeline(),
+        on_progress=pipeline_cb,
+    )
+    pipeline_res = dict(pipeline_res)
+    pipeline_res["scan_id"] = scan_id
+    if not pipeline_res.get("inventory"):
+        pipeline_res["inventory"] = _fallback_inventory(scan_res, pipeline_res)
+    pipeline_res["warnings"] = _dedupe(
+        [str(w) for w in (pipeline_res.get("warnings") or [])]
+        + [str(w) for w in (scan_res.get("scan_warnings") or [])]
+        + extra_warnings
+    )
+    pipeline_res["account_ids"] = list(pipeline_res.get("account_ids") or scan_accounts)
+    pipeline_res["regions"] = list(pipeline_res.get("regions") or scan_regions or [region])
+    if kind == "github":
+        pipeline_res.setdefault("target", scan_res.get("target", ""))
+
+    if kind == "aws":
+        default_org = f"AWS {scan_res.get('account_id')}"
+    elif kind == "github":
+        default_org = github_org
+    else:
+        default_org = None
+
+    key = _scan_key(kind, params)
+    carry = rescan or (STATE.has_live_scan() and STATE.scan_key == key)
+    stats = STATE.apply_scan_payload(
+        pipeline_res,
+        org_name=params.get("orgName") or default_org,
+        region=region,
+        carry_over=carry,
+        scan_key=key,
+        rescan_of=rescan_of,
+    )
+    STATE.save_scan_params(kind, params)
+
+    findings_n = len(pipeline_res.get("findings") or [])
+    nodes_n = len((pipeline_res.get("graph") or {}).get("nodes", []))
+    edges_n = len((pipeline_res.get("graph") or {}).get("edges", []))
+    summary: Dict[str, Any] = {
+        "success": True,
+        "scan_id": scan_id,
+        "source_type": "terraform" if kind == "github" else pipeline_res.get("source_type", kind),
+        "target": scan_res.get("target", ""),
+        "files_scanned": scan_res.get("files_scanned", []),
+        "opa_used": bool(scan_res.get("opa_used", False)),
+        "findings_count": findings_n,
+        "nodes_count": nodes_n,
+        "edges_count": edges_n,
+        "resources_count": len(pipeline_res.get("inventory") or []),
+        "m2_status": pipeline_res.get("m2_status"),
+        "warnings": pipeline_res["warnings"],
+        "account_ids": pipeline_res["account_ids"],
+        "regions": pipeline_res["regions"],
+        "crown_jewel_source": pipeline_res.get("crown_jewel_source"),
+        "rescan": bool(carry),
+        "rescan_of": rescan_of,
+        "carried_over": stats.get("carried_over", 0),
+        "newly_verified": stats.get("newly_verified", 0),
+        "verified_count": stats.get("verified_count", 0),
+    }
+    summary.update(extra_summary)
+    return summary
+
+
+def _summary_counts(summary: Dict[str, Any]) -> Dict[str, int]:
+    return {
+        "accounts": len(summary.get("account_ids") or []),
+        "regions": len(summary.get("regions") or []),
+        "resources": int(summary.get("resources_count") or 0),
+        "nodes": int(summary.get("nodes_count") or 0),
+        "edges": int(summary.get("edges_count") or 0),
+        "findings": int(summary.get("findings_count") or 0),
+    }
+
+
+def _error_code_for(exc: BaseException) -> str:
+    if isinstance(exc, IamGuardBlockedError) and hasattr(exc, "forbidden"):
+        return "IAM_GUARD_BLOCKED"
+    if isinstance(exc, ScanUnavailableError):
+        return "SCANNER_UNAVAILABLE"
+    if isinstance(exc, (FileNotFoundError, ValueError)):
+        return "INVALID_INPUT"
+    return "SCAN_FAILED"
+
+
+def _run_scan_job(
+    scan_id: str,
+    kind: str,
+    params: Dict[str, Any],
+    *,
+    rescan: bool = False,
+    rescan_of: Optional[str] = None,
+    reraise: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Execute one reserved scan job; always leaves it done or failed (never stuck running)."""
+
+    def on_progress(stage: str, value: float, counts: Optional[Dict[str, Any]] = None) -> None:
+        SCAN_JOBS.progress(scan_id, stage, value, counts)
+
+    try:
+        summary = _execute_scan(kind, params, scan_id=scan_id, progress=on_progress, rescan=rescan, rescan_of=rescan_of)
+    except BaseException as exc:  # noqa: BLE001 - every failure must end the job
+        code = _error_code_for(exc)
+        message = str(exc) or exc.__class__.__name__
+        SCAN_JOBS.finish(
+            scan_id,
+            state="failed",
+            error=message,
+            error_code=code,
+            forbidden_permissions=list(getattr(exc, "forbidden", []) or []) if code == "IAM_GUARD_BLOCKED" else [],
+        )
+        store = getattr(STATE, "store", None)
+        if store is not None:
+            try:
+                job = SCAN_JOBS.get(scan_id) or {}
+                store.record_scan(
+                    scan_id,
+                    "terraform" if kind == "github" else kind,
+                    _scan_target_label(kind, params),
+                    0,
+                    0,
+                    0,
+                    state="failed",
+                    error=message,
+                    scanned_at=job.get("started_at"),
+                    rescan_of=rescan_of,
+                )
+            except Exception:
+                pass
+        if reraise or not isinstance(exc, Exception):
+            raise
+        return None
+    SCAN_JOBS.finish(scan_id, state="done", result=summary, warnings=summary.get("warnings"), counts=_summary_counts(summary))
+    return summary
+
+
+def start_scan_job(
+    kind: str,
+    params: Dict[str, Any],
+    *,
+    rescan: bool = False,
+    rescan_of: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Start a background scan. Returns (job, None) or (None, active_scan_id) when busy."""
+    job, active = SCAN_JOBS.begin(kind if kind != "github" else "terraform", _scan_target_label(kind, params), rescan_of=rescan_of)
+    if job is None:
+        return None, active
+    thread = threading.Thread(
+        target=_run_scan_job,
+        args=(job["scan_id"], kind, params),
+        kwargs={"rescan": rescan, "rescan_of": rescan_of},
+        name=f"argus-scan-{job['scan_id']}",
+        daemon=True,
+    )
+    SCAN_JOBS.attach_thread(job["scan_id"], thread)
+    thread.start()
+    return job, None
+
+
+def get_scan_status_payload(scan_id: str) -> Optional[Dict[str, Any]]:
+    job = SCAN_JOBS.get(scan_id)
+    if job is not None:
+        return job
+    # Finished before this process started: answer from the persisted history.
+    store = getattr(STATE, "store", None)
+    row = None
+    if store is not None and hasattr(store, "get_scan"):
+        try:
+            row = store.get_scan(scan_id)
+        except Exception:
+            row = None
+    if not row:
+        return None
+    state = row.get("state") or "done"
+    return {
+        "scan_id": scan_id,
+        "state": state,
+        "stage": "done" if state == "done" else "queued",
+        "progress": 1.0 if state == "done" else 0.0,
+        "counts": {
+            "accounts": len(row.get("account_ids") or []),
+            "regions": len(row.get("regions") or []),
+            "resources": row.get("resources_count") or 0,
+            "nodes": row.get("nodes_count") or 0,
+            "edges": row.get("edges_count") or 0,
+            "findings": row.get("findings_count") or 0,
+        },
+        "warnings": [],
+        "error": row.get("error"),
+        "error_code": None,
+        "forbidden_permissions": [],
+        "started_at": row.get("scanned_at"),
+        "finished_at": row.get("finished_at"),
+        "source_type": row.get("source_type"),
+        "target": row.get("target"),
+        "rescan_of": row.get("rescan_of"),
+        "result": None,
+    }
+
+
+def get_scans_payload(limit: int = 50) -> Dict[str, Any]:
+    store = getattr(STATE, "store", None)
+    rows: List[Dict[str, Any]] = []
+    if store is not None:
+        try:
+            rows = store.list_scans(limit=limit)
+        except Exception:
+            rows = []
+    return {"scans": rows, "active": SCAN_JOBS.active_ids()}
+
+
+# -----------------------------------------------------------------------------
+# INVENTORY, DOCTOR AND SCANNER ROLE PAYLOADS (local_agent)
+# -----------------------------------------------------------------------------
+
+def get_inventory_payload() -> Dict[str, Any]:
+    with STATE._lock:
+        has_scan = STATE.has_live_scan()
+        rows = copy.deepcopy(STATE.inventory) if has_scan else []
+        warnings = list(STATE.scan_warnings) if has_scan else []
+    summary: Dict[str, Dict[str, int]] = {"by_type": {}, "by_account": {}, "by_region": {}, "by_source": {}}
+    for r in rows:
+        for bucket, field in (("by_type", "type"), ("by_account", "account_id"), ("by_region", "region"), ("by_source", "source")):
+            k = str(r.get(field) or "unknown")
+            summary[bucket][k] = summary[bucket].get(k, 0) + 1
+    return {"rows": rows, "summary": summary, "last_scan": STATE.last_scan_info(), "warnings": warnings}
+
+
+_DOCTOR_MIN_FREE_GB_ERROR = 1.0
+_DOCTOR_MIN_FREE_GB_WARN = 5.0
+
+
+def _time_ago(iso_ts: Optional[str]) -> str:
+    if not iso_ts:
+        return "unknown time"
+    try:
+        then = calendar.timegm(time.strptime(iso_ts[:19], "%Y-%m-%dT%H:%M:%S"))
+        delta = max(0, int(time.time() - then))
+    except Exception:
+        return iso_ts
+    if delta < 90:
+        return "just now"
+    if delta < 3600:
+        return f"{delta // 60} min ago"
+    if delta < 86400:
+        return f"{delta // 3600} h ago"
+    return f"{delta // 86400} d ago"
+
+
+def get_doctor_payload() -> Dict[str, Any]:
+    """Setup checklist (plan §10.2). Every check reflects the real local state."""
+    checks: List[Dict[str, Any]] = []
+
+    def add(cid: str, label: str, state: str, detail: str, action: Optional[Dict[str, Any]] = None) -> None:
+        checks.append({"id": cid, "label": label, "state": state, "detail": detail, "action": action})
+
+    # 1. Engine + session token (reaching this endpoint requires a valid token)
+    add(
+        "engine",
+        "Local engine",
+        "ok" if LOCAL_ENGINE_AVAILABLE else "error",
+        (
+            f"ARGUS local engine is running in {get_runtime_mode()} mode; this dashboard holds a valid session token."
+            if LOCAL_ENGINE_AVAILABLE
+            else "The local engine modules failed to load; scans are unavailable in this build."
+        ),
+    )
+
+    # 2. OPA verification gate
+    opa_path = None
+    if find_opa_binary is not None:
+        try:
+            opa_path = find_opa_binary()
+        except Exception:
+            opa_path = None
+    if opa_path:
+        add("opa", "OPA verification gate", "ok", f"OPA found at {opa_path}. Every fix is checked against the Rego policies.")
+    else:
+        add(
+            "opa",
+            "OPA verification gate",
+            "error",
+            "OPA was not found (OPA_BIN, bundled bin/, PATH). Scans still run, but the verification gate is skipped and every fix is marked SKIPPED_NO_OPA.",
+            {"kind": "open_url", "label": "Get OPA", "value": "https://www.openpolicyagent.org/docs/latest/#running-opa"},
+        )
+
+    # 3. Ollama + ARGUS model
+    ollama: Dict[str, Any] = {}
+    if check_ollama_status is not None:
+        try:
+            ollama = check_ollama_status() or {}
+        except Exception as exc:
+            ollama = {"running": False, "error": str(exc)}
+    model_ready = bool(ollama.get("argus_sft_ready") or ollama.get("argus_rft_ready"))
+    if ollama.get("running") and model_ready:
+        add("ollama", "Local model (Ollama)", "ok", f"Ollama {ollama.get('version') or ''} is running with an ARGUS model.".replace("  ", " "))
+    elif ollama.get("running"):
+        add(
+            "ollama",
+            "Local model (Ollama)",
+            "warn",
+            "Ollama is running but no ARGUS model (argus-m1-sft / argus-m1-rft) is installed. Template fixes (T0) still work; other findings escalate to a human.",
+            {"kind": "setup_model", "label": "Set up model"},
+        )
+    elif ollama.get("ollama_installed"):
+        add(
+            "ollama",
+            "Local model (Ollama)",
+            "warn",
+            "Ollama is installed but not running. Template fixes (T0) still work; model fixes (T1) need Ollama.",
+            {"kind": "start_ollama", "label": "Start Ollama"},
+        )
+    else:
+        add(
+            "ollama",
+            "Local model (Ollama)",
+            "warn",
+            "Ollama is not installed. Template fixes (T0) still work; install Ollama for model fixes (T1).",
+            {"kind": "open_url", "label": "Download Ollama", "value": "https://ollama.com/download"},
+        )
+
+    # 4. M2 autonomy calibration
+    m2: Dict[str, Any] = {}
+    if get_m2_status is not None:
+        try:
+            m2 = get_m2_status() or {}
+        except Exception:
+            m2 = {}
+    if m2.get("certified"):
+        add("m2", "Autonomy calibration (M2)", "ok", m2.get("message") or "M2 conformal calibration certified.")
+    else:
+        add(
+            "m2",
+            "Autonomy calibration (M2)",
+            "info",
+            (m2.get("message") or "Autonomy OFF: awaiting M2 calibration.") + " Every fix waits for human approval.",
+        )
+
+    # 5. Source connected (last scan)
+    last = STATE.last_scan_info()
+    if last is None and getattr(STATE, "store", None) is not None:
+        try:
+            done = STATE.store.list_scans(limit=1, state="done")
+            if done:
+                row = done[0]
+                last = {"scan_id": row["scan_id"], "scanned_at": row["scanned_at"], "source_type": row["source_type"], "target": row["target"]}
+        except Exception:
+            last = None
+    if last:
+        add(
+            "source",
+            "Source connected",
+            "ok",
+            f"Last scan: {last.get('source_type')} · {last.get('target') or 'workspace'} · {_time_ago(last.get('scanned_at'))}.",
+            {"kind": "scan", "label": "Re-scan"},
+        )
+    else:
+        add(
+            "source",
+            "Source connected",
+            "warn",
+            "No scan yet. The dashboard is showing sample data until you scan Terraform, a plan file, a repository or an AWS account.",
+            {"kind": "scan", "label": "Run a scan"},
+        )
+
+    # 6. AWS identity safety (iam_guard result of the last live scan)
+    guard = getattr(STATE, "last_iam_guard", None)
+    if not guard:
+        add(
+            "aws_identity",
+            "AWS identity safety",
+            "info",
+            "No live AWS scan yet. Before every AWS scan, iam_guard checks that the identity cannot read data (objects, secrets, rows).",
+            {"kind": "open_url", "label": "Scanner role", "value": "/setup#scanner-role"},
+        )
+    elif guard.get("blocked"):
+        add(
+            "aws_identity",
+            "AWS identity safety",
+            "error",
+            f"The last AWS scan was blocked: identity {guard.get('identity') or 'unknown'} can read data "
+            f"({', '.join(guard.get('forbidden') or [])}). Use the read-only ArgusScannerRole instead.",
+            {"kind": "open_url", "label": "Deploy scanner role", "value": "/setup#scanner-role"},
+        )
+    elif guard.get("watchlist"):
+        add(
+            "aws_identity",
+            "AWS identity safety",
+            "warn",
+            f"Identity {guard.get('identity') or ''} passed iam_guard (no data-plane reads). Watchlist: "
+            f"{', '.join(guard.get('watchlist') or [])} (object keys or user lists can contain personal data).",
+        )
+    else:
+        add(
+            "aws_identity",
+            "AWS identity safety",
+            "ok",
+            f"Identity {guard.get('identity') or ''} passed iam_guard: control-plane read access only.",
+        )
+
+    # 7. Disk space for the data directory
+    try:
+        data_dir = get_data_dir() if get_data_dir is not None else Path(tempfile.gettempdir())
+        usage = shutil.disk_usage(str(data_dir))
+        free_gb = usage.free / (1024 ** 3)
+        detail = f"{free_gb:.1f} GB free on the drive holding {data_dir}."
+        if free_gb < _DOCTOR_MIN_FREE_GB_ERROR:
+            add("disk", "Disk space", "error", detail + " Scans, exports and models need at least 1 GB.")
+        elif free_gb < _DOCTOR_MIN_FREE_GB_WARN:
+            add("disk", "Disk space", "warn", detail + " A local model needs about 3 GB.")
+        else:
+            add("disk", "Disk space", "ok", detail)
+    except Exception as exc:
+        add("disk", "Disk space", "warn", f"Could not read disk usage: {exc}")
+
+    return {"checks": checks, "generated_at": _now_iso()}
+
+
+SCANNER_ROLE_TEMPLATE = "argus-scanner-role.yaml"
+SCANNER_STACKSET_TEMPLATE = "argus-scanner-stackset.yaml"
+
+
+def _deploy_asset_dir() -> Path:
+    if get_deploy_dir is not None:
+        try:
+            return get_deploy_dir()
+        except Exception:
+            pass
+    return REPO_ROOT / "deploy" / "aws"
+
+
+def get_scanner_role_payload() -> Dict[str, Any]:
+    """ArgusScannerRole template + copy-paste commands with this install's ExternalId."""
+    if get_or_create_external_id is None:
+        raise RuntimeError("External id helper unavailable in this build")
+    external_id = get_or_create_external_id()
+    src_dir = _deploy_asset_dir()
+    role_src = src_dir / SCANNER_ROLE_TEMPLATE
+    stackset_src = src_dir / SCANNER_STACKSET_TEMPLATE
+    if not role_src.is_file():
+        raise FileNotFoundError(f"Scanner role template missing: {role_src}")
+    template_yaml = role_src.read_text(encoding="utf-8")
+    stackset_yaml = stackset_src.read_text(encoding="utf-8") if stackset_src.is_file() else ""
+
+    # Copy the templates next to the user's exports so the commands point at real files.
+    role_path: Path = role_src
+    stackset_path: Path = stackset_src
+    if get_exports_dir is not None:
+        try:
+            out_dir = get_exports_dir()
+            role_path = out_dir / SCANNER_ROLE_TEMPLATE
+            if not role_path.exists() or role_path.read_text(encoding="utf-8") != template_yaml:
+                role_path.write_text(template_yaml, encoding="utf-8")
+            if stackset_yaml:
+                stackset_path = out_dir / SCANNER_STACKSET_TEMPLATE
+                if not stackset_path.exists() or stackset_path.read_text(encoding="utf-8") != stackset_yaml:
+                    stackset_path.write_text(stackset_yaml, encoding="utf-8")
+        except Exception:
+            role_path, stackset_path = role_src, stackset_src
+
+    deploy_command = (
+        f'aws cloudformation deploy --template-file "{role_path}" --stack-name ArgusScanner '
+        f"--capabilities CAPABILITY_NAMED_IAM "
+        f"--parameter-overrides ExternalId={external_id} TrustedAccountId=<your-account-id>"
+    )
+    stackset_command = (
+        f'aws cloudformation create-stack-set --stack-set-name ArgusScanner '
+        f'--template-body "file://{stackset_path.as_posix()}" '
+        f"--permission-model SERVICE_MANAGED --auto-deployment Enabled=true,RetainStacksOnAccountRemoval=false "
+        f"--capabilities CAPABILITY_NAMED_IAM "
+        f"--parameters ParameterKey=ExternalId,ParameterValue={external_id} "
+        f"ParameterKey=TrustedAccountId,ParameterValue=<central-account-id>\n"
+        f"aws cloudformation create-stack-instances --stack-set-name ArgusScanner "
+        f"--deployment-targets OrganizationalUnitIds=<ou-id> --regions ap-south-1"
+    )
+    return {
+        "external_id": external_id,
+        "template_yaml": template_yaml,
+        "deploy_command": deploy_command,
+        "stackset_command": stackset_command,
+        "role_arn_hint": "arn:aws:iam::<account-id>:role/ArgusScannerRole",
+        "role_name": "ArgusScannerRole",
+        "stack_name": "ArgusScanner",
+        "template_path": str(role_path),
+        "stackset_template_path": str(stackset_path) if stackset_yaml else None,
+    }
 
 # -----------------------------------------------------------------------------
 # LIVE PIPELINE RUNNER (Connects real Ollama + Airlock + Gate)
@@ -1698,31 +3112,28 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
         except Exception:
             m2_certified = False
 
-    if get_runtime_mode() == "local_agent" and not m2_certified:
-        f_status = "ESCALATED" if is_escalated else "NEEDS_REVIEW"
-        f_auto_status = "ESCALATED" if is_escalated else "NEEDS_APPROVAL"
-        f_conf = "n/a"
-        f_m2_conf = None
-        f_certified = False
-        f_reason = (
-            "Wildcard policy requires human security architect review."
-            if is_escalated
-            else f"Synthesized via {model_name} and verified by OPA Rego gate ({total_latency_ms}ms). Autonomy OFF: awaiting M2 LTT certification."
-        )
-    else:
-        f_status = "ESCALATED" if is_escalated else "APPLIED"
-        f_auto_status = "ESCALATED" if is_escalated else "APPROVED"
-        f_conf = "n/a" if is_escalated else 0.98
-        f_m2_conf = None if is_escalated else 0.98
-        f_certified = not is_escalated
-        f_reason = (
-            "Wildcard policy requires human security architect review."
-            if is_escalated
-            else f"Synthesized via {model_name} and verified by OPA Rego gate in {total_latency_ms}ms."
-        )
+    # Autonomy stays OFF in every runtime mode: M2 decide() is not wired into this path
+    # (docs/PHASE7_HANDOFF.md), so there is no runtime confidence score to act on.
+    # Every gate-passing candidate goes to human approval.
+    autonomy_note = (
+        "M2 threshold certified, but runtime M2 scoring is not wired yet: human approval required."
+        if m2_certified
+        else "Autonomy OFF: awaiting M2 LTT certification."
+    )
+    f_status = "ESCALATED" if is_escalated else "NEEDS_REVIEW"
+    f_auto_status = "ESCALATED" if is_escalated else "NEEDS_APPROVAL"
+    f_conf = "n/a"
+    f_m2_conf = None
+    f_certified = False
+    f_reason = (
+        "Wildcard policy requires human security architect review."
+        if is_escalated
+        else f"Synthesized via {model_name} and verified by OPA Rego gate ({total_latency_ms}ms). {autonomy_note}"
+    )
 
     live_finding = {
         "finding_id": raw_record.get("finding_id"),
+        "demo_scenario": scenario_key,
         "rule_id": sc["rule_id"],
         "rule_title": sc["title"],
         "title": sc["title"],
@@ -1977,6 +3388,37 @@ def get_local_status_payload() -> Dict[str, Any]:
         "sample_terraform_dir": str(sample_dir) if sample_dir.exists() else str(REPO_ROOT),
         "recent_scans": scans,
         "source_mode": getattr(STATE, "source_mode", "demo_seed"),
+        "data_source": STATE.data_source(),
+        "last_scan": STATE.last_scan_info(),
+        "active_scans": SCAN_JOBS.active_ids(),
+    }
+
+
+def redact_local_status_payload(full: Dict[str, Any]) -> Dict[str, Any]:
+    """Status safe to show a page that has not been given the session token.
+
+    Keeps readiness booleans so the public portal can say "local engine detected",
+    but drops AWS profile names, filesystem paths, model files and scan history.
+    """
+    ollama = full.get("ollama") or {}
+    return {
+        "runtime_mode": full.get("runtime_mode"),
+        "can_scan_local": full.get("can_scan_local", False),
+        "opa_ready": full.get("opa_ready", False),
+        "airlock_ready": full.get("airlock_ready"),
+        "t0_ready": full.get("t0_ready"),
+        "gate_ready": full.get("gate_ready"),
+        "ollama": {
+            "running": bool(ollama.get("running")),
+            "version": ollama.get("version"),
+            "models": [],
+            "argus_sft_ready": bool(ollama.get("argus_sft_ready")),
+            "argus_rft_ready": bool(ollama.get("argus_rft_ready")),
+            "ollama_installed": ollama.get("ollama_installed"),
+        },
+        "m2_status": full.get("m2_status"),
+        "data_source": full.get("data_source"),
+        "auth_required": True,
     }
 
 
@@ -2153,29 +3595,107 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
     def do_HEAD(self):
         parsed = urlparse(self.path)
         url_path = parsed.path.rstrip("/") or "/"
+        if not self._local_access_guard(url_path, parse_qs(parsed.query)):
+            return
         if url_path.startswith("/downloads/files/"):
             rel_name = url_path[len("/downloads/files/") :]
             self._serve_release_file(rel_name, head_only=True)
             return
         return super().do_HEAD()
 
-    def _cors_origin(self) -> str:
+    def _request_path(self) -> str:
+        return urlparse(self.path).path.rstrip("/") or "/"
+
+    def _token_ok(self, query: Optional[Dict[str, List[str]]] = None) -> bool:
+        supplied = self.headers.get("X-Argus-Token", "")
+        if not supplied and query:
+            supplied = (query.get("argus_token") or [""])[0]
+        return bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), _SESSION_TOKEN.encode("utf-8"))
+
+    def _host_allowed(self) -> bool:
+        host = self.headers.get("Host", "")
+        try:
+            hostname = (urlparse(f"//{host}").hostname or "").lower()
+        except ValueError:
+            return False
+        return hostname in _allowed_local_hostnames()
+
+    def _local_access_guard(self, url_path: str, query: Optional[Dict[str, List[str]]] = None) -> bool:
+        """local_agent only: enforce loopback Host and the session token on /api/*.
+
+        Returns True when the request may proceed; otherwise an error has been sent.
+        """
+        if get_runtime_mode() != "local_agent":
+            return True
+        if not self._host_allowed():
+            self.send_json(
+                {"error": "Host not allowed for the ARGUS local agent", "code": "HOST_NOT_ALLOWED"},
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return False
+        if url_path.startswith("/api/") and url_path not in TOKEN_EXEMPT_API_PATHS and not self._token_ok(query):
+            self.send_json(
+                {
+                    "error": "Missing or invalid ARGUS session token",
+                    "code": "TOKEN_REQUIRED",
+                    "message": "Open the dashboard from the ARGUS local agent (http://127.0.0.1:8742/) to get a session.",
+                },
+                status=HTTPStatus.UNAUTHORIZED,
+            )
+            return False
+        return True
+
+    def _cors_origin(self) -> Optional[str]:
         origin = self.headers.get("Origin")
-        if origin and (
-            origin.startswith("http://13.201.224.53")
-            or origin.startswith("http://localhost")
-            or origin.startswith("http://127.0.0.1")
-            or origin.startswith("http://ec2-13-201-224-53")
-        ):
+        if get_runtime_mode() == "local_agent":
+            # Same-origin dashboard needs no CORS. Loopback dev servers (e.g. Vite on :3000)
+            # may call any route but still need the token. The public portal may only
+            # reach the token-exempt probes.
+            if not origin:
+                return None
+            if _is_loopback_origin(origin):
+                return origin
+            if origin.rstrip("/") in _portal_origins() and self._request_path() in TOKEN_EXEMPT_API_PATHS:
+                return origin
+            return None
+        # cloud_showcase: public, credential-free demo API.
+        if origin and (origin.rstrip("/") in _portal_origins() or _is_loopback_origin(origin)):
             return origin
         return "*"
 
     def _write_cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
-        self.send_header("Access-Control-Allow-Private-Network", "true")
+        origin = self._cors_origin()
         self.send_header("Vary", "Origin")
+        if origin is None:
+            return
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, X-Argus-Token")
+        if get_runtime_mode() == "local_agent" and origin != "*":
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _send_local_index(self) -> None:
+        """Serve the SPA shell with the session token embedded (local_agent only)."""
+        index_file = DIST_DIR / "index.html"
+        if not index_file.is_file():
+            self.send_json(
+                {"error": "Dashboard build missing", "message": "Run `npm run build` in dashboard/ first."},
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+        page = index_file.read_text(encoding="utf-8")
+        meta = f'<meta name="argus-token" content="{html.escape(_SESSION_TOKEN, quote=True)}">'
+        page = page.replace("</head>", f"  {meta}\n  </head>", 1) if "</head>" in page else meta + page
+        body = page.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _require_local_agent(self) -> bool:
         if get_runtime_mode() == "local_agent":
@@ -2195,6 +3715,63 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         )
         return False
 
+    def _handle_scan_request(self, kind: str, params: Dict[str, Any], *, async_mode: bool, rescan: bool) -> None:
+        """Start a scan job (async → 202) or run it in this request (sync → 200 summary)."""
+        unavailable = _scanner_unavailable_message(kind)
+        if unavailable:
+            self.send_json({"error": unavailable}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        rescan_of = STATE.scan_id if rescan and STATE.has_live_scan() else None
+        if async_mode:
+            job, active = start_scan_job(kind, params, rescan=rescan, rescan_of=rescan_of)
+            if job is None:
+                self.send_json(
+                    {"error": "A scan is already running.", "code": "SCAN_IN_PROGRESS", "active_scan_id": active, "scan_id": active},
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
+            self.send_json({"scan_id": job["scan_id"], "state": "running"}, status=HTTPStatus.ACCEPTED)
+            return
+
+        job, active = SCAN_JOBS.begin(
+            "terraform" if kind == "github" else kind, _scan_target_label(kind, params), rescan_of=rescan_of
+        )
+        if job is None:
+            self.send_json(
+                {"error": "A scan is already running.", "code": "SCAN_IN_PROGRESS", "active_scan_id": active, "scan_id": active},
+                status=HTTPStatus.CONFLICT,
+            )
+            return
+        try:
+            summary = _run_scan_job(job["scan_id"], kind, params, rescan=rescan, rescan_of=rescan_of, reraise=True)
+        except IamGuardBlockedError as exc:
+            self.send_json(
+                {
+                    "error": str(exc),
+                    "code": "IAM_GUARD_BLOCKED",
+                    "forbidden_permissions": list(getattr(exc, "forbidden", []) or []),
+                    "scan_id": job["scan_id"],
+                },
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return
+        except Exception as exc:
+            if kind == "aws":
+                self.send_json({"error": f"AWS scan failed: {exc}", "scan_id": job["scan_id"]}, status=HTTPStatus.BAD_REQUEST)
+            elif kind == "github":
+                if isinstance(exc, (ValueError, FileNotFoundError, RuntimeError)):
+                    self.send_json({"error": str(exc), "scan_id": job["scan_id"]}, status=HTTPStatus.BAD_REQUEST)
+                else:
+                    self.send_json({"error": f"GitHub Terraform scan failed: {exc}", "scan_id": job["scan_id"]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            else:
+                label = "Terraform plan scan failed" if kind == "tfplan" else "Terraform scan failed"
+                if isinstance(exc, (FileNotFoundError, ValueError)):
+                    self.send_json({"error": str(exc), "scan_id": job["scan_id"]}, status=HTTPStatus.BAD_REQUEST)
+                else:
+                    self.send_json({"error": f"{label}: {exc}", "scan_id": job["scan_id"]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        self.send_json(summary)
+
     def send_json(self, data: Any, status: int = HTTPStatus.OK):
         body = json.dumps(data, indent=2).encode("utf-8")
         try:
@@ -2208,6 +3785,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             pass
 
     def do_OPTIONS(self):
+        # Preflights never carry the token; only the Host check applies.
+        if get_runtime_mode() == "local_agent" and not self._host_allowed():
+            self.send_json({"error": "Host not allowed", "code": "HOST_NOT_ALLOWED"}, status=HTTPStatus.FORBIDDEN)
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self._write_cors_headers()
         self.end_headers()
@@ -2216,6 +3797,8 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         url_path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
+        if not self._local_access_guard(url_path, query):
+            return
         mode = get_runtime_mode()
 
         # ----------------- API ENDPOINTS -----------------
@@ -2271,7 +3854,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         if url_path == "/api/local/status":
             if not self._require_local_agent():
                 return
-            self.send_json(get_local_status_payload())
+            status_payload = get_local_status_payload()
+            if not self._token_ok(query):
+                status_payload = redact_local_status_payload(status_payload)
+            self.send_json(status_payload)
             return
 
         if url_path == "/api/local/aws-profiles":
@@ -2295,6 +3881,78 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 return
             pull_st = get_pull_status() if LOCAL_ENGINE_AVAILABLE and get_pull_status else {"active": False, "status": "idle"}
             self.send_json(pull_st)
+            return
+
+        if url_path == "/api/local/doctor":
+            if not self._require_local_agent():
+                return
+            self.send_json(get_doctor_payload())
+            return
+
+        if url_path == "/api/local/scanner-role":
+            if not self._require_local_agent():
+                return
+            try:
+                role_payload = get_scanner_role_payload()
+            except Exception as exc:
+                self.send_json({"error": f"Scanner role template unavailable: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self.send_json(role_payload)
+            return
+
+        if url_path == "/api/scans":
+            if not self._require_local_agent():
+                return
+            self.send_json(get_scans_payload())
+            return
+
+        if url_path.startswith("/api/scan/") and url_path.endswith("/status"):
+            if not self._require_local_agent():
+                return
+            scan_id = unquote(url_path[len("/api/scan/") : -len("/status")]).strip("/")
+            status_payload = get_scan_status_payload(scan_id) if scan_id else None
+            if status_payload is None:
+                self.send_json({"error": f"Scan not found: {scan_id}", "code": "SCAN_NOT_FOUND"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self.send_json(status_payload)
+            return
+
+        if url_path == "/api/inventory":
+            if not self._require_local_agent():
+                return
+            self.send_json(get_inventory_payload())
+            return
+
+        if url_path == "/api/graph/marks":
+            if not self._require_local_agent():
+                return
+            self.send_json({"marks": STATE.get_marks()})
+            return
+
+        if url_path.startswith("/api/approvals/") and url_path.endswith("/cli-fix"):
+            if not self._require_local_agent():
+                return
+            finding_id = unquote(url_path[len("/api/approvals/") : -len("/cli-fix")]).strip("/")
+            target = STATE.get_finding(finding_id)
+            if not target:
+                self.send_json({"error": "Finding not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            if aws_cli_fix is None:
+                self.send_json({"error": "AWS CLI fix helper unavailable in this build"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            try:
+                fix = aws_cli_fix(target) or {}
+            except Exception as exc:
+                self.send_json({"error": f"Could not build the AWS CLI fix: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self.send_json(
+                {
+                    "finding_id": finding_id,
+                    "commands": list(fix.get("commands") or []),
+                    "notes": fix.get("notes") or "",
+                    "supported": bool(fix.get("supported")),
+                }
+            )
             return
 
         if url_path.startswith("/downloads/files/"):
@@ -2338,12 +3996,16 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             return
 
         if url_path == "/api/findings":
-            self.send_json(STATE.findings)
+            findings = STATE.findings_snapshot()
+            if _as_bool((query.get("include_verified") or ["0"])[0]):
+                self.send_json({"findings": findings, "verified_findings": STATE.verified_snapshot()})
+            else:
+                self.send_json(findings)
             return
 
         if url_path.startswith("/api/findings/"):
             f_id = url_path.replace("/api/findings/", "").strip()
-            finding = next((f for f in STATE.findings if f["finding_id"] == f_id), None)
+            finding = STATE.get_finding(f_id)
             if finding:
                 self.send_json(finding)
             else:
@@ -2366,7 +4028,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
 
         if url_path == "/api/approvals":
             pending = [
-                f for f in STATE.findings
+                f for f in STATE.findings_snapshot()
                 if f.get("auto_apply_status") in ("NEEDS_APPROVAL", "ESCALATED")
             ]
             self.send_json(pending)
@@ -2408,24 +4070,44 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         # ----------------- REACT SPA STATIC ROUTING -----------------
         rel = parsed.path.lstrip("/")
         local_path = (DIST_DIR / rel).resolve() if rel else DIST_DIR.resolve()
+        serves_index = rel in ("", "index.html")
         if not local_path.is_relative_to(DIST_DIR.resolve()) or not local_path.exists() or local_path.is_dir():
             # Fallback to index.html for React Router SPA routes
             self.path = "/index.html"
+            serves_index = True
+
+        if serves_index and get_runtime_mode() == "local_agent":
+            self._send_local_index()
+            return
 
         return super().do_GET()
 
     def do_POST(self):
         parsed = urlparse(self.path)
         url_path = parsed.path.rstrip("/")
-
         try:
             content_len = max(0, int(self.headers.get("Content-Length", 0)))
         except ValueError:
             content_len = 0
+        if (
+            get_runtime_mode() == "local_agent"
+            and content_len > _MAX_UNAUTHENTICATED_BODY
+            and not self._token_ok(parse_qs(parsed.query))
+        ):
+            # Do not buffer large bodies for requests that are about to be refused.
+            self.close_connection = True
+            content_len = 0
+        # Read the body before any early error response: closing a socket with unread
+        # request data makes Windows reset the connection before the client sees the reply.
         body = self.rfile.read(content_len) if content_len > 0 else b"{}"
+        if not self._local_access_guard(url_path, parse_qs(parsed.query)):
+            return
+
         try:
             payload = json.loads(body.decode("utf-8")) if body else {}
         except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
             payload = {}
 
         # 1. Approve a finding
@@ -2450,26 +4132,137 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "Finding not found"}, status=HTTPStatus.NOT_FOUND)
                     return
 
-        # 1b. Export verified HCL .patch file (local_agent only)
+        # 1b. Export a unified-diff .patch for an IaC finding (local_agent only)
         if url_path.startswith("/api/approvals/") and url_path.endswith("/export-patch"):
             if not self._require_local_agent():
                 return
-            parts = url_path.split("/")
-            finding_id = parts[3] if len(parts) >= 4 else ""
-            target = next((f for f in STATE.findings if f["finding_id"] == finding_id), None)
+            finding_id = unquote(url_path[len("/api/approvals/") : -len("/export-patch")]).strip("/")
+            target = STATE.get_finding(finding_id)
             if not target:
                 self.send_json({"error": "Finding not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            if not LOCAL_ENGINE_AVAILABLE or export_finding_patch is None:
-                self.send_json({"error": "Patch exporter unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-            patch_path = export_finding_patch(target)
+            if export_patch_file is not None:
+                try:
+                    res = export_patch_file(target) or {}
+                except Exception as exc:
+                    self.send_json({"error": f"Patch export failed: {exc}", "finding_id": finding_id}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                if not res.get("ok"):
+                    self.send_json(
+                        {"error": res.get("error") or "This finding cannot be exported as a Terraform patch.", "finding_id": finding_id},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                patch_path = str(res.get("patch_path") or "")
+                content = res.get("content") or ""
+                applies_cleanly = bool(res.get("applies_cleanly"))
+            else:
+                # Builds without local_engine.remediation: legacy diff export.
+                if not LOCAL_ENGINE_AVAILABLE or export_finding_patch is None:
+                    self.send_json({"error": "Patch exporter unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                if not target.get("source_file"):
+                    self.send_json(
+                        {"error": "Patch export needs a Terraform (IaC) finding. Use the AWS CLI fix for live findings.", "finding_id": finding_id},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                legacy_path = export_finding_patch(target)
+                patch_path = str(legacy_path)
+                content = legacy_path.read_text(encoding="utf-8")
+                applies_cleanly = False
+            updated = STATE.set_remediation_status(
+                finding_id,
+                "PATCH_EXPORTED",
+                {"patch_path": patch_path, "applies_cleanly": applies_cleanly},
+            )
             self.send_json({
                 "success": True,
                 "finding_id": finding_id,
-                "patch_path": str(patch_path),
-                "content": patch_path.read_text(encoding="utf-8"),
+                "patch_path": patch_path,
+                "content": content,
+                "applies_cleanly": applies_cleanly,
+                "finding": updated,
             })
+            return
+
+        # 1c. Open a pull request with the fix in the finding's git repository (local_agent only)
+        if url_path.startswith("/api/approvals/") and url_path.endswith("/open-pr"):
+            if not self._require_local_agent():
+                return
+            finding_id = unquote(url_path[len("/api/approvals/") : -len("/open-pr")]).strip("/")
+            target = STATE.get_finding(finding_id)
+            if not target:
+                self.send_json({"error": "Finding not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            if open_pull_request is None:
+                self.send_json({"error": "Pull request helper unavailable in this build"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            push = _as_bool(payload.get("push", True))
+            try:
+                res = open_pull_request(target, push=push) or {}
+            except Exception as exc:
+                self.send_json({"error": f"Could not open a pull request: {exc}", "finding_id": finding_id}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if not res.get("ok"):
+                self.send_json(
+                    {
+                        "error": res.get("error") or res.get("message") or "Could not open a pull request.",
+                        "finding_id": finding_id,
+                        "branch": res.get("branch"),
+                        "message": res.get("message"),
+                    },
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            detail = {k: res.get(k) for k in ("branch", "commit", "pushed", "pr_url", "compare_url")}
+            updated = STATE.set_remediation_status(finding_id, "PR_OPENED", detail)
+            self.send_json({
+                "success": True,
+                "branch": res.get("branch"),
+                "commit": res.get("commit"),
+                "pushed": bool(res.get("pushed")),
+                "pr_url": res.get("pr_url"),
+                "compare_url": res.get("compare_url"),
+                "message": res.get("message") or "",
+                "finding": updated,
+            })
+            return
+
+        # 1d. Attack Map node marks (crown jewel / entry point overrides) (local_agent only)
+        if url_path.startswith("/api/graph/nodes/") and url_path.endswith("/marks"):
+            if not self._require_local_agent():
+                return
+            node_id = unquote(url_path[len("/api/graph/nodes/") : -len("/marks")])
+            if not node_id:
+                self.send_json({"error": "Missing node id"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            current = STATE.get_marks().get(node_id, {"crown_jewel": None, "entry": None})
+            new_vals: Dict[str, Optional[bool]] = {}
+            for field in ("crown_jewel", "entry"):
+                if field not in payload:
+                    new_vals[field] = current.get(field)
+                    continue
+                val = payload.get(field)
+                if val is not None and not isinstance(val, bool):
+                    self.send_json({"error": f"{field} must be true, false or null"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                new_vals[field] = val
+            marks = STATE.set_mark(node_id, new_vals["crown_jewel"], new_vals["entry"])
+            rescan_id: Optional[str] = None
+            rescan_note: Optional[str] = None
+            last = STATE.load_scan_params()
+            if last and STATE.has_live_scan():
+                job, active = start_scan_job(
+                    last["kind"], last["params"], rescan=True, rescan_of=STATE.scan_id
+                )
+                if job is not None:
+                    rescan_id = job["scan_id"]
+                else:
+                    rescan_note = f"A scan is already running ({active}); the mark applies from the next scan."
+            else:
+                rescan_note = "Saved. The mark applies from your next scan."
+            self.send_json({"marks": marks, "rescan_scan_id": rescan_id, "message": rescan_note})
             return
 
         # 2. Run live pipeline demo scenario
@@ -2500,88 +4293,33 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             })
             return
 
-        # 5. Scan local Terraform directory (local_agent only)
-        if url_path == "/api/scan/terraform":
+        # 5. Re-run the last scan (local_agent only)
+        if url_path == "/api/scan/rescan":
             if not self._require_local_agent():
                 return
-            if not LOCAL_ENGINE_AVAILABLE or scan_terraform_directory is None or run_local_scan_pipeline is None:
-                self.send_json({"error": "Local Terraform scanner unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            last = STATE.load_scan_params()
+            if not last:
+                self.send_json(
+                    {"error": "No previous scan to repeat. Run a scan first.", "code": "NO_PREVIOUS_SCAN"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
                 return
-            directory = payload.get("directory", "").strip()
-            region = payload.get("region", "ap-south-1")
-            if not directory:
-                self.send_json({"error": "Missing required field: directory"}, status=HTTPStatus.BAD_REQUEST)
-                return
-            try:
-                scan_res = scan_terraform_directory(directory, approved_regions=[region])
-                pipeline_res = run_local_scan_pipeline(scan_res, region=region)
-                STATE.apply_scan_payload(pipeline_res, org_name=payload.get("orgName"), region=region)
-                self.send_json({
-                    "success": True,
-                    "scan_id": pipeline_res["scan_id"],
-                    "source_type": "terraform",
-                    "target": scan_res["target"],
-                    "files_scanned": scan_res["files_scanned"],
-                    "opa_used": scan_res["opa_used"],
-                    "findings_count": len(pipeline_res["findings"]),
-                    "nodes_count": len(pipeline_res["graph"]["nodes"]),
-                    "edges_count": len(pipeline_res["graph"]["edges"]),
-                    "m2_status": pipeline_res["m2_status"],
-                })
-            except (FileNotFoundError, ValueError) as exc:
-                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            except Exception as exc:
-                self.send_json({"error": f"Terraform scan failed: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            self._handle_scan_request(
+                last["kind"], last["params"], async_mode=_as_bool(payload.get("async")), rescan=True
+            )
             return
 
-        # 6. Scan live AWS account (local_agent only, iam_guard enforced)
-        if url_path == "/api/scan/aws":
+        # 6. Scan Terraform folder / plan.json / GitHub repo / live AWS (local_agent only)
+        if url_path in ("/api/scan/terraform", "/api/scan/tfplan", "/api/scan/github", "/api/scan/aws"):
             if not self._require_local_agent():
                 return
-            if not LOCAL_ENGINE_AVAILABLE or scan_aws_account is None or run_local_scan_pipeline is None:
-                self.send_json({"error": "Local AWS scanner unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-            profile = payload.get("profile") or None
-            role_arn = payload.get("roleArn") or payload.get("role_arn") or None
-            external_id = payload.get("externalId") or payload.get("external_id") or None
-            region = payload.get("region", "ap-south-1")
+            kind = url_path.rsplit("/", 1)[-1]
             try:
-                scan_res = scan_aws_account(
-                    profile=profile,
-                    role_arn=role_arn,
-                    external_id=external_id,
-                    region=region,
-                )
-                pipeline_res = run_local_scan_pipeline(scan_res, region=region)
-                STATE.apply_scan_payload(
-                    pipeline_res,
-                    org_name=payload.get("orgName") or f"AWS {scan_res['account_id']}",
-                    region=region,
-                )
-                self.send_json({
-                    "success": True,
-                    "scan_id": pipeline_res["scan_id"],
-                    "source_type": "aws",
-                    "account_id": scan_res["account_id"],
-                    "identity": scan_res["identity"],
-                    "watchlist_warnings": scan_res.get("watchlist_warnings", []),
-                    "opa_used": scan_res["opa_used"],
-                    "findings_count": len(pipeline_res["findings"]),
-                    "nodes_count": len(pipeline_res["graph"]["nodes"]),
-                    "edges_count": len(pipeline_res["graph"]["edges"]),
-                    "m2_status": pipeline_res["m2_status"],
-                })
-            except IamGuardBlockedError as exc:
-                self.send_json(
-                    {
-                        "error": str(exc),
-                        "code": "IAM_GUARD_BLOCKED",
-                        "forbidden_permissions": getattr(exc, "forbidden", []),
-                    },
-                    status=HTTPStatus.FORBIDDEN,
-                )
-            except Exception as exc:
-                self.send_json({"error": f"AWS scan failed: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+                params = _normalize_scan_params(kind, payload)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._handle_scan_request(kind, params, async_mode=_as_bool(payload.get("async")), rescan=False)
             return
 
         # 7. Register local GGUF model into Ollama (local_agent only)
@@ -2665,53 +4403,6 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             self.send_json({"selected": selected, "cancelled": selected is None})
-            return
-
-        # 10. Shallow-clone GitHub / Git repository locally & scan Terraform (local_agent only)
-        if url_path == "/api/scan/github":
-            if not self._require_local_agent():
-                return
-            if (
-                not LOCAL_ENGINE_AVAILABLE
-                or clone_terraform_repo is None
-                or scan_terraform_directory is None
-                or run_local_scan_pipeline is None
-            ):
-                self.send_json({"error": "Local GitHub scanner unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-            repo_url = (payload.get("repoUrl") or payload.get("repo_url") or "").strip()
-            branch = (payload.get("branch") or "").strip() or None
-            subpath = (payload.get("subpath") or "").strip() or None
-            region = payload.get("region", "ap-south-1")
-            if not repo_url:
-                self.send_json({"error": "Missing required field: repoUrl"}, status=HTTPStatus.BAD_REQUEST)
-                return
-            try:
-                cloned = clone_terraform_repo(repo_url, branch=branch, subpath=subpath)
-                scan_res = scan_terraform_directory(cloned["scan_dir"], approved_regions=[region])
-                pipeline_res = run_local_scan_pipeline(scan_res, region=region)
-                default_org = f"GitHub ({Path(cloned['clone_dir']).name.rsplit('-', 1)[0]})"
-                STATE.apply_scan_payload(pipeline_res, org_name=payload.get("orgName") or default_org, region=region)
-                self.send_json({
-                    "success": True,
-                    "scan_id": pipeline_res["scan_id"],
-                    "source_type": "terraform",
-                    "repo_url": cloned["repo_url"],
-                    "branch": cloned.get("branch"),
-                    "subpath": cloned.get("subpath"),
-                    "commit": cloned.get("commit"),
-                    "target": scan_res["target"],
-                    "files_scanned": scan_res["files_scanned"],
-                    "opa_used": scan_res["opa_used"],
-                    "findings_count": len(pipeline_res["findings"]),
-                    "nodes_count": len(pipeline_res["graph"]["nodes"]),
-                    "edges_count": len(pipeline_res["graph"]["edges"]),
-                    "m2_status": pipeline_res["m2_status"],
-                })
-            except (ValueError, FileNotFoundError, RuntimeError) as exc:
-                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            except Exception as exc:
-                self.send_json({"error": f"GitHub Terraform scan failed: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         self.send_json({"error": "Not Found"}, status=HTTPStatus.NOT_FOUND)

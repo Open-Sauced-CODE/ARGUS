@@ -21,6 +21,15 @@ def render_hcl_diff(finding: Dict[str, Any]) -> Dict[str, str]:
     rule_id = finding.get("rule_id", "")
     raw_name = str(finding.get("resource_name") or finding.get("resource_id") or "resource").split("/")[-1].split(":")[-1]
     rname = re.sub(r"[^A-Za-z0-9_-]", "_", raw_name).strip("_") or "resource"
+    # Prefer a Terraform reference to the bucket resource over a quoted (possibly wrong) name.
+    hdr = re.search(r'resource\s+"aws_s3_bucket"\s+"([^"]+)"', before)
+    ref_m = re.search(r"aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket)", before)
+    if hdr:
+        bucket_ref = f"aws_s3_bucket.{hdr.group(1)}.id"
+    elif ref_m:
+        bucket_ref = f"aws_s3_bucket.{ref_m.group(1)}.id"
+    else:
+        bucket_ref = json.dumps(raw_name)
 
     if not ops:
         return {"before": before, "after": "# No patch operations proposed."}
@@ -40,7 +49,7 @@ def render_hcl_diff(finding: Dict[str, Any]) -> Dict[str, str]:
     lines: List[str] = []
     if ("encryption" in rule_id or "rule6a" in rule_id) and "rds" not in rule_id:
         lines.append(f'resource "aws_s3_bucket_server_side_encryption_configuration" "{rname}_sse" {{')
-        lines.append(f'  bucket = "{rname}"')
+        lines.append(f"  bucket = {bucket_ref}")
         lines.append("+ rule {")
         lines.append("+   apply_server_side_encryption_by_default {")
         lines.append('+     sse_algorithm = "aws:kms"')
@@ -50,7 +59,7 @@ def render_hcl_diff(finding: Dict[str, Any]) -> Dict[str, str]:
         lines.append("}")
     elif "public" in rule_id:
         lines.append(f'resource "aws_s3_bucket_public_access_block" "{rname}_pab" {{')
-        lines.append(f'  bucket = "{rname}"')
+        lines.append(f"  bucket = {bucket_ref}")
         for op in ops:
             attr = op.get("attr")
             val = json.dumps(op.get("value"))
@@ -58,37 +67,38 @@ def render_hcl_diff(finding: Dict[str, Any]) -> Dict[str, str]:
         lines.append("}")
     elif "versioning" in rule_id:
         lines.append(f'resource "aws_s3_bucket_versioning" "{rname}_ver" {{')
-        lines.append(f'  bucket = "{rname}"')
+        lines.append(f"  bucket = {bucket_ref}")
         lines.append("+ versioning_configuration {")
         lines.append('+   status = "Enabled"')
         lines.append("+ }")
         lines.append("}")
-    elif "logging" in rule_id:
+    elif "logging" in rule_id and "rule7" not in rule_id:
         lines.append(f'resource "aws_s3_bucket_logging" "{rname}_log" {{')
-        lines.append(f'  bucket        = "{rname}"')
-        lines.append('+ target_bucket = "central-dpdp-audit-logs"')
-        lines.append('+ target_prefix = "s3-access-logs/"')
+        lines.append(f"  bucket        = {bucket_ref}")
+        lines.append("+ target_bucket = var.argus_access_log_bucket # your central access-log bucket")
+        lines.append(f'+ target_prefix = "s3-access-logs/{rname}/"')
         lines.append("}")
     elif "lifecycle" in rule_id or "retention" in rule_id:
         lines.append(f'resource "aws_s3_bucket_lifecycle_configuration" "{rname}_lc" {{')
-        lines.append(f'  bucket = "{rname}"')
+        lines.append(f"  bucket = {bucket_ref}")
         lines.append("+ rule {")
-        lines.append('+   id     = "dpdp-retention"')
+        lines.append('+   id     = "argus-dpdp-retention"')
         lines.append('+   status = "Enabled"')
-        lines.append("+   expiration { days = 180 }")
+        lines.append("+   filter {}")
+        lines.append("+   expiration { days = var.argus_retention_days } # your documented retention period")
         lines.append("+ }")
         lines.append("}")
     elif "sg_open_ingress" in rule_id:
         lines.append(f'resource "aws_security_group" "{rname}" {{')
         lines.append("- cidr_blocks = [\"0.0.0.0/0\"]")
-        lines.append('+ cidr_blocks = ["10.0.0.0/16"] # Restricted internal CIDR')
+        lines.append("+ cidr_blocks = var.argus_allowed_ingress_cidrs # your trusted office/VPN ranges")
         lines.append("}")
     elif "rds" in rule_id:
         lines.append(f'resource "aws_db_instance" "{rname}" {{')
         lines.append("- storage_encrypted = false")
         lines.append("+ storage_encrypted = true")
         lines.append("}")
-    elif "rule7_detection" in rule_id or "cloudtrail" in rule_id:
+    elif "rule7" in rule_id or "cloudtrail" in rule_id:
         lines.append(f'resource "aws_cloudtrail" "{rname}_trail" {{')
         lines.append("- enable_logging = false")
         lines.append("+ enable_logging = true")
@@ -103,25 +113,34 @@ def render_hcl_diff(finding: Dict[str, Any]) -> Dict[str, str]:
 
 
 def export_finding_patch(finding: Dict[str, Any], exports_dir: Optional[Path] = None) -> Path:
-    """Write a unified .patch file for an approved/verified finding to disk."""
+    """Write ``<exports>/<finding_id>.patch`` and return its path.
+
+    IaC findings get a real unified diff from :func:`local_engine.remediation.export_patch_file`
+    (``git apply`` accepts it). Findings without an applicable patch (live/sample findings, escalated
+    findings, unsupported rules) get a commented note explaining why, never a fake diff.
+    """
+    from local_engine.remediation import export_patch_file
+
     out_dir = Path(exports_dir or get_exports_dir())
     out_dir.mkdir(parents=True, exist_ok=True)
-    fid = finding.get("finding_id", "finding")
-    diff = finding.get("diff") or render_hcl_diff(finding)
-    source_file = finding.get("source_file", "main.tf")
-    patch_path = out_dir / f"{fid}.patch"
+    exported = export_patch_file(finding, exports_dir=out_dir)
+    if exported.get("ok") and exported.get("patch_path"):
+        return Path(exported["patch_path"])
 
-    content = (
-        f"# ARGUS Verified Remediation Patch ({fid})\n"
-        f"# Rule: {finding.get('rule_id')}\n"
-        f"# Resource: {finding.get('resource_id')}\n"
-        f"# Source: {source_file}\n"
-        f"# Generated: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n\n"
-        f"--- a/{Path(str(source_file)).name}\n"
-        f"+++ b/{Path(str(source_file)).name}\n"
-        f"{diff.get('after', '')}\n"
-    )
-    patch_path.write_text(content, encoding="utf-8")
+    fid = finding.get("finding_id", "finding")
+    safe_fid = re.sub(r"[^A-Za-z0-9._-]", "-", str(fid)).strip(".-") or "finding"
+    patch_path = out_dir / f"{safe_fid}.patch"
+    reason = str(exported.get("error") or "no applicable patch")
+    note_lines = [
+        f"# ARGUS remediation note ({fid})",
+        f"# Rule: {finding.get('rule_id')}",
+        f"# Resource: {finding.get('resource_name') or finding.get('resource_id')}",
+        f"# Generated: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+        "#",
+        "# No machine-applicable patch was produced:",
+        *[f"#   {part}" for part in reason.splitlines() or [reason]],
+    ]
+    patch_path.write_text("\n".join(note_lines) + "\n", encoding="utf-8")
     return patch_path
 
 
@@ -150,7 +169,19 @@ def build_audit_bundle_zip(
         zf.writestr("compliance_dpdp.json", json.dumps(compliance, indent=2))
         zf.writestr("privacy_receipts.json", json.dumps(receipts, indent=2))
         for f in findings:
+            real_patch = None
+            try:
+                from local_engine.remediation import build_unified_patch
+
+                built = build_unified_patch(f, verify=False)
+                if built.get("ok"):
+                    real_patch = built["patch"]
+            except Exception:
+                real_patch = None
+            if real_patch:
+                zf.writestr(f"patches/{f.get('finding_id', 'patch')}.patch", real_patch)
+                continue
             diff = f.get("diff")
             if diff and diff.get("after"):
-                zf.writestr(f"patches/{f.get('finding_id', 'patch')}.patch", diff["after"])
+                zf.writestr(f"patches/{f.get('finding_id', 'patch')}.preview.txt", diff["after"])
     return buf.getvalue()

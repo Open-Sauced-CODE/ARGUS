@@ -8,11 +8,16 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
-OPA_BIN = Path(os.environ.get("OPA_BIN", r"D:\opa\opa.exe"))
+_opa_env = os.environ.get("OPA_BIN", "").strip()
+OPA_BIN = Path(_opa_env) if _opa_env else None
 ICON_PATH = ROOT / "packaging" / "argus.ico"
 
-if not OPA_BIN.exists():
-    raise FileNotFoundError(f"OPA binary not found for bundling: {OPA_BIN}")
+if OPA_BIN is None or not OPA_BIN.exists():
+    raise FileNotFoundError(
+        f"OPA binary not found for bundling (OPA_BIN={_opa_env or '<unset>'}). "
+        "Run packaging\\build_win.ps1, which resolves or downloads a verified OPA, "
+        "or set OPA_BIN to an opa.exe path."
+    )
 
 datas = [
     (str(ROOT / "dashboard" / "dist"), "dashboard/dist"),
@@ -22,6 +27,7 @@ datas = [
     (str(ROOT / "releases" / "manifest.json"), "releases"),
     (str(ROOT / "releases" / "benchmarks.json"), "releases"),
     (str(ROOT / "testbeds" / "sample_dpdp_infra"), "testbeds/sample_dpdp_infra"),
+    (str(ROOT / "deploy" / "aws"), "deploy/aws"),
     (str(ROOT / "demo.py"), "."),
 ]
 

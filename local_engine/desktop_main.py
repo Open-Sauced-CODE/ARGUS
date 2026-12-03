@@ -195,10 +195,13 @@ def run_smoke_test(smoke_log: Optional[str] = None) -> int:
             with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/api/local/status", timeout=5) as r:
                 loc = json.loads(r.read().decode("utf-8"))
                 assert r.status == 200 and loc["can_scan_local"] is True and loc["opa_ready"] is True
-            with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/api/local/models/discovered", timeout=5) as r:
-                assert r.status == 200
-            with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/api/local/aws-profiles", timeout=5) as r:
-                assert r.status == 200
+            from backend.api_server import get_session_token
+
+            for route in ("/api/local/models/discovered", "/api/local/aws-profiles"):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{route}")
+                req.add_header("X-Argus-Token", get_session_token())
+                with _NO_PROXY_OPENER.open(req, timeout=5) as r:
+                    assert r.status == 200
             with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/", timeout=5) as r:
                 html = r.read().decode("utf-8").lower()
                 assert r.status == 200 and "<!doctype html>" in html

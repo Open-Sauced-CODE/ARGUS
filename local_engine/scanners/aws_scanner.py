@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 from local_engine.graph.inmemory_session import LocalCartographySession
-from local_engine.paths import find_opa_binary, get_policy_dir
-from local_engine.scanners.terraform_scanner import _fallback_eval
+from local_engine.paths import find_opa_binary, get_policy_dir  # noqa: F401  (kept for callers/tests)
+from local_engine.scanners.terraform_scanner import (  # noqa: F401  (_fallback_eval kept for callers)
+    PERSONAL_DATA_CLASSES,
+    _fallback_eval,
+    data_class_from_tags,
+    evaluate_rego_items,
+    make_resource_row,
+    normalize_tags,
+)
 
 from privacy.iam_guard import (
     fetch_identity_policy_documents,
@@ -22,6 +30,110 @@ try:
 except Exception:
     opa_evaluate = None
     REGO_RUNNER_AVAILABLE = False
+
+
+def _iter(client: Any, operation: str, key: str, **kwargs: Any):
+    """Yield every item of `key` across all pages of a list/describe call.
+
+    Real accounts routinely exceed one page (IAM returns 100 roles per page by default), so
+    unpaginated calls silently miss resources. Falls back to a single call when the
+    operation has no paginator.
+    """
+    try:
+        can_page = client.can_paginate(operation) is True
+    except Exception:
+        can_page = False
+    if can_page:
+        for page in client.get_paginator(operation).paginate(**kwargs):
+            for item in page.get(key, []) or []:
+                yield item
+    else:
+        for item in getattr(client, operation)(**kwargs).get(key, []) or []:
+            yield item
+
+
+def _client_config():
+    try:
+        from botocore.config import Config  # type: ignore
+
+        return Config(retries={"mode": "adaptive", "max_attempts": 8}, user_agent_extra="argus-local-audit")
+    except Exception:
+        return None
+
+
+def _account_mfa_enabled(iam: Any) -> Optional[bool]:
+    """Root-account MFA from iam:GetAccountSummary (included in SecurityAudit). None if unreadable."""
+    try:
+        summary = iam.get_account_summary().get("SummaryMap", {})
+    except Exception:
+        return None
+    if "AccountMFAEnabled" not in summary:
+        return None
+    return int(summary.get("AccountMFAEnabled", 0)) == 1
+
+
+def _cloudtrail_logging(
+    aws_session: Any, ct: Any, region: str, config: Any
+) -> Tuple[Optional[bool], List[Dict[str, Any]]]:
+    """True if at least one trail visible from `region` is actively logging (GetTrailStatus.IsLogging).
+
+    A trail that exists but is stopped does not count. None means the status could not be read.
+    """
+    try:
+        trails = ct.describe_trails(includeShadowTrails=True).get("trailList", [])
+    except Exception:
+        return None, []
+    summary: List[Dict[str, Any]] = []
+    any_logging = False
+    unknown = False
+    for t in trails:
+        name = t.get("TrailARN") or t.get("Name")
+        home = t.get("HomeRegion") or region
+        client = ct
+        if home != region:
+            try:
+                client = aws_session.client("cloudtrail", region_name=home, **({"config": config} if config else {}))
+            except Exception:
+                client = ct
+        is_logging: Optional[bool]
+        try:
+            is_logging = bool(client.get_trail_status(Name=name).get("IsLogging", False))
+        except Exception:
+            is_logging = None
+            unknown = True
+        summary.append(
+            {
+                "name": t.get("Name"),
+                "home_region": home,
+                "multi_region": bool(t.get("IsMultiRegionTrail", False)),
+                "is_logging": is_logging,
+            }
+        )
+        any_logging = any_logging or bool(is_logging)
+    if any_logging:
+        return True, summary
+    if unknown:
+        return None, summary
+    return False, summary
+
+
+def _guardduty_enabled(gd: Any) -> Optional[bool]:
+    """True if a GuardDuty detector in this region is ENABLED. None if unreadable."""
+    if gd is None:
+        return None
+    try:
+        detector_ids = list(_iter(gd, "list_detectors", "DetectorIds"))
+    except Exception:
+        return None
+    if not detector_ids:
+        return False
+    for did in detector_ids:
+        try:
+            if str(gd.get_detector(DetectorId=did).get("Status", "")).upper() == "ENABLED":
+                return True
+        except Exception:
+            return None
+    return False
 
 
 class IamGuardBlockedError(PermissionError):
@@ -67,65 +179,117 @@ def _build_boto_session(
     return base_session
 
 
-def scan_aws_account(
-    *,
-    profile: Optional[str] = None,
-    role_arn: Optional[str] = None,
-    external_id: Optional[str] = None,
-    region: str = "ap-south-1",
-    approved_regions: Optional[List[str]] = None,
-    session: Any = None,
-    use_opa: bool = True,
-) -> Dict[str, Any]:
-    """Run iam_guard Step Zero check, then scan AWS control-plane metadata only."""
-    aws_session = session or _build_boto_session(
-        profile=profile, role_arn=role_arn, external_id=external_id, region=region
-    )
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
 
-    # MANDATORY STEP ZERO: Verify control-plane-only IAM access BEFORE touching resources
-    identity_name, policy_docs = fetch_identity_policy_documents(aws_session)
-    forbidden = find_forbidden_permissions(policy_docs)
-    watchlist = find_watchlist_permissions(policy_docs)
-    if forbidden:
-        raise IamGuardBlockedError(
-            f"Scan blocked by privacy.iam_guard for identity '{identity_name}': "
-            f"forbidden data-plane permissions detected ({', '.join(forbidden)}). "
-            "Use a read-only SecurityAudit identity without s3:GetObject or secret read rights.",
-            forbidden=forbidden,
-            identity=identity_name,
+ProgressFn = Callable[[str, float, Dict[str, Any]], None]
+_WORLD = ("0.0.0.0/0", "::/0")
+_ICMP = ("icmp", "icmpv6", "1", "58")
+
+
+def _error_code(exc: BaseException) -> str:
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        return str((resp.get("Error") or {}).get("Code") or "")
+    return ""
+
+
+def _short_error(exc: BaseException) -> str:
+    code = _error_code(exc)
+    msg = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    if code and code not in msg:
+        msg = f"{code}: {msg}"
+    return msg[:240]
+
+
+def _emit(on_progress: Optional[ProgressFn], stage: str, progress: float, counts: Dict[str, Any]) -> None:
+    if on_progress is None:
+        return
+    try:
+        on_progress(stage, max(0.0, min(1.0, float(progress))), dict(counts))
+    except Exception:
+        pass  # a broken progress callback must never fail the scan
+
+
+def _dedupe(seq: List[str]) -> List[str]:
+    out: List[str] = []
+    for s in seq:
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _list_or_empty(val: Any) -> List[Any]:
+    if val is None:
+        return []
+    return list(val) if isinstance(val, list) else [val]
+
+
+class _Acc:
+    """Rows collected for one account (merged across accounts at the end)."""
+
+    def __init__(self, account_id: str, label: str, warn: Callable[[str], None]):
+        self.account_id = account_id
+        self.label = label
+        self.warn = warn
+        self.eval_items: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        self.principals: List[Dict[str, Any]] = []
+        self.keys: List[Dict[str, Any]] = []
+        self.trusts: List[Dict[str, Any]] = []
+        self.buckets: List[Dict[str, Any]] = []
+        self.statements: List[Dict[str, Any]] = []
+        self.net_rules: List[Dict[str, Any]] = []
+        self.sg_vpcs: List[Dict[str, Any]] = []
+        self.resources: List[Dict[str, Any]] = []
+        self.profile_roles: Dict[str, List[str]] = {}
+
+    def item(self, rego_res: Dict[str, Any], *, rid: str, name: str, source_file: str, hcl_before: str, region: Optional[str]) -> None:
+        self.eval_items.append(
+            (
+                rego_res,
+                {
+                    "id": rid,
+                    "name": name,
+                    "source_file": source_file,
+                    "hcl_before": hcl_before,
+                    "account_id": self.account_id,
+                    "region": region,
+                },
+            )
         )
 
-    approved = approved_regions or [region]
-    s3 = aws_session.client("s3", region_name=region)
-    ec2 = aws_session.client("ec2", region_name=region)
-    iam = aws_session.client("iam", region_name=region)
-    rds = aws_session.client("rds", region_name=region)
-    ct = aws_session.client("cloudtrail", region_name=region)
-    sts = aws_session.client("sts", region_name=region)
+    def row(self, **kw: Any) -> None:
+        self.resources.append(make_resource_row(source="live", account_id=self.account_id, **kw))
 
-    caller = sts.get_caller_identity()
-    account_id = str(caller.get("Account", "unknown"))
 
-    eval_items: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
-    principals: List[Dict[str, Any]] = []
-    keys: List[Dict[str, Any]] = []
-    trusts: List[Dict[str, Any]] = []
-    buckets_graph: List[Dict[str, Any]] = []
-    statements_graph: List[Dict[str, Any]] = []
-    net_rules_graph: List[Dict[str, Any]] = []
-    sg_vpcs_graph: List[Dict[str, Any]] = []
+# ---------------------------------------------------------------------------
+# Global services (once per account): S3, IAM
+# ---------------------------------------------------------------------------
 
-    # 1. S3 Buckets (control-plane metadata only — zero GetObject)
-    bucket_list = s3.list_buckets().get("Buckets", [])
+
+def _scan_s3(acc: _Acc, s3: Any, home_region: str, approved: List[str]) -> None:
+    account_id = acc.account_id
+    try:
+        bucket_list = list(_iter(s3, "list_buckets", "Buckets"))
+    except Exception as exc:
+        acc.warn(f"S3 bucket listing failed ({_short_error(exc)}); buckets were not scanned.")
+        return
+    read_errors: Dict[str, int] = {}
+
+    def _note(op: str, exc: BaseException) -> None:
+        key = f"{op} ({_error_code(exc) or type(exc).__name__})"
+        read_errors[key] = read_errors.get(key, 0) + 1
+
     for b in bucket_list:
         bname = b["Name"]
         barn = f"arn:aws:s3:::{bname}"
-        b_region = region
+        b_region = home_region
         try:
             loc = s3.get_bucket_location(Bucket=bname).get("LocationConstraint")
             b_region = loc or "us-east-1"
-        except Exception:
-            pass
+        except Exception as exc:
+            _note("GetBucketLocation", exc)
 
         enc_enabled, enc_alg = False, "none"
         try:
@@ -133,8 +297,9 @@ def scan_aws_account(
             if rules:
                 enc_enabled = True
                 enc_alg = rules[0].get("ApplyServerSideEncryptionByDefault", {}).get("SSEAlgorithm", "AES256")
-        except Exception:
-            pass
+        except Exception as exc:
+            if _error_code(exc) not in ("ServerSideEncryptionConfigurationNotFoundError",):
+                _note("GetBucketEncryption", exc)
 
         pab = {
             "block_public_acls": False,
@@ -143,42 +308,63 @@ def scan_aws_account(
             "restrict_public_buckets": False,
         }
         try:
-            cfg = s3.get_public_access_block(Bucket=bname)["PublicAccessBlockConfiguration"]
+            pab_cfg = s3.get_public_access_block(Bucket=bname)["PublicAccessBlockConfiguration"]
             pab = {
-                "block_public_acls": bool(cfg.get("BlockPublicAcls", False)),
-                "block_public_policy": bool(cfg.get("BlockPublicPolicy", False)),
-                "ignore_public_acls": bool(cfg.get("IgnorePublicAcls", False)),
-                "restrict_public_buckets": bool(cfg.get("RestrictPublicBuckets", False)),
+                "block_public_acls": bool(pab_cfg.get("BlockPublicAcls", False)),
+                "block_public_policy": bool(pab_cfg.get("BlockPublicPolicy", False)),
+                "ignore_public_acls": bool(pab_cfg.get("IgnorePublicAcls", False)),
+                "restrict_public_buckets": bool(pab_cfg.get("RestrictPublicBuckets", False)),
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            if _error_code(exc) not in ("NoSuchPublicAccessBlockConfiguration",):
+                _note("GetPublicAccessBlock", exc)
 
         ver_status = "Suspended"
         try:
             ver_status = s3.get_bucket_versioning(Bucket=bname).get("Status", "Suspended") or "Suspended"
-        except Exception:
-            pass
+        except Exception as exc:
+            _note("GetBucketVersioning", exc)
 
         logging_enabled = False
         try:
             logging_enabled = bool(s3.get_bucket_logging(Bucket=bname).get("LoggingEnabled"))
-        except Exception:
-            pass
+        except Exception as exc:
+            _note("GetBucketLogging", exc)
 
-        has_lifecycle = False
+        # DPDP Rule 8 signal: an enabled lifecycle rule that actually expires objects.
+        # No configuration at all -> False. Unreadable -> unknown (warning, no finding asserted).
+        has_lifecycle: Optional[bool] = False
+        lifecycle_rules: List[Dict[str, Any]] = []
         try:
-            lc_rules = s3.get_bucket_lifecycle_configuration(Bucket=bname).get("Rules", [])
-            has_lifecycle = any(r.get("Status") == "Enabled" and r.get("Expiration") for r in lc_rules)
-        except Exception:
-            pass
+            lifecycle_rules = list(s3.get_bucket_lifecycle_configuration(Bucket=bname).get("Rules", []) or [])
+            has_lifecycle = any(
+                r.get("Status") == "Enabled"
+                and isinstance(r.get("Expiration"), dict)
+                and (r["Expiration"].get("Days") or r["Expiration"].get("Date"))
+                for r in lifecycle_rules
+                if isinstance(r, dict)
+            )
+        except Exception as exc:
+            if _error_code(exc) == "NoSuchLifecycleConfiguration":
+                has_lifecycle = False
+            elif _error_code(exc):
+                has_lifecycle = None
+                _note("GetBucketLifecycleConfiguration", exc)
+            else:
+                has_lifecycle = False
 
-        personal_data = any(k in bname.lower() for k in ("pii", "kyc", "patient", "health", "citizen", "customer"))
+        tags: Dict[str, str] = {}
         try:
-            tags = s3.get_bucket_tagging(Bucket=bname).get("TagSet", [])
-            if any(t.get("Key") == "contains_personal_data" and str(t.get("Value")).lower() == "true" for t in tags):
-                personal_data = True
-        except Exception:
-            pass
+            tags = normalize_tags(s3.get_bucket_tagging(Bucket=bname).get("TagSet", []))
+        except Exception as exc:
+            if _error_code(exc) not in ("NoSuchTagSet", ""):
+                _note("GetBucketTagging", exc)
+        data_class = data_class_from_tags(tags)
+        personal_data = (
+            any(k in bname.lower() for k in ("pii", "kyc", "patient", "health", "citizen", "customer"))
+            or str(tags.get("contains_personal_data", "")).lower() == "true"
+            or data_class in PERSONAL_DATA_CLASSES
+        )
 
         rego_res = {
             "resource_type": "AWSS3Bucket",
@@ -192,27 +378,218 @@ def scan_aws_account(
             **pab,
             "versioning_status": ver_status,
             "logging_enabled": logging_enabled,
-            "has_lifecycle_expiration": has_lifecycle,
+            "has_lifecycle_expiration": True if has_lifecycle is None else bool(has_lifecycle),
         }
-        eval_items.append(
-            (
-                rego_res,
-                {
-                    "id": barn,
-                    "name": bname,
-                    "source_file": f"aws://{account_id}/{b_region}/s3/{bname}",
-                    "hcl_before": json.dumps({k: v for k, v in rego_res.items() if k != "approved_regions"}, indent=2),
-                },
-            )
+        shown = {k: v for k, v in rego_res.items() if k != "approved_regions"}
+        if has_lifecycle is None:
+            rego_res["_lifecycle_unknown"] = True
+            shown["has_lifecycle_expiration"] = None
+        acc.item(
+            rego_res,
+            rid=barn,
+            name=bname,
+            source_file=f"aws://{account_id}/{b_region}/s3/{bname}",
+            hcl_before=json.dumps(shown, indent=2),
+            region=b_region,
         )
-        buckets_graph.append({"id": barn, "name": bname, "props": {"contains_personal_data": personal_data}})
+        acc.buckets.append({"id": barn, "name": bname, "props": {"contains_personal_data": personal_data}})
+        acc.row(
+            resource_id=barn,
+            name=bname,
+            rtype="aws_s3_bucket",
+            region=b_region,
+            tags=tags,
+            node_id=barn,
+            details={"lifecycle_expiration": has_lifecycle, "lifecycle_rules": len(lifecycle_rules)},
+        )
 
-    # 2. EC2 Security Groups
-    for sg in ec2.describe_security_groups().get("SecurityGroups", []):
+    if read_errors:
+        detail = ", ".join(f"{k} x{v}" for k, v in sorted(read_errors.items()))
+        acc.warn(f"Some S3 bucket settings could not be read ({detail}); affected checks may be inaccurate.")
+
+
+def _decode_policy(doc: Any) -> Any:
+    """IAM returns policy documents URL-encoded JSON on the wire; boto3 usually decodes them."""
+    if isinstance(doc, str):
+        try:
+            return json.loads(unquote(doc))
+        except Exception:
+            return {}
+    return doc
+
+
+def _policy_statements(doc: Any) -> List[Dict[str, Any]]:
+    doc = _decode_policy(doc)
+    raw = doc.get("Statement", []) if isinstance(doc, dict) else []
+    if isinstance(raw, dict):
+        raw = [raw]
+    return [s for s in raw if isinstance(s, dict)]
+
+
+def _add_statement(acc: _Acc, *, pid: str, pol_arn: str, pol_name: str, sidx: int, stmt: Dict[str, Any], source_file: str) -> None:
+    acts = _list_or_empty(stmt.get("Action"))
+    ress = _list_or_empty(stmt.get("Resource"))
+    stmt_id = f"{pol_arn}#stmt{sidx}"
+    acc.statements.append(
+        {
+            "pid": pid,
+            "polid": pol_arn,
+            "polname": pol_name,
+            "stmt_id": stmt_id,
+            "stmt_sid": stmt.get("Sid") or f"stmt{sidx}",
+            "effect": stmt.get("Effect", "Allow"),
+            "action": acts,
+            "resource": ress,
+        }
+    )
+    acc.item(
+        {"resource_type": "AWSPolicyStatement", "effect": stmt.get("Effect", "Allow"), "action": acts, "resource": ress},
+        rid=stmt_id,
+        name=pol_name,
+        source_file=source_file,
+        hcl_before=json.dumps(stmt, indent=2, default=str),
+        region=None,
+    )
+
+
+def _scan_iam(acc: _Acc, iam: Any) -> None:
+    _scan_users(acc, iam)
+    _scan_roles(acc, iam)
+
+    # Instance profiles -> roles (lets EC2 instances resolve to the role they run as)
+    try:
+        for prof in _iter(iam, "list_instance_profiles", "InstanceProfiles"):
+            parn = prof.get("Arn")
+            if parn:
+                acc.profile_roles[parn] = [r.get("Arn") for r in prof.get("Roles", []) or [] if r.get("Arn")]
+    except Exception as exc:
+        acc.warn(f"IAM instance profile listing failed ({_short_error(exc)}); EC2 instance roles could not be resolved.")
+
+
+def _scan_users(acc: _Acc, iam: Any) -> None:
+    """Users are iterated lazily so each page is followed by its users' access-key calls."""
+    key_failures = 0
+    try:
+        for u in _iter(iam, "list_users", "Users"):
+            key_failures += _scan_one_user(acc, iam, u)
+    except Exception as exc:
+        acc.warn(f"IAM user listing failed ({_short_error(exc)}); users and access keys may be incomplete.")
+    if key_failures:
+        acc.warn(f"Access keys could not be listed for {key_failures} IAM user(s).")
+
+
+def _scan_one_user(acc: _Acc, iam: Any, u: Dict[str, Any]) -> int:
+    uarn = u["Arn"]
+    uname = u["UserName"]
+    acc.principals.append({"id": uarn, "name": uname, "labels": ["AWSPrincipal", "AWSUser"]})
+    acc.row(resource_id=uarn, name=uname, rtype="aws_iam_user", region=None, tags=normalize_tags(u.get("Tags")), node_id=uarn)
+    try:
+        for k in _iter(iam, "list_access_keys", "AccessKeyMetadata", UserName=uname):
+            status = k.get("Status", "Active")
+            acc.keys.append({"uid": uarn, "kid": k["AccessKeyId"], "status": status})
+            acc.row(
+                resource_id=k["AccessKeyId"],
+                name=f"{uname} access key ****{str(k['AccessKeyId'])[-4:]}",
+                rtype="aws_iam_access_key",
+                region=None,
+                node_id=f"KEY:{k['AccessKeyId']}" if str(status).lower() == "active" else None,
+                details={"status": status, "user": uname},
+            )
+    except Exception:
+        return 1
+    return 0
+
+
+def _scan_roles(acc: _Acc, iam: Any) -> None:
+    """Roles, trust, attached and inline policies (lazy iteration, like users)."""
+    policy_failures = 0
+    try:
+        for role in _iter(iam, "list_roles", "Roles"):
+            policy_failures += _scan_one_role(acc, iam, role)
+    except Exception as exc:
+        acc.warn(f"IAM role listing failed ({_short_error(exc)}); roles and their policies may be incomplete.")
+    if policy_failures:
+        acc.warn(f"Policies could not be read for {policy_failures} IAM role policy listing(s); their permissions are missing from the graph.")
+
+
+def _scan_one_role(acc: _Acc, iam: Any, role: Dict[str, Any]) -> int:
+    account_id = acc.account_id
+    policy_failures = 0
+    rarn = role["Arn"]
+    rname = role["RoleName"]
+    acc.principals.append({"id": rarn, "name": rname, "labels": ["AWSPrincipal", "AWSRole"]})
+    acc.row(resource_id=rarn, name=rname, rtype="aws_iam_role", region=None, tags=normalize_tags(role.get("Tags")), node_id=rarn)
+    assume_doc = role.get("AssumeRolePolicyDocument") or {}
+    for stmt in _policy_statements(assume_doc):
+        princ = stmt.get("Principal", {})
+        if isinstance(princ, dict) and "AWS" in princ:
+            for p in _list_or_empty(princ["AWS"]):
+                acc.trusts.append({"rid": rarn, "pid": str(p)})
+    try:
+        for ap in _iter(iam, "list_attached_role_policies", "AttachedPolicies", RoleName=rname):
+            pol_arn = ap["PolicyArn"]
+            if pol_arn.startswith("arn:aws:iam::aws:policy/"):
+                if pol_arn.endswith("/AdministratorAccess"):
+                    stmt_id = f"{pol_arn}#stmt0"
+                    acc.statements.append(
+                        {
+                            "pid": rarn,
+                            "polid": pol_arn,
+                            "polname": ap.get("PolicyName", "AdministratorAccess"),
+                            "stmt_id": stmt_id,
+                            "stmt_sid": "AdminManaged",
+                            "effect": "Allow",
+                            "action": ["*"],
+                            "resource": ["*"],
+                        }
+                    )
+                    acc.item(
+                        {"resource_type": "AWSPolicyStatement", "effect": "Allow", "action": ["*"], "resource": ["*"]},
+                        rid=stmt_id,
+                        name=ap.get("PolicyName", "AdministratorAccess"),
+                        source_file=f"aws://{account_id}/iam/AdministratorAccess",
+                        hcl_before=json.dumps({"PolicyArn": pol_arn, "Role": rname}, indent=2),
+                        region=None,
+                    )
+                continue
+            ver = iam.get_policy(PolicyArn=pol_arn)["Policy"]["DefaultVersionId"]
+            doc = iam.get_policy_version(PolicyArn=pol_arn, VersionId=ver)["PolicyVersion"]["Document"]
+            for sidx, stmt in enumerate(_policy_statements(doc)):
+                _add_statement(
+                    acc, pid=rarn, pol_arn=pol_arn, pol_name=ap["PolicyName"], sidx=sidx, stmt=stmt,
+                    source_file=f"aws://{account_id}/iam/{ap['PolicyName']}",
+                )
+    except Exception:
+        policy_failures += 1
+    try:
+        for ip_name in _iter(iam, "list_role_policies", "PolicyNames", RoleName=rname):
+            doc = iam.get_role_policy(RoleName=rname, PolicyName=ip_name).get("PolicyDocument") or {}
+            pol_arn = f"arn:aws:iam::{account_id}:inline-policy/{rname}/{ip_name}"
+            for sidx, stmt in enumerate(_policy_statements(doc)):
+                _add_statement(
+                    acc, pid=rarn, pol_arn=pol_arn, pol_name=ip_name, sidx=sidx, stmt=stmt,
+                    source_file=f"aws://{account_id}/iam/{rname}/{ip_name}",
+                )
+    except Exception:
+        policy_failures += 1
+    return policy_failures
+
+
+# ---------------------------------------------------------------------------
+# Regional services: EC2 (SGs, instances), RDS, Lambda, GuardDuty
+# ---------------------------------------------------------------------------
+
+
+def _scan_security_groups(acc: _Acc, ec2: Any, region: str) -> set[str]:
+    """Returns the ids of groups with a world-open, non-ICMP inbound rule."""
+    account_id = acc.account_id
+    world_open: set[str] = set()
+    for sg in _iter(ec2, "describe_security_groups", "SecurityGroups"):
         sgid = sg["GroupId"]
         sgname = sg.get("GroupName", sgid)
         if sg.get("VpcId"):
-            sg_vpcs_graph.append({"sgid": sgid, "vpcid": sg["VpcId"]})
+            acc.sg_vpcs.append({"sgid": sgid, "vpcid": sg["VpcId"]})
+        open_ports: List[str] = []
         for idx, perm in enumerate(sg.get("IpPermissions", [])):
             proto = str(perm.get("IpProtocol", "-1"))
             fp = int(perm.get("FromPort", 0))
@@ -229,19 +606,16 @@ def scan_aws_account(
                     "fromport": fp,
                     "toport": tp,
                 }
-                eval_items.append(
-                    (
-                        rego_res,
-                        {
-                            "id": sgid,
-                            "name": sgname,
-                            "source_file": f"aws://{account_id}/{region}/ec2/{sgid}",
-                            "hcl_before": json.dumps(rego_res, indent=2),
-                        },
-                    )
+                acc.item(
+                    rego_res,
+                    rid=sgid,
+                    name=sgname,
+                    source_file=f"aws://{account_id}/{region}/ec2/{sgid}",
+                    hcl_before=json.dumps(rego_res, indent=2),
+                    region=region,
                 )
-                if cidr in ("0.0.0.0/0", "::/0"):
-                    net_rules_graph.append(
+                if cidr in _WORLD:
+                    acc.net_rules.append(
                         {
                             "rgid": cidr,
                             "rgrange": cidr,
@@ -253,218 +627,366 @@ def scan_aws_account(
                             "sgname": sgname,
                         }
                     )
-
-    # 3. IAM Users & Keys
-    for u in iam.list_users().get("Users", []):
-        uarn = u["Arn"]
-        uname = u["UserName"]
-        principals.append({"id": uarn, "name": uname, "labels": ["AWSPrincipal", "AWSUser"]})
-        try:
-            for k in iam.list_access_keys(UserName=uname).get("AccessKeyMetadata", []):
-                keys.append({"uid": uarn, "kid": k["AccessKeyId"], "status": k.get("Status", "Active")})
-        except Exception:
-            pass
-
-    # 4. IAM Roles & Attached Policies
-    for role in iam.list_roles().get("Roles", []):
-        rarn = role["Arn"]
-        rname = role["RoleName"]
-        principals.append({"id": rarn, "name": rname, "labels": ["AWSPrincipal", "AWSRole"]})
-        assume_doc = role.get("AssumeRolePolicyDocument") or {}
-        for stmt in assume_doc.get("Statement", []):
-            princ = stmt.get("Principal", {}) if isinstance(stmt, dict) else {}
-            if isinstance(princ, dict) and "AWS" in princ:
-                aws_ps = princ["AWS"] if isinstance(princ["AWS"], list) else [princ["AWS"]]
-                for p in aws_ps:
-                    trusts.append({"rid": rarn, "pid": str(p)})
-        try:
-            for ap in iam.list_attached_role_policies(RoleName=rname).get("AttachedPolicies", []):
-                pol_arn = ap["PolicyArn"]
-                if pol_arn.startswith("arn:aws:iam::aws:policy/"):
-                    if pol_arn.endswith("/AdministratorAccess"):
-                        stmt_id = f"{pol_arn}#stmt0"
-                        statements_graph.append(
-                            {
-                                "pid": rarn,
-                                "polid": pol_arn,
-                                "polname": ap.get("PolicyName", "AdministratorAccess"),
-                                "stmt_id": stmt_id,
-                                "stmt_sid": "AdminManaged",
-                                "effect": "Allow",
-                                "action": ["*"],
-                                "resource": ["*"],
-                            }
-                        )
-                        rego_res = {
-                            "resource_type": "AWSPolicyStatement",
-                            "effect": "Allow",
-                            "action": ["*"],
-                            "resource": ["*"],
-                        }
-                        eval_items.append(
-                            (
-                                rego_res,
-                                {
-                                    "id": stmt_id,
-                                    "name": ap.get("PolicyName", "AdministratorAccess"),
-                                    "source_file": f"aws://{account_id}/iam/AdministratorAccess",
-                                    "hcl_before": json.dumps({"PolicyArn": pol_arn, "Role": rname}, indent=2),
-                                },
-                            )
-                        )
-                    continue
-                ver = iam.get_policy(PolicyArn=pol_arn)["Policy"]["DefaultVersionId"]
-                doc = iam.get_policy_version(PolicyArn=pol_arn, VersionId=ver)["PolicyVersion"]["Document"]
-                for sidx, stmt in enumerate(doc.get("Statement", []) if isinstance(doc, dict) else []):
-                    acts = stmt.get("Action")
-                    acts = acts if isinstance(acts, list) else ([acts] if acts else [])
-                    ress = stmt.get("Resource")
-                    ress = ress if isinstance(ress, list) else ([ress] if ress else [])
-                    stmt_id = f"{pol_arn}#stmt{sidx}"
-                    statements_graph.append(
-                        {
-                            "pid": rarn,
-                            "polid": pol_arn,
-                            "polname": ap["PolicyName"],
-                            "stmt_id": stmt_id,
-                            "stmt_sid": stmt.get("Sid") or f"stmt{sidx}",
-                            "effect": stmt.get("Effect", "Allow"),
-                            "action": acts,
-                            "resource": ress,
-                        }
-                    )
-                    rego_res = {
-                        "resource_type": "AWSPolicyStatement",
-                        "effect": stmt.get("Effect", "Allow"),
-                        "action": acts,
-                        "resource": ress,
-                    }
-                    eval_items.append(
-                        (
-                            rego_res,
-                            {
-                                "id": stmt_id,
-                                "name": ap["PolicyName"],
-                                "source_file": f"aws://{account_id}/iam/{ap['PolicyName']}",
-                                "hcl_before": json.dumps(stmt, indent=2),
-                            },
-                        )
-                    )
-        except Exception:
-            pass
-        try:
-            for ip_name in iam.list_role_policies(RoleName=rname).get("PolicyNames", []):
-                doc = iam.get_role_policy(RoleName=rname, PolicyName=ip_name).get("PolicyDocument") or {}
-                pol_arn = f"arn:aws:iam::{account_id}:inline-policy/{rname}/{ip_name}"
-                raw_stmts = doc.get("Statement", []) if isinstance(doc, dict) else []
-                if isinstance(raw_stmts, dict):
-                    raw_stmts = [raw_stmts]
-                for sidx, stmt in enumerate(raw_stmts):
-                    if not isinstance(stmt, dict):
-                        continue
-                    acts = stmt.get("Action")
-                    acts = acts if isinstance(acts, list) else ([acts] if acts else [])
-                    ress = stmt.get("Resource")
-                    ress = ress if isinstance(ress, list) else ([ress] if ress else [])
-                    stmt_id = f"{pol_arn}#stmt{sidx}"
-                    statements_graph.append(
-                        {
-                            "pid": rarn,
-                            "polid": pol_arn,
-                            "polname": ip_name,
-                            "stmt_id": stmt_id,
-                            "stmt_sid": stmt.get("Sid") or f"stmt{sidx}",
-                            "effect": stmt.get("Effect", "Allow"),
-                            "action": acts,
-                            "resource": ress,
-                        }
-                    )
-                    rego_res = {
-                        "resource_type": "AWSPolicyStatement",
-                        "effect": stmt.get("Effect", "Allow"),
-                        "action": acts,
-                        "resource": ress,
-                    }
-                    eval_items.append(
-                        (
-                            rego_res,
-                            {
-                                "id": stmt_id,
-                                "name": ip_name,
-                                "source_file": f"aws://{account_id}/iam/{rname}/{ip_name}",
-                                "hcl_before": json.dumps(stmt, indent=2),
-                            },
-                        )
-                    )
-        except Exception:
-            pass
-
-    # 5. RDS Instances
-    try:
-        for db in rds.describe_db_instances().get("DBInstances", []):
-            dbid = db["DBInstanceIdentifier"]
-            rego_res = {
-                "resource_type": "AWSRDSInstance",
-                "storage_encrypted": bool(db.get("StorageEncrypted", False)),
-            }
-            eval_items.append(
-                (
-                    rego_res,
-                    {
-                        "id": dbid,
-                        "name": dbid,
-                        "source_file": f"aws://{account_id}/{region}/rds/{dbid}",
-                        "hcl_before": json.dumps(rego_res, indent=2),
-                    },
-                )
-            )
-    except Exception:
-        pass
-
-    # 6. CloudTrail
-    try:
-        trails = ct.describe_trails().get("trailList", [])
-        ct_enabled = len(trails) > 0
-        eval_items.append(
-            (
-                {
-                    "resource_type": "AWSAccount",
-                    "account_mfa_enabled": True,
-                    "cloudtrail_enabled": ct_enabled,
-                },
-                {
-                    "id": account_id,
-                    "name": f"aws-account-{account_id}",
-                    "source_file": f"aws://{account_id}/{region}/cloudtrail",
-                    "hcl_before": json.dumps({"cloudtrail_trails": len(trails)}, indent=2),
-                },
-            )
+                    if proto.strip().lower() not in _ICMP:
+                        world_open.add(sgid)
+                        open_ports.append("all" if proto == "-1" else f"{proto}/{fp}-{tp}")
+        acc.row(
+            resource_id=f"arn:aws:ec2:{region}:{account_id}:security-group/{sgid}",
+            name=sgname,
+            rtype="aws_security_group",
+            region=region,
+            tags=normalize_tags(sg.get("Tags")),
+            node_id=sgid,
+            details={"vpc_id": sg.get("VpcId"), "internet_open_ports": open_ports},
         )
-    except Exception:
-        pass
+    return world_open
 
-    opa_used = False
-    opa_bin = find_opa_binary() if use_opa else None
-    rego_inputs = [item[0] for item in eval_items]
-    if rego_inputs and opa_bin and REGO_RUNNER_AVAILABLE and opa_evaluate is not None:
+
+def _scan_instances(acc: _Acc, ec2: Any, region: str, world_open: set[str]) -> None:
+    account_id = acc.account_id
+    for reservation in _iter(ec2, "describe_instances", "Reservations"):
+        for inst in reservation.get("Instances", []) or []:
+            state = str((inst.get("State") or {}).get("Name", "")).lower()
+            if state in ("terminated", "shutting-down"):
+                continue
+            iid = inst.get("InstanceId", "")
+            tags = normalize_tags(inst.get("Tags"))
+            public_ip = inst.get("PublicIpAddress")
+            sg_ids = [g.get("GroupId") for g in inst.get("SecurityGroups", []) or [] if g.get("GroupId")]
+            prof_arn = (inst.get("IamInstanceProfile") or {}).get("Arn")
+            role_arns = acc.profile_roles.get(prof_arn, []) if prof_arn else []
+            open_sgs = [s for s in sg_ids if s in world_open]
+            exposed = bool(public_ip) and bool(open_sgs) and state in ("running", "pending", "stopped", "stopping", "")
+            role = role_arns[0] if role_arns else None
+            acc.row(
+                resource_id=f"arn:aws:ec2:{region}:{account_id}:instance/{iid}",
+                name=tags.get("Name") or iid,
+                rtype="aws_instance",
+                region=region,
+                tags=tags,
+                node_id=None,
+                entry_node=role if exposed else None,
+                entry_reason=(
+                    f"EC2 instance {iid} has public IP {public_ip} and security group(s) {', '.join(open_sgs)} open to the internet"
+                    if exposed
+                    else None
+                ),
+                details={
+                    "instance_id": iid,
+                    "state": state,
+                    "public_ip": public_ip,
+                    "security_groups": sg_ids,
+                    "instance_profile": prof_arn,
+                    "role_node": role,
+                    "internet_exposed": exposed,
+                },
+            )
+
+
+def _scan_rds(acc: _Acc, rds: Any, region: str) -> None:
+    account_id = acc.account_id
+    for db in _iter(rds, "describe_db_instances", "DBInstances"):
+        dbid = db["DBInstanceIdentifier"]
+        rego_res = {
+            "resource_type": "AWSRDSInstance",
+            "storage_encrypted": bool(db.get("StorageEncrypted", False)),
+        }
+        acc.item(
+            rego_res,
+            rid=dbid,
+            name=dbid,
+            source_file=f"aws://{account_id}/{region}/rds/{dbid}",
+            hcl_before=json.dumps(rego_res, indent=2),
+            region=region,
+        )
+        acc.row(
+            resource_id=db.get("DBInstanceArn") or f"arn:aws:rds:{region}:{account_id}:db:{dbid}",
+            name=dbid,
+            rtype="aws_db_instance",
+            region=region,
+            tags=normalize_tags(db.get("TagList")),
+            details={
+                "engine": db.get("Engine"),
+                "publicly_accessible": bool(db.get("PubliclyAccessible", False)),
+                "storage_encrypted": bool(db.get("StorageEncrypted", False)),
+            },
+        )
+
+
+def _scan_lambda(acc: _Acc, lam: Any, region: str) -> None:
+    url_failures = 0
+    for fn in _iter(lam, "list_functions", "Functions"):
+        fname = fn.get("FunctionName", "")
+        farn = fn.get("FunctionArn") or f"arn:aws:lambda:{region}:{acc.account_id}:function:{fname}"
+        role = fn.get("Role")
+        auth: Optional[str] = None
         try:
-            verdicts = opa_evaluate(rego_inputs, policy_dir=get_policy_dir(), opa=opa_bin)
-            opa_used = True
-        except Exception:
-            verdicts = None
-    else:
-        verdicts = None
+            auth = str(lam.get_function_url_config(FunctionName=fname).get("AuthType") or "") or None
+        except Exception as exc:
+            if _error_code(exc) != "ResourceNotFoundException":
+                url_failures += 1
+        public = auth == "NONE"
+        acc.row(
+            resource_id=farn,
+            name=fname,
+            rtype="aws_lambda_function",
+            region=region,
+            node_id=None,
+            entry_node=role if (public and role) else None,
+            entry_reason=f"Lambda {fname} has a public function URL (AuthType NONE)" if public else None,
+            details={
+                "runtime": fn.get("Runtime"),
+                "role_node": role,
+                "function_url_auth_type": auth,
+                "internet_exposed": public,
+            },
+        )
+    if url_failures:
+        acc.warn(f"Function URL settings could not be read for {url_failures} Lambda function(s) in {region}.")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def scan_aws_account(
+    profile: Optional[str] = None,
+    role_arn: Optional[str] = None,
+    external_id: Optional[str] = None,
+    region: str = "ap-south-1",
+    *,
+    regions: Optional[List[str]] = None,
+    targets: Optional[List[Dict[str, Any]]] = None,
+    on_progress: Optional[ProgressFn] = None,
+    approved_regions: Optional[List[str]] = None,
+    session: Any = None,
+    use_opa: bool = True,
+) -> Dict[str, Any]:
+    """Run the iam_guard Step Zero check for every target, then scan AWS control-plane metadata only.
+
+    `targets`: [{"profile"?, "role_arn"?, "external_id"?, "label"?}] scanned one after another and
+    merged; without it the single profile/role_arn/external_id identity is used. `regions`: regions
+    for regional services (EC2, RDS, Lambda, GuardDuty); IAM and S3 listing are global and run once
+    per account. `session` (single target only) injects a ready boto3-like session.
+    A failure in one service or region becomes a scan warning, not a failed scan.
+    """
+    region_list = _dedupe(list(regions or [])) or [region]
+    primary = region if region in region_list else region_list[0]
+    multi = bool(targets)
+    target_list: List[Dict[str, Any]] = (
+        [dict(t or {}) for t in targets]
+        if targets
+        else [{"profile": profile, "role_arn": role_arn, "external_id": external_id, "label": None}]
+    )
+    approved = approved_regions or [region]
+    config = _client_config()
+    cfg: Dict[str, Any] = {"config": config} if config is not None else {}
+    scan_warnings: List[str] = []
+    counts: Dict[str, Any] = {"accounts": 0, "regions": len(region_list), "resources": 0}
+
+    # ---- Phase 1: auth_check. Every identity passes iam_guard before ANY resource read. ----
+    authed: List[Dict[str, Any]] = []
+    first_error: Optional[BaseException] = None
+    _emit(on_progress, "auth_check", 0.0, counts)
+    for ti, tgt in enumerate(target_list):
+        label = str(tgt.get("label") or tgt.get("role_arn") or tgt.get("profile") or f"target-{ti + 1}")
+        try:
+            if session is not None and not multi:
+                aws_session = session
+            else:
+                aws_session = _build_boto_session(
+                    profile=tgt.get("profile"),
+                    role_arn=tgt.get("role_arn") or tgt.get("roleArn"),
+                    external_id=tgt.get("external_id") or tgt.get("externalId"),
+                    region=primary,
+                )
+            # MANDATORY STEP ZERO: verify control-plane-only IAM access BEFORE touching resources
+            identity_name, policy_docs = fetch_identity_policy_documents(aws_session)
+            forbidden = find_forbidden_permissions(policy_docs)
+            watchlist = find_watchlist_permissions(policy_docs)
+            if forbidden:
+                raise IamGuardBlockedError(
+                    f"Scan blocked by privacy.iam_guard for identity '{identity_name}'"
+                    + (f" (target {label})" if multi else "")
+                    + f": forbidden data-plane permissions detected ({', '.join(forbidden)}). "
+                    "Use a read-only SecurityAudit identity without s3:GetObject or secret read rights.",
+                    forbidden=forbidden,
+                    identity=identity_name,
+                )
+            sts = aws_session.client("sts", region_name=primary, **cfg)
+            caller = sts.get_caller_identity()
+            account_id = str(caller.get("Account", "unknown"))
+        except IamGuardBlockedError:
+            raise
+        except Exception as exc:
+            if not multi:
+                raise
+            first_error = first_error or exc
+            scan_warnings.append(f"Target {label}: could not authenticate ({_short_error(exc)}); it was skipped.")
+            _emit(on_progress, "auth_check", (ti + 1) / len(target_list), counts)
+            continue
+        if any(a["account_id"] == account_id for a in authed):
+            scan_warnings.append(f"Target {label}: account {account_id} was already scanned through another target; skipped.")
+        else:
+            authed.append(
+                {
+                    "session": aws_session,
+                    "account_id": account_id,
+                    "label": str(tgt.get("label") or account_id),
+                    "identity": identity_name,
+                    "watchlist": list(watchlist),
+                }
+            )
+            counts["accounts"] = len(authed)
+        _emit(on_progress, "auth_check", (ti + 1) / len(target_list), counts)
+
+    if not authed:
+        raise RuntimeError(
+            f"No AWS target could be scanned: {_short_error(first_error) if first_error else 'no targets given'}"
+        )
+
+    # ---- Phase 2: enumerate. Global services once per account, regional services per region. ----
+    accs: List[_Acc] = []
+    total_steps = len(authed) * (1 + len(region_list))
+    step = 0
+    _emit(on_progress, "enumerate", 0.0, counts)
+    for a in authed:
+        account_id = a["account_id"]
+        aws_session = a["session"]
+        prefix = f"[{a['label']}] " if multi else ""
+
+        def warn(msg: str, _prefix: str = prefix) -> None:
+            scan_warnings.append(_prefix + msg)
+
+        acc = _Acc(account_id, a["label"], warn)
+        accs.append(acc)
+
+        def client(name: str, rgn: str) -> Any:
+            try:
+                return aws_session.client(name, region_name=rgn, **cfg)
+            except Exception as exc:
+                warn(f"{name} client unavailable in {rgn} ({_short_error(exc)}); skipped.")
+                return None
+
+        # Global: S3 + IAM + account summary
+        s3 = client("s3", primary)
+        if s3 is not None:
+            _scan_s3(acc, s3, primary, approved)
+        iam = client("iam", primary)
+        mfa_enabled: Optional[bool] = None
+        if iam is not None:
+            _scan_iam(acc, iam)
+            mfa_enabled = _account_mfa_enabled(iam)
+        step += 1
+        counts["resources"] = sum(len(x.resources) for x in accs)
+        _emit(on_progress, "enumerate", step / total_steps, counts)
+
+        trail_summary: List[Dict[str, Any]] = []
+        ct_logging: Optional[bool] = None
+        for rgn in region_list:
+            ec2 = client("ec2", rgn)
+            world_open: set[str] = set()
+            if ec2 is not None:
+                try:
+                    world_open = _scan_security_groups(acc, ec2, rgn)
+                except Exception as exc:
+                    warn(f"EC2 security groups in {rgn} could not be read ({_short_error(exc)}).")
+                try:
+                    _scan_instances(acc, ec2, rgn, world_open)
+                except Exception as exc:
+                    warn(f"EC2 instances in {rgn} could not be read ({_short_error(exc)}).")
+            rds = client("rds", rgn)
+            if rds is not None:
+                try:
+                    _scan_rds(acc, rds, rgn)
+                except Exception as exc:
+                    warn(f"RDS instances in {rgn} could not be read ({_short_error(exc)}).")
+            lam = client("lambda", rgn)
+            if lam is not None:
+                try:
+                    _scan_lambda(acc, lam, rgn)
+                except Exception as exc:
+                    warn(f"Lambda functions in {rgn} could not be read ({_short_error(exc)}).")
+
+            if rgn == primary:
+                ct = client("cloudtrail", rgn)
+                if ct is not None:
+                    ct_logging, trail_summary = _cloudtrail_logging(aws_session, ct, rgn, config)
+            try:
+                gd: Any = aws_session.client("guardduty", region_name=rgn, **cfg)
+            except Exception:
+                gd = None
+            gd_enabled = _guardduty_enabled(gd)
+            if gd_enabled is None:
+                warn(f"Could not read GuardDuty detectors in {rgn}; GuardDuty was not evaluated.")
+
+            if rgn == primary:
+                # Account-level controls: root MFA, CloudTrail actually logging, GuardDuty enabled.
+                if mfa_enabled is None:
+                    warn("Could not read iam:GetAccountSummary; root-account MFA was not evaluated.")
+                if ct_logging is None:
+                    warn("Could not read CloudTrail trail status; logging was not evaluated.")
+                account_res: Dict[str, Any] = {"resource_type": "AWSAccount"}
+                # Only signals we could actually read are evaluated. The MFA rule treats a missing flag
+                # as a violation, so an unreadable MFA status is a scan warning, not a finding.
+                if mfa_enabled is not None:
+                    account_res["account_mfa_enabled"] = mfa_enabled
+                if ct_logging is not None:
+                    account_res["cloudtrail_enabled"] = ct_logging
+                if gd_enabled is not None:
+                    account_res["guardduty_enabled"] = gd_enabled
+                if mfa_enabled is not None or ct_logging is not None or gd_enabled is not None:
+                    if mfa_enabled is None:
+                        # Keep the account item for the CloudTrail/GuardDuty rules without asserting MFA state.
+                        account_res["account_mfa_enabled"] = True
+                        account_res["_mfa_unknown"] = True
+                    acc.item(
+                        account_res,
+                        rid=account_id,
+                        name=f"aws-account-{account_id}",
+                        source_file=f"aws://{account_id}/{rgn}/account",
+                        hcl_before=json.dumps(
+                            {
+                                "root_mfa_enabled": mfa_enabled,
+                                "cloudtrail_trails": trail_summary,
+                                "guardduty_enabled": gd_enabled,
+                            },
+                            indent=2,
+                        ),
+                        region=rgn,
+                    )
+            elif gd_enabled is not None:
+                # GuardDuty is regional: other scanned regions get their own detection item.
+                acc.item(
+                    {
+                        "resource_type": "AWSAccount",
+                        "account_mfa_enabled": True,
+                        "_mfa_evaluated_in": primary,
+                        "guardduty_enabled": gd_enabled,
+                    },
+                    rid=f"{account_id}:{rgn}",
+                    name=f"aws-account-{account_id} ({rgn})",
+                    source_file=f"aws://{account_id}/{rgn}/account",
+                    hcl_before=json.dumps({"region": rgn, "guardduty_enabled": gd_enabled}, indent=2),
+                    region=rgn,
+                )
+            step += 1
+            counts["resources"] = sum(len(x.resources) for x in accs)
+            _emit(on_progress, "enumerate", step / total_steps, counts)
+
+    # ---- Evaluate (Rego via OPA, or the shared deterministic mirror) and merge ----
+    eval_items = [it for acc in accs for it in acc.eval_items]
+    verdicts, opa_used, opa_bin, eval_warning = evaluate_rego_items(eval_items, use_opa=use_opa)
+    if eval_warning:
+        scan_warnings.append(eval_warning)
 
     raw_findings: List[Dict[str, Any]] = []
     seen = set()
     for idx, (rego_res, meta) in enumerate(eval_items):
-        if verdicts is not None:
-            deny_set = set(verdicts[idx].deny)
-            warn_set = set(verdicts[idx].warn)
-        else:
-            deny_set, warn_set = _fallback_eval(rego_res)
+        deny_set, warn_set = verdicts[idx]
         for rule_id in sorted(deny_set | warn_set):
-            key = (meta["id"], rule_id)
+            key = (meta.get("account_id"), meta["id"], rule_id)
             if key in seen:
                 continue
             seen.add(key)
@@ -479,29 +1001,68 @@ def scan_aws_account(
                     "source_file": meta["source_file"],
                     "hcl_before": meta["hcl_before"],
                     "attributes": dict(rego_res),
+                    "source": "live",
+                    "account_id": meta.get("account_id"),
+                    "region": meta.get("region"),
+                    "resource_address": None,
                 }
             )
 
-    session_graph = LocalCartographySession(
-        principals=principals,
-        keys=keys,
-        trusts=trusts,
-        buckets=buckets_graph,
-        bucket_tags=[],
-        statements=statements_graph,
-        net_rules=net_rules_graph,
-        sg_vpcs=sg_vpcs_graph,
-    )
+    def _merge(attr: str, key: Optional[str] = None) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for acc in accs:
+            for row in getattr(acc, attr):
+                if key is not None:
+                    if row.get(key) in seen_ids:
+                        continue
+                    seen_ids.add(row.get(key))
+                out.append(row)
+        return out
 
+    session_graph = LocalCartographySession(
+        principals=_merge("principals", "id"),
+        keys=_merge("keys"),
+        trusts=_merge("trusts"),
+        buckets=_merge("buckets", "id"),
+        bucket_tags=[],
+        statements=_merge("statements"),
+        net_rules=_merge("net_rules"),
+        sg_vpcs=_merge("sg_vpcs"),
+    )
+    resources = _merge("resources")
+    account_ids = [a["account_id"] for a in authed]
+    watchlist_all: List[str] = []
+    for a in authed:
+        for w in a["watchlist"]:
+            entry = f"[{a['label']}] {w}" if multi else w
+            if entry not in watchlist_all:
+                watchlist_all.append(entry)
+    counts["resources"] = len(resources)
+    _emit(on_progress, "enumerate", 1.0, counts)
+
+    first = authed[0]
+    if len(account_ids) == 1 and len(region_list) == 1:
+        target = f"aws://{first['account_id']}/{primary}"
+    else:
+        target = f"aws://{'+'.join(account_ids)}/{'+'.join(region_list)}"
     return {
         "source_type": "aws",
-        "target": f"aws://{account_id}/{region}",
-        "account_id": account_id,
-        "region": region,
-        "identity": identity_name,
-        "watchlist_warnings": watchlist,
+        "target": target,
+        "account_id": first["account_id"],
+        "account_ids": account_ids,
+        "accounts": [
+            {"account_id": a["account_id"], "label": a["label"], "identity": a["identity"], "watchlist": a["watchlist"]}
+            for a in authed
+        ],
+        "region": primary,
+        "regions": region_list,
+        "identity": first["identity"],
+        "watchlist_warnings": watchlist_all,
+        "scan_warnings": scan_warnings,
         "opa_used": opa_used,
         "opa_bin": opa_bin,
         "raw_findings": raw_findings,
         "session": session_graph,
+        "resources": resources,
     }

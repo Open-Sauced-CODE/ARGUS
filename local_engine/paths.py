@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -76,6 +78,34 @@ def get_exports_dir() -> Path:
     d = get_data_dir() / "exports"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+_EXTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9+=,.@:/_-]{16,1224}$")
+
+
+def get_or_create_external_id() -> str:
+    """Per-install sts:ExternalId for the ArgusScannerRole trust policy.
+
+    A uuid4 is generated once and stored in ``<data_dir>/external_id`` so the
+    CloudFormation parameter and the scanner's AssumeRole call always agree.
+    """
+    path = get_data_dir() / "external_id"
+    try:
+        existing = path.read_text(encoding="utf-8").strip()
+    except (FileNotFoundError, OSError):
+        existing = ""
+    if existing and _EXTERNAL_ID_RE.match(existing):
+        return existing
+    new_id = str(uuid.uuid4())
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(new_id, encoding="utf-8")
+    os.replace(tmp, path)
+    return new_id
+
+
+def get_deploy_dir() -> Path:
+    """Read-only deploy assets (CloudFormation templates for the scanner role)."""
+    return get_bundle_root() / "deploy" / "aws"
 
 
 def get_m2_status() -> Dict[str, Any]:

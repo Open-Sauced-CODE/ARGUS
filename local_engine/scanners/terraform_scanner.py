@@ -317,6 +317,7 @@ def _parse_tfvars_file(path: Path) -> Dict[str, str]:
 
 def _parse_tf_file(
     path: Path,
+    warnings: Optional[List[str]] = None,
 ) -> Tuple[
     List[Tuple[str, str, Dict[str, Any]]],
     List[Tuple[str, str, Dict[str, Any]]],
@@ -330,13 +331,22 @@ def _parse_tf_file(
     if path.suffix == ".json" or path.name.endswith(".tf.json"):
         try:
             parsed = json.loads(text)
-        except Exception:
+        except Exception as exc:
             parsed = {}
+            if warnings is not None:
+                warnings.append(f"Could not parse {path.name} as JSON ({exc}); its resources were skipped.")
     elif HCL2_AVAILABLE and hcl2 is not None:
         try:
             parsed = _clean_hcl_obj(hcl2.loads(text))
-        except Exception:
+        except Exception as exc:
             parsed = {}
+            if warnings is not None:
+                first = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else type(exc).__name__
+                warnings.append(f"Could not parse {path.name} as HCL ({first}); its resources were skipped.")
+    elif warnings is not None:
+        warnings.append(f"python-hcl2 is not installed; {path.name} could not be parsed.")
+    if not isinstance(parsed, dict):
+        parsed = {}
 
     tf_vars: Dict[str, str] = {}
     var_block = parsed.get("variable", [])
@@ -447,6 +457,8 @@ def _fallback_eval(resource: Dict[str, Any]) -> Tuple[set[str], set[str]]:
             deny.add("dpdp.rule6_account_mfa")
         if resource.get("cloudtrail_enabled") is False:
             deny.add("dpdp.rule7_detection")
+        if resource.get("guardduty_enabled") is False:
+            deny.add("dpdp.rule7_detection")
 
     return deny, warn
 
@@ -460,69 +472,149 @@ def _tfvars_sort_key(path: Path) -> Tuple[int, str]:
     return (0, str(path))
 
 
-def scan_terraform_directory(
-    directory: str | Path,
+# ---------------------------------------------------------------------------
+# Resource rows (contract 1.1) and shared helpers used by every scanner
+# ---------------------------------------------------------------------------
+
+# DataClassification values that mean "this resource holds personal data" for the DPDP rules.
+PERSONAL_DATA_CLASSES = frozenset({"personal", "pii", "sensitive"})
+# DataClassification values that make a resource a crown jewel on the attack map.
+CROWN_JEWEL_DATA_CLASSES = frozenset({"personal", "sensitive", "confidential", "pii", "restricted"})
+CROWN_JEWEL_TAG_KEYS = ("argus:crown-jewel", "argus:crown_jewel")
+
+
+def normalize_tags(raw: Any) -> Dict[str, str]:
+    """Return tags as a flat {str: str} dict from a Terraform map or an AWS TagSet list."""
+    if isinstance(raw, list):
+        if raw and all(isinstance(t, dict) and "Key" in t for t in raw):
+            return {str(t["Key"]): "" if t.get("Value") is None else str(t.get("Value")) for t in raw}
+        raw = raw[0] if raw and isinstance(raw[0], dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in raw.items():
+        if v is None or isinstance(v, (dict, list)):
+            continue
+        out[_strip_quotes(str(k))] = ("true" if v else "false") if isinstance(v, bool) else _strip_quotes(str(v))
+    return out
+
+
+def data_class_from_tags(tags: Dict[str, str]) -> Optional[str]:
+    """Lower-cased DataClassification tag value (key match ignores case, '-', '_' and ':')."""
+    for k, v in (tags or {}).items():
+        if re.sub(r"[^a-z]", "", str(k).lower()) == "dataclassification" and str(v).strip():
+            return str(v).strip().lower()
+    return None
+
+
+def is_crown_jewel_tagged(tags: Dict[str, str], data_class: Optional[str] = None) -> bool:
+    """True when tags mark a resource as a crown jewel (DataClassification or argus:crown-jewel=true)."""
+    dc = data_class if data_class is not None else data_class_from_tags(tags)
+    if dc in CROWN_JEWEL_DATA_CLASSES:
+        return True
+    lowered = {str(k).lower(): str(v).strip().lower() for k, v in (tags or {}).items()}
+    return any(lowered.get(k) == "true" for k in CROWN_JEWEL_TAG_KEYS)
+
+
+def make_resource_row(
     *,
-    approved_regions: Optional[List[str]] = None,
-    use_opa: bool = True,
+    resource_id: str,
+    name: str,
+    rtype: str,
+    source: str,
+    account_id: Optional[str] = None,
+    region: Optional[str] = None,
+    tags: Optional[Dict[str, str]] = None,
+    source_file: Optional[str] = None,
+    address: Optional[str] = None,
+    node_id: Optional[str] = None,
+    entry_node: Optional[str] = None,
+    entry_reason: Optional[str] = None,
+    details: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Scan local .tf / .tf.json / .tfvars files, evaluate via Rego, and return raw findings + LocalCartographySession."""
-    root = Path(directory).expanduser().resolve()
-    if not root.exists() or not root.is_dir():
-        raise FileNotFoundError(f"Terraform directory does not exist: {root}")
+    """Build one ResourceRow (contract 1.1).
 
-    tf_files = sorted(
-        p
-        for p in root.rglob("*")
-        if p.is_file()
-        and (p.suffix == ".tf" or p.name.endswith(".tf.json"))
-        and ".terraform" not in p.parts
-        and ".git" not in p.parts
-    )
-    if not tf_files:
-        raise ValueError(f"No .tf or .tf.json files found under {root}")
+    Extra keys beyond the contract: `node_id` (attack-graph node for this resource, if any),
+    `entry_node` / `entry_reason` (graph node that becomes an entry point because this resource
+    is reachable from the internet, e.g. the instance-profile role of a public EC2 instance) and
+    `details` (small, non-sensitive config facts such as public IP or function URL auth type).
+    """
+    tag_map = dict(tags or {})
+    return {
+        "resource_id": str(resource_id),
+        "name": str(name),
+        "type": rtype,
+        "account_id": account_id,
+        "region": region,
+        "source": source,
+        "tags": tag_map,
+        "data_class": data_class_from_tags(tag_map),
+        "source_file": source_file,
+        "address": address,
+        "node_id": node_id,
+        "entry_node": entry_node,
+        "entry_reason": entry_reason,
+        "details": dict(details or {}),
+    }
 
-    tfvars_files = sorted(
-        (
-            p
-            for p in root.rglob("*")
-            if p.is_file()
-            and (p.suffix == ".tfvars" or p.name.endswith(".tfvars.json"))
-            and ".terraform" not in p.parts
-            and ".git" not in p.parts
-        ),
-        key=_tfvars_sort_key,
-    )
 
-    approved = approved_regions or ["ap-south-1", "ap-south-2"]
-    default_region = approved[0]
+def evaluate_rego_items(
+    eval_items: List[Tuple[Dict[str, Any], Dict[str, Any]]], *, use_opa: bool = True
+) -> Tuple[List[Tuple[set[str], set[str]]], bool, Optional[str], Optional[str]]:
+    """Evaluate Rego inputs with OPA (ml.real_data.rego_runner) or the deterministic fallback.
 
-    # Collect parsed resources, data blocks, variable defaults, locals, and provider region
-    all_blocks: List[Tuple[Path, str, str, Dict[str, Any], str]] = []
-    raw_data_blocks: List[Tuple[Path, str, str, Dict[str, Any]]] = []
-    tf_vars: Dict[str, str] = {}
-    tf_locals: Dict[str, str] = {}
-    provider_region: Optional[str] = None
-    for path in tf_files:
-        blocks, data_blocks, file_vars, file_locals, prov_reg, text = _parse_tf_file(path)
-        tf_vars.update(file_vars)
-        tf_locals.update(file_locals)
-        if prov_reg and not provider_region:
-            provider_region = prov_reg
-        for rtype, rname, attrs in blocks:
-            snippet = _extract_hcl_snippet(text, rtype, rname, keyword="resource")
-            all_blocks.append((path, rtype, rname, attrs, snippet))
-        for dtype, dname, attrs in data_blocks:
-            raw_data_blocks.append((path, dtype, dname, attrs))
+    Returns (verdicts aligned with eval_items, opa_used, opa_bin, warning-or-None).
+    """
+    opa_bin = find_opa_binary() if use_opa else None
+    rego_inputs = [item[0] for item in eval_items]
+    warning: Optional[str] = None
+    if rego_inputs and opa_bin and REGO_RUNNER_AVAILABLE and opa_evaluate is not None:
+        try:
+            results = opa_evaluate(rego_inputs, policy_dir=get_policy_dir(), opa=opa_bin)
+            return [(set(r.deny), set(r.warn)) for r in results], True, opa_bin, None
+        except Exception as exc:
+            warning = f"OPA policy evaluation failed ({str(exc)[:200]}); used the built-in rule mirror instead."
+    elif rego_inputs and use_opa and not opa_bin:
+        warning = "OPA binary not found; findings come from the built-in rule mirror, not the Rego policies."
+    return [_fallback_eval(item) for item in rego_inputs], False, opa_bin, warning
 
-    # Apply *.tfvars / *.tfvars.json overrides on top of variable defaults
-    for vf in tfvars_files:
-        tf_vars.update(_parse_tfvars_file(vf))
 
-    if provider_region:
-        resolved_prov = _unwrap_str(provider_region, "", tf_vars, tf_locals)
-        if resolved_prov and not _is_unresolved_expr(resolved_prov):
-            default_region = resolved_prov
+def _ref_key(raw: Any, rtype: str, tf_vars: Dict[str, str], tf_locals: Dict[str, str]) -> Tuple[Optional[str], str]:
+    """(terraform name referenced as `<rtype>.<name>`, resolved literal string)."""
+    s = _unwrap_str(raw, "", tf_vars, tf_locals).strip()
+    m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(rtype)}\.([A-Za-z0-9_-]+)", s)
+    return (m.group(1) if m else None), s
+
+
+def _sf(path: Optional[Path]) -> Optional[str]:
+    return str(path) if path is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Shared analysis path for HCL directories and Terraform plan JSON
+# ---------------------------------------------------------------------------
+
+Block = Tuple[Optional[Path], str, str, Dict[str, Any], str, str]
+
+
+def _analyze_blocks(
+    all_blocks: List[Block],
+    raw_data_blocks: List[Tuple[Optional[Path], str, str, Dict[str, Any]]],
+    tf_vars: Dict[str, str],
+    tf_locals: Dict[str, str],
+    *,
+    default_region: str,
+    approved: List[str],
+    use_opa: bool,
+    fallback_source_file: Optional[str],
+    finding_prefix: str = "F-TF",
+) -> Dict[str, Any]:
+    """Map Terraform resource blocks to Rego inputs, attack-graph rows and resource rows.
+
+    `all_blocks` items are (path, type, name, attrs, hcl_snippet, address). `path` may be None when
+    the block came from a plan without a matching .tf file on disk.
+    """
+    scan_warnings: List[str] = []
 
     # Build data "aws_iam_policy_document" map once tf_vars are complete
     data_policy_docs: Dict[str, Dict[str, Any]] = {}
@@ -537,23 +629,32 @@ def scan_terraform_directory(
     users: Dict[str, Dict[str, Any]] = {}
     roles: Dict[str, Dict[str, Any]] = {}
     policies: Dict[str, Dict[str, Any]] = {}
+    profiles: Dict[str, Dict[str, Any]] = {}
+    instances: List[Dict[str, Any]] = []
+    lambdas: Dict[str, Dict[str, Any]] = {}
+    lambda_urls: List[Dict[str, Any]] = []
     keys: List[Dict[str, Any]] = []
     trusts: List[Dict[str, Any]] = []
     statements_graph: List[Dict[str, Any]] = []
     rds_instances: List[Dict[str, Any]] = []
     cloudtrail_enabled: Optional[bool] = None
+    cloudtrail_address: Optional[str] = None
+    cloudtrail_file: Optional[str] = None
+    # address -> {"name", "node_id", "region", ...} for resource rows
+    row_info: Dict[str, Dict[str, Any]] = {}
 
-    # Pass 1: primary entities (buckets, SGs, IAM users/roles/policies, RDS, CloudTrail)
-    for path, rtype, rname, attrs, snippet in all_blocks:
+    # Pass 1: primary entities (buckets, SGs, IAM users/roles/policies, RDS, CloudTrail, compute)
+    for path, rtype, rname, attrs, snippet, address in all_blocks:
         if rtype == "aws_s3_bucket":
             bname = _unwrap_str(attrs.get("bucket") or attrs.get("bucket_prefix"), rname, tf_vars, tf_locals)
             if not bname or _is_unresolved_expr(bname):
                 bname = rname
-            tags = attrs.get("tags") if isinstance(attrs.get("tags"), dict) else {}
-            if isinstance(tags, list) and tags and isinstance(tags[0], dict):
-                tags = tags[0]
+            tags = normalize_tags(attrs.get("tags"))
+            tags = {k: _unwrap_str(v, v, tf_vars, tf_locals) for k, v in tags.items()}
+            data_class = data_class_from_tags(tags)
             personal_data = (
                 str(tags.get("contains_personal_data", "")).lower() == "true"
+                or data_class in PERSONAL_DATA_CLASSES
                 or any(k in bname.lower() for k in ("pii", "kyc", "patient", "health", "citizen", "customer", "user"))
             )
             region = _unwrap_str(attrs.get("region"), default_region, tf_vars, tf_locals)
@@ -562,6 +663,7 @@ def scan_terraform_directory(
             inline_acl = _unwrap_str(attrs.get("acl"), "", tf_vars, tf_locals).lower()
             buckets[bname] = {
                 "tf_name": rname,
+                "address": address,
                 "name": bname,
                 "arn": f"arn:aws:s3:::{bname}",
                 "region": region,
@@ -579,11 +681,12 @@ def scan_terraform_directory(
                 "logging_enabled": False,
                 "has_lifecycle_expiration": False,
                 "tags": tags,
-                "source_file": str(path),
+                "source_file": _sf(path),
                 "hcl_before": snippet,
             }
             bucket_by_tf_name[rname] = bname
-            bucket_by_dir_tf_name[(str(path.parent), rname)] = bname
+            bucket_by_dir_tf_name[(str(path.parent) if path else "", rname)] = bname
+            row_info[address] = {"name": bname, "node_id": f"arn:aws:s3:::{bname}", "region": region}
 
             # Inline versioning / logging / SSE (Terraform AWS provider v3 style)
             if attrs.get("versioning"):
@@ -609,11 +712,13 @@ def scan_terraform_directory(
             sgs[rname] = {
                 "sgid": sgid,
                 "sgname": sgname,
+                "address": address,
                 "vpc_id": vpc_ref,
                 "ingress": _as_list(attrs.get("ingress")),
-                "source_file": str(path),
+                "source_file": _sf(path),
                 "hcl_before": snippet,
             }
+            row_info[address] = {"name": sgname, "node_id": sgid}
 
         elif rtype == "aws_iam_user":
             uname = _unwrap_str(attrs.get("name"), rname, tf_vars, tf_locals)
@@ -621,6 +726,7 @@ def scan_terraform_directory(
                 uname = rname
             uarn = f"arn:aws:iam::local:user/{uname}"
             users[rname] = {"id": uarn, "name": uname, "labels": ["AWSPrincipal", "AWSUser"]}
+            row_info[address] = {"name": uname, "node_id": uarn}
 
         elif rtype == "aws_iam_role":
             role_name = _unwrap_str(attrs.get("name"), rname, tf_vars, tf_locals)
@@ -628,6 +734,7 @@ def scan_terraform_directory(
                 role_name = rname
             rarn = f"arn:aws:iam::local:role/{role_name}"
             roles[rname] = {"id": rarn, "name": role_name, "labels": ["AWSPrincipal", "AWSRole"]}
+            row_info[address] = {"name": role_name, "node_id": rarn}
             assume_doc = _parse_policy_json(
                 attrs.get("assume_role_policy"), data_docs=data_policy_docs, tf_vars=tf_vars
             )
@@ -661,8 +768,9 @@ def scan_terraform_directory(
                             "effect": stmt.get("Effect", "Allow"),
                             "action": _as_list(stmt.get("Action")),
                             "resource": _as_list(stmt.get("Resource")),
-                            "source_file": str(path),
+                            "source_file": _sf(path),
                             "hcl_before": snippet,
+                            "address": address,
                         }
                     )
 
@@ -676,9 +784,11 @@ def scan_terraform_directory(
                 "polid": parn,
                 "polname": pname,
                 "doc": doc,
-                "source_file": str(path),
+                "address": address,
+                "source_file": _sf(path),
                 "hcl_before": snippet,
             }
+            row_info[address] = {"name": pname, "node_id": parn}
 
         elif rtype == "aws_db_instance":
             db_id = _unwrap_str(attrs.get("identifier"), rname, tf_vars, tf_locals)
@@ -695,21 +805,58 @@ def scan_terraform_directory(
                     "region": rds_region,
                     "approved_regions": approved,
                     "personal_data": True,
-                    "source_file": str(path),
+                    "source_file": _sf(path),
                     "hcl_before": snippet,
+                    "address": address,
                 }
             )
+            row_info[address] = {"name": db_id, "region": rds_region}
 
         elif rtype == "aws_cloudtrail":
             cloudtrail_enabled = _unwrap_bool(attrs.get("enable_logging"), True, tf_vars)
+            cloudtrail_address = address
+            cloudtrail_file = _sf(path)
+
+        elif rtype == "aws_iam_instance_profile":
+            pname = _unwrap_str(attrs.get("name"), rname, tf_vars, tf_locals)
+            if not pname or _is_unresolved_expr(pname):
+                pname = rname
+            profiles[rname] = {"name": pname, "role_raw": attrs.get("role"), "address": address}
+            row_info[address] = {"name": pname}
+
+        elif rtype == "aws_instance":
+            instances.append({"rname": rname, "attrs": attrs, "address": address, "path": path})
+
+        elif rtype == "aws_lambda_function":
+            fname = _unwrap_str(attrs.get("function_name"), rname, tf_vars, tf_locals)
+            if not fname or _is_unresolved_expr(fname):
+                fname = rname
+            lambdas[rname] = {"name": fname, "role_raw": attrs.get("role"), "address": address, "url_auth": None}
+            row_info[address] = {"name": fname}
+
+        elif rtype == "aws_lambda_function_url":
+            lambda_urls.append({"attrs": attrs, "address": address})
 
     # Helper lookup tables by resource name as well as TF identifier
     role_by_name = {v["name"]: v for v in roles.values()}
     user_by_name = {v["name"]: v for v in users.values()}
+    policy_by_name = {v["polname"]: v for v in policies.values()}
+
+    def _role_id(raw_ref: Any) -> Optional[str]:
+        key, lit = _ref_key(raw_ref, "aws_iam_role", tf_vars, tf_locals)
+        if key and key in roles:
+            return roles[key]["id"]
+        if lit in role_by_name:
+            return role_by_name[lit]["id"]
+        if ":role/" in lit:
+            tail = lit.rsplit("/", 1)[-1]
+            if tail in role_by_name:
+                return role_by_name[tail]["id"]
+        return None
 
     # Pass 2: companion resources (v4 S3 blocks, ACLs, IAM keys, inline policies, attachments)
-    for path, rtype, rname, attrs, snippet in all_blocks:
-        src_dir = str(path.parent)
+    for path, rtype, rname, attrs, snippet, address in all_blocks:
+        src_dir = str(path.parent) if path else ""
         if rtype == "aws_s3_bucket_public_access_block":
             bname = _resolve_bucket_ref(
                 attrs.get("bucket"),
@@ -724,7 +871,7 @@ def scan_terraform_directory(
                 buckets[bname]["ignore_public_acls"] = _unwrap_bool(attrs.get("ignore_public_acls"), False, tf_vars)
                 buckets[bname]["restrict_public_buckets"] = _unwrap_bool(attrs.get("restrict_public_buckets"), False, tf_vars)
                 buckets[bname]["hcl_before"] = snippet
-                buckets[bname]["source_file"] = str(path)
+                buckets[bname]["source_file"] = _sf(path)
 
         elif rtype == "aws_s3_bucket_acl":
             bname = _resolve_bucket_ref(
@@ -829,9 +976,10 @@ def scan_terraform_directory(
                 sgs[sg_key] = {
                     "sgid": f"sg-{sg_key}",
                     "sgname": sg_key,
+                    "address": address,
                     "vpc_id": "vpc-main",
                     "ingress": [],
-                    "source_file": str(path),
+                    "source_file": _sf(path),
                     "hcl_before": snippet,
                 }
             cidr4 = _unwrap_str(attrs.get("cidr_ipv4"), "", tf_vars, tf_locals)
@@ -845,6 +993,7 @@ def scan_terraform_directory(
                     "protocol": _unwrap_str(attrs.get("ip_protocol"), "-1", tf_vars, tf_locals),
                 }
             )
+            row_info[address] = {"name": sgs[sg_key]["sgname"], "node_id": sgs[sg_key]["sgid"]}
 
         elif rtype == "aws_iam_access_key":
             user_ref = _unwrap_str(attrs.get("user"), "", tf_vars, tf_locals)
@@ -859,25 +1008,20 @@ def scan_terraform_directory(
                 )
             )
             if uid:
-                keys.append(
-                    {
-                        "uid": uid,
-                        "kid": f"AKIA-{rname.upper()[:12]}",
-                        "status": _unwrap_str(attrs.get("status"), "Active", tf_vars, tf_locals),
-                    }
-                )
+                kid = f"AKIA-{rname.upper()[:12]}"
+                status = _unwrap_str(attrs.get("status"), "Active", tf_vars, tf_locals)
+                keys.append({"uid": uid, "kid": kid, "status": status})
+                row_info[address] = {
+                    "name": kid,
+                    "node_id": f"KEY:{kid}" if str(status).lower() == "active" else None,
+                }
 
         elif rtype in ("aws_iam_role_policy", "aws_iam_user_policy"):
             pname = _unwrap_str(attrs.get("name") or attrs.get("name_prefix"), rname, tf_vars, tf_locals) or rname
             doc = _parse_policy_json(attrs.get("policy"), data_docs=data_policy_docs, tf_vars=tf_vars)
             pid = None
             if rtype == "aws_iam_role_policy":
-                r_ref = _unwrap_str(attrs.get("role"), "", tf_vars, tf_locals)
-                rm = re.search(r"aws_iam_role\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", r_ref)
-                if rm and rm.group(1) in roles:
-                    pid = roles[rm.group(1)]["id"]
-                elif r_ref in role_by_name:
-                    pid = role_by_name[r_ref]["id"]
+                pid = _role_id(attrs.get("role"))
             else:
                 u_ref = _unwrap_str(attrs.get("user"), "", tf_vars, tf_locals)
                 um = re.search(r"aws_iam_user\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", u_ref)
@@ -887,6 +1031,7 @@ def scan_terraform_directory(
                     pid = user_by_name[u_ref]["id"]
 
             polid = f"arn:aws:iam::local:inline-policy/{rname}"
+            row_info[address] = {"name": pname, "node_id": polid}
             for idx, stmt in enumerate(_as_list(doc.get("Statement"))):
                 if not isinstance(stmt, dict):
                     continue
@@ -900,8 +1045,9 @@ def scan_terraform_directory(
                         "effect": stmt.get("Effect", "Allow"),
                         "action": _as_list(stmt.get("Action")),
                         "resource": _as_list(stmt.get("Resource")),
-                        "source_file": str(path),
+                        "source_file": _sf(path),
                         "hcl_before": snippet,
+                        "address": address,
                     }
                 )
 
@@ -909,6 +1055,8 @@ def scan_terraform_directory(
             pol_ref = _unwrap_str(attrs.get("policy_arn"), "", tf_vars, tf_locals)
             pm = re.search(r"aws_iam_policy\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", pol_ref)
             pol = policies.get(pm.group(1)) if pm else None
+            if pol is None and ":policy/" in pol_ref and not pol_ref.startswith("arn:aws:iam::aws:"):
+                pol = policy_by_name.get(pol_ref.rsplit("/", 1)[-1])
             target_pids: List[str] = []
             if rtype == "aws_iam_role_policy_attachment":
                 r_refs = [attrs.get("role")]
@@ -921,12 +1069,9 @@ def scan_terraform_directory(
                 u_refs = _as_list(attrs.get("users"))
 
             for raw_r in r_refs:
-                r_ref = _unwrap_str(raw_r, "", tf_vars, tf_locals)
-                rm = re.search(r"aws_iam_role\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", r_ref)
-                if rm and rm.group(1) in roles:
-                    target_pids.append(roles[rm.group(1)]["id"])
-                elif r_ref in role_by_name:
-                    target_pids.append(role_by_name[r_ref]["id"])
+                rid = _role_id(raw_r)
+                if rid:
+                    target_pids.append(rid)
 
             for raw_u in u_refs:
                 u_ref = _unwrap_str(raw_u, "", tf_vars, tf_locals)
@@ -953,6 +1098,7 @@ def scan_terraform_directory(
                                 "resource": _as_list(stmt.get("Resource")),
                                 "source_file": pol["source_file"],
                                 "hcl_before": pol["hcl_before"],
+                                "address": pol["address"],
                             }
                         )
                 elif pol_ref.endswith("/AdministratorAccess"):
@@ -966,10 +1112,14 @@ def scan_terraform_directory(
                             "effect": "Allow",
                             "action": ["*"],
                             "resource": ["*"],
-                            "source_file": str(path),
+                            "source_file": _sf(path),
                             "hcl_before": snippet,
+                            "address": address,
                         }
                     )
+
+        elif rtype == "aws_lambda_function_url":
+            pass  # resolved below, once every function is known
 
     # Ensure public ACLs override PAB status regardless of resource order
     for b in buckets.values():
@@ -1000,6 +1150,7 @@ def scan_terraform_directory(
                         "resource": _as_list(stmt.get("Resource")),
                         "source_file": pol["source_file"],
                         "hcl_before": pol["hcl_before"],
+                        "address": pol["address"],
                     }
                 )
 
@@ -1023,10 +1174,23 @@ def scan_terraform_directory(
             "logging_enabled": b["logging_enabled"],
             "has_lifecycle_expiration": b["has_lifecycle_expiration"],
         }
-        eval_items.append((rego_res, {"id": b["arn"], "name": b["name"], "source_file": b["source_file"], "hcl_before": b["hcl_before"]}))
+        eval_items.append(
+            (
+                rego_res,
+                {
+                    "id": b["arn"],
+                    "name": b["name"],
+                    "source_file": b["source_file"],
+                    "hcl_before": b["hcl_before"],
+                    "address": b["address"],
+                    "region": b["region"],
+                },
+            )
+        )
 
     net_rules_graph: List[Dict[str, Any]] = []
     sg_vpcs_graph: List[Dict[str, Any]] = []
+    world_open_sgids: set[str] = set()
     for sg in sgs.values():
         sg_vpcs_graph.append({"sgid": sg["sgid"], "vpcid": sg["vpc_id"]})
         for idx, ing in enumerate(sg["ingress"]):
@@ -1056,6 +1220,8 @@ def scan_terraform_directory(
                             "name": sg["sgname"],
                             "source_file": sg["source_file"],
                             "hcl_before": sg["hcl_before"],
+                            "address": sg["address"],
+                            "region": default_region,
                         },
                     )
                 )
@@ -1072,6 +1238,8 @@ def scan_terraform_directory(
                             "sgname": sg["sgname"],
                         }
                     )
+                    if str(proto).strip().lower() not in ("icmp", "icmpv6", "1", "58"):
+                        world_open_sgids.add(sg["sgid"])
 
     for st in statements_graph:
         rego_res = {
@@ -1088,6 +1256,8 @@ def scan_terraform_directory(
                     "name": st["polname"],
                     "source_file": st["source_file"],
                     "hcl_before": st["hcl_before"],
+                    "address": st.get("address"),
+                    "region": None,
                 },
             )
         )
@@ -1095,12 +1265,14 @@ def scan_terraform_directory(
     for rds in rds_instances:
         eval_items.append(
             (
-                {k: v for k, v in rds.items() if k not in ("source_file", "hcl_before", "id", "name")},
+                {k: v for k, v in rds.items() if k not in ("source_file", "hcl_before", "id", "name", "address")},
                 {
                     "id": rds["id"],
                     "name": rds["name"],
                     "source_file": rds["source_file"],
                     "hcl_before": rds["hcl_before"],
+                    "address": rds["address"],
+                    "region": rds["region"],
                 },
             )
         )
@@ -1116,40 +1288,88 @@ def scan_terraform_directory(
                 {
                     "id": "aws-account-local",
                     "name": "aws-account-local",
-                    "source_file": str(tf_files[0]),
+                    "source_file": cloudtrail_file or fallback_source_file,
                     "hcl_before": f"cloudtrail_enabled = {str(cloudtrail_enabled).lower()}",
+                    "address": cloudtrail_address,
+                    "region": default_region,
                 },
             )
         )
 
-    # Run OPA Rego (if available & enabled) or deterministic fallback
-    opa_used = False
-    opa_bin = find_opa_binary() if use_opa else None
-    rego_inputs = [item[0] for item in eval_items]
-    if rego_inputs and opa_bin and REGO_RUNNER_AVAILABLE and opa_evaluate is not None:
-        try:
-            verdicts = opa_evaluate(rego_inputs, policy_dir=get_policy_dir(), opa=opa_bin)
-            opa_used = True
-        except Exception:
-            verdicts = None
-    else:
-        verdicts = None
+    # Compute exposure: EC2 instances (public IP + world-open SG -> instance-profile role) and
+    # Lambda function URLs with authorization_type NONE (-> execution role).
+    sg_by_id = {sg["sgid"]: sg for sg in sgs.values()}
+    profile_by_name = {p["name"]: p for p in profiles.values()}
+    for inst in instances:
+        attrs = inst["attrs"]
+        public_ip = _unwrap_bool(attrs.get("associate_public_ip_address"), False, tf_vars)
+        sg_ids: List[str] = []
+        for raw_sg in _as_list(attrs.get("vpc_security_group_ids")) + _as_list(attrs.get("security_groups")):
+            key, lit = _ref_key(raw_sg, "aws_security_group", tf_vars, tf_locals)
+            if key and key in sgs:
+                sg_ids.append(sgs[key]["sgid"])
+            elif lit in sg_by_id:
+                sg_ids.append(lit)
+            else:
+                by_name = next((s["sgid"] for s in sgs.values() if s["sgname"] == lit), None)
+                if by_name:
+                    sg_ids.append(by_name)
+                elif lit:
+                    sg_ids.append(lit)
+        prof_key, prof_lit = _ref_key(attrs.get("iam_instance_profile"), "aws_iam_instance_profile", tf_vars, tf_locals)
+        prof = profiles.get(prof_key) if prof_key else profile_by_name.get(prof_lit)
+        role_id = _role_id(prof["role_raw"]) if prof else None
+        open_sgs = [s for s in sg_ids if s in world_open_sgids]
+        exposed = bool(public_ip and open_sgs)
+        row_info[inst["address"]] = {
+            "name": _unwrap_str((normalize_tags(attrs.get("tags")) or {}).get("Name"), inst["rname"], tf_vars, tf_locals),
+            "entry_node": role_id if (exposed and role_id) else None,
+            "entry_reason": (
+                f"EC2 instance {inst['address']} has a public IP and security group(s) {', '.join(open_sgs)} open to the internet"
+                if exposed
+                else None
+            ),
+            "details": {
+                "public_ip": public_ip,
+                "security_groups": sg_ids,
+                "instance_profile": prof["name"] if prof else (prof_lit or None),
+                "role_node": role_id,
+                "internet_exposed": exposed,
+            },
+        }
+
+    lambda_by_name = {v["name"]: v for v in lambdas.values()}
+    for url in lambda_urls:
+        attrs = url["attrs"]
+        key, lit = _ref_key(attrs.get("function_name"), "aws_lambda_function", tf_vars, tf_locals)
+        fn = lambdas.get(key) if key else lambda_by_name.get(lit)
+        auth = _unwrap_str(attrs.get("authorization_type"), "AWS_IAM", tf_vars, tf_locals).upper()
+        if fn is not None:
+            fn["url_auth"] = auth
+        row_info[url["address"]] = {"name": fn["name"] if fn else (lit or url["address"]), "details": {"authorization_type": auth}}
+    for fn in lambdas.values():
+        role_id = _role_id(fn["role_raw"])
+        public = fn["url_auth"] == "NONE"
+        info = row_info.setdefault(fn["address"], {"name": fn["name"]})
+        info["details"] = {"function_url_auth_type": fn["url_auth"], "role_node": role_id, "internet_exposed": public}
+        if public and role_id:
+            info["entry_node"] = role_id
+            info["entry_reason"] = f"Lambda {fn['name']} has a public function URL (authorization_type NONE)"
+
+    verdicts, opa_used, opa_bin, eval_warning = evaluate_rego_items(eval_items, use_opa=use_opa)
+    if eval_warning:
+        scan_warnings.append(eval_warning)
 
     raw_findings: List[Dict[str, Any]] = []
     seen_keys = set()
     for idx, (rego_res, meta) in enumerate(eval_items):
-        if verdicts is not None:
-            deny_set = set(verdicts[idx].deny)
-            warn_set = set(verdicts[idx].warn)
-        else:
-            deny_set, warn_set = _fallback_eval(rego_res)
-
+        deny_set, warn_set = verdicts[idx]
         for rule_id in sorted(deny_set | warn_set):
             key = (meta["id"], rule_id)
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            fid = f"F-TF-{len(raw_findings) + 1:03d}"
+            fid = f"{finding_prefix}-{len(raw_findings) + 1:03d}"
             raw_findings.append(
                 {
                     "finding_id": fid,
@@ -1161,6 +1381,10 @@ def scan_terraform_directory(
                     "source_file": meta["source_file"],
                     "hcl_before": meta["hcl_before"],
                     "attributes": dict(rego_res),
+                    "resource_address": meta.get("address"),
+                    "source": "iac",
+                    "account_id": None,
+                    "region": meta.get("region"),
                 }
             )
 
@@ -1178,20 +1402,135 @@ def scan_terraform_directory(
         sg_vpcs=sg_vpcs_graph,
     )
 
+    resources: List[Dict[str, Any]] = []
+    for path, rtype, rname, attrs, _snippet, address in all_blocks:
+        info = row_info.get(address, {})
+        tags = normalize_tags(attrs.get("tags"))
+        tags = {k: _unwrap_str(v, v, tf_vars, tf_locals) for k, v in tags.items()}
+        resources.append(
+            make_resource_row(
+                resource_id=address,
+                name=info.get("name") or rname,
+                rtype=rtype,
+                source="iac",
+                account_id=None,
+                region=info.get("region") or default_region,
+                tags=tags,
+                source_file=_sf(path),
+                address=address,
+                node_id=info.get("node_id"),
+                entry_node=info.get("entry_node"),
+                entry_reason=info.get("entry_reason"),
+                details=info.get("details"),
+            )
+        )
+
     return {
-        "source_type": "terraform",
-        "target": str(root),
-        "files_scanned": [str(p) for p in tf_files],
-        "tfvars_loaded": [str(p) for p in tfvars_files],
         "opa_used": opa_used,
         "opa_bin": opa_bin,
         "raw_findings": raw_findings,
         "session": session,
+        "resources": resources,
+        "scan_warnings": scan_warnings,
         "resource_counts": {
             "buckets": len(buckets),
             "security_groups": len(sgs),
             "iam_principals": len(users) + len(roles),
             "iam_statements": len(statements_graph),
             "rds_instances": len(rds_instances),
+            "ec2_instances": len(instances),
+            "lambda_functions": len(lambdas),
         },
+    }
+
+
+def scan_terraform_directory(
+    directory: str | Path,
+    *,
+    approved_regions: Optional[List[str]] = None,
+    use_opa: bool = True,
+) -> Dict[str, Any]:
+    """Scan local .tf / .tf.json / .tfvars files, evaluate via Rego, and return raw findings + LocalCartographySession."""
+    root = Path(directory).expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(f"Terraform directory does not exist: {root}")
+
+    tf_files = sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file()
+        and (p.suffix == ".tf" or p.name.endswith(".tf.json"))
+        and ".terraform" not in p.parts
+        and ".git" not in p.parts
+    )
+    if not tf_files:
+        raise ValueError(f"No .tf or .tf.json files found under {root}")
+
+    tfvars_files = sorted(
+        (
+            p
+            for p in root.rglob("*")
+            if p.is_file()
+            and (p.suffix == ".tfvars" or p.name.endswith(".tfvars.json"))
+            and ".terraform" not in p.parts
+            and ".git" not in p.parts
+        ),
+        key=_tfvars_sort_key,
+    )
+
+    approved = approved_regions or ["ap-south-1", "ap-south-2"]
+    default_region = approved[0]
+    parse_warnings: List[str] = []
+
+    # Collect parsed resources, data blocks, variable defaults, locals, and provider region
+    all_blocks: List[Block] = []
+    raw_data_blocks: List[Tuple[Optional[Path], str, str, Dict[str, Any]]] = []
+    tf_vars: Dict[str, str] = {}
+    tf_locals: Dict[str, str] = {}
+    provider_region: Optional[str] = None
+    for path in tf_files:
+        blocks, data_blocks, file_vars, file_locals, prov_reg, text = _parse_tf_file(path, parse_warnings)
+        tf_vars.update(file_vars)
+        tf_locals.update(file_locals)
+        if prov_reg and not provider_region:
+            provider_region = prov_reg
+        for rtype, rname, attrs in blocks:
+            snippet = _extract_hcl_snippet(text, rtype, rname, keyword="resource")
+            all_blocks.append((path, rtype, rname, attrs, snippet, f"{rtype}.{rname}"))
+        for dtype, dname, attrs in data_blocks:
+            raw_data_blocks.append((path, dtype, dname, attrs))
+
+    # Apply *.tfvars / *.tfvars.json overrides on top of variable defaults
+    for vf in tfvars_files:
+        tf_vars.update(_parse_tfvars_file(vf))
+
+    if provider_region:
+        resolved_prov = _unwrap_str(provider_region, "", tf_vars, tf_locals)
+        if resolved_prov and not _is_unresolved_expr(resolved_prov):
+            default_region = resolved_prov
+
+    analysis = _analyze_blocks(
+        all_blocks,
+        raw_data_blocks,
+        tf_vars,
+        tf_locals,
+        default_region=default_region,
+        approved=approved,
+        use_opa=use_opa,
+        fallback_source_file=str(tf_files[0]),
+        finding_prefix="F-TF",
+    )
+
+    return {
+        "source_type": "terraform",
+        "target": str(root),
+        "files_scanned": [str(p) for p in tf_files],
+        "tfvars_loaded": [str(p) for p in tfvars_files],
+        "opa_used": analysis["opa_used"],
+        "opa_bin": analysis["opa_bin"],
+        "raw_findings": analysis["raw_findings"],
+        "session": analysis["session"],
+        "resources": analysis["resources"],
+        "scan_warnings": parse_warnings + analysis["scan_warnings"],
+        "resource_counts": analysis["resource_counts"],
     }
