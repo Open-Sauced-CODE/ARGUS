@@ -547,8 +547,8 @@ def check_heldout_decision(root: Path) -> CheckResult:
         return CheckResult("Held-out decision doc", False, "HELDOUT_DECISION.md not found at docs/phase6_shaurya/HELDOUT_DECISION.md")
 
     text = dec_file.read_text(encoding="utf-8")
-    has_path_a = "PATH A (OOF ingested)" in text
-    has_path_b = "PATH B (S4 not certified)" in text
+    has_path_a = "PATH A (OOF ingested)" in text or "PATH A (OOF ingested;" in text
+    has_path_b = "PATH B (S4 not certified)" in text or "PATH B (S4 not certified;" in text
 
     if not (has_path_a ^ has_path_b):
         return CheckResult(

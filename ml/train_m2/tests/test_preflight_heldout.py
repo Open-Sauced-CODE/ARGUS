@@ -996,6 +996,8 @@ def test_check_artifact_hashes_rejects_hardened_chain_tampering(clean_preflight_
 def test_real_preflight_on_committed_tree_fails_only_heldout_decision():
     """On the real repo (skipping git & suite recursion), Check 5 (gen 1) & Check 6 pass; Check 7 fails."""
     root = repo_root()
+    if (root / "docs" / "phase6_shaurya" / "HELDOUT_DECISION.md").is_file():
+        pytest.skip("HELDOUT_DECISION.md is present (Stage 3 decision committed)")
     missing = [rel for rel in PH.ARTIFACT_RELPATHS.values() if not (root / rel).is_file()]
     if missing:
         pytest.skip(f"gitignored out/ artifacts not present in checkout: {missing[0]}")
@@ -1016,3 +1018,18 @@ def test_real_preflight_on_committed_tree_fails_only_heldout_decision():
 
     splits_res = next(r for r in results if r.name == "Splits internal hash")
     assert splits_res.passed, splits_res.detail
+
+
+def test_heldout_decision_accepts_semicolon_details_and_written_by(tmp_path: Path):
+    """PATH B with semicolon metadata and Written-by authorship line passes Check 7."""
+    dec_dir = tmp_path / "docs" / "phase6_shaurya"
+    dec_dir.mkdir(parents=True, exist_ok=True)
+    (dec_dir / "HELDOUT_DECISION.md").write_text(
+        "Decided by: Shaurya (human)\n"
+        "Date: 2026-12-05\n"
+        "PATH B (S4 not certified; clean-cluster count: 183; auto-apply OFF; criteria C4, C5, C6 failed in P6N-FINAL)\n"
+        "Written-by: AI agent, at the owner's explicit written instruction dated 2026-12-05; the owner did not type this file.\n",
+        encoding="utf-8",
+    )
+    res = PH.check_heldout_decision(tmp_path)
+    assert res.passed, res.detail
