@@ -156,3 +156,41 @@ def test_run_protocol_never_opens_heldout_files_when_keys_empty(tmp_path: Path, 
     assert ("sft_gate_only", "heldout_unseen92") in res
     assert res[("sft_gate_only", "heldout_unseen92")]["n_decisions"] == 0
     assert not any("/held_out/" in p for p in opened)
+
+
+def test_run_protocol_multi_pair_and_resume_unlogged(tmp_path: Path):
+    """Multi-pair run_protocol logs each pair once, and resume_unlogged skips logged pairs."""
+    root = repo_root()
+    if not (root / "ml" / "train_m2" / "out" / "labels" / "harvest" / "sft.jsonl").is_file():
+        pytest.skip("gitignored harvest labels not present in checkout")
+
+    log_path = tmp_path / "RUN_LOG.md"
+    prereg = tmp_path / "PREREG.md"
+    prereg.write_text("# prereg\n", encoding="utf-8")
+
+    # First run logs pair 1
+    res1 = RP.run_protocol(
+        root=root,
+        pairs=[("sft_gate_only", "heldout_unseen92")],
+        log_path=log_path,
+        prereg_path=prereg,
+        require_preflight=False,
+        heldout_keys_override=set(),
+    )
+    assert len(res1) == 1
+
+    # Second run with resume_unlogged=True skips pair 1 and logs pair 2
+    res2 = RP.run_protocol(
+        root=root,
+        pairs=[("sft_gate_only", "heldout_unseen92"), ("sft_gate_only", "heldout_all132")],
+        log_path=log_path,
+        prereg_path=prereg,
+        require_preflight=False,
+        resume_unlogged=True,
+        heldout_keys_override=set(),
+    )
+    assert ("sft_gate_only", "heldout_unseen92") not in res2
+    assert ("sft_gate_only", "heldout_all132") in res2
+    lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
+    assert len(lines) == 2
+

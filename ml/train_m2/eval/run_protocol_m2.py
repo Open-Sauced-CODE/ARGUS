@@ -331,6 +331,7 @@ def run_protocol(
     allow_dry_run_pair: bool = False,
     v2_artifact_path: Path | None = None,
     heldout_keys_override: set[str] | None = None,
+    resume_unlogged: bool = False,
     reps: int = 1000,
     seed: int = SEED,
 ) -> dict[tuple[str, str], dict[str, Any]]:
@@ -369,8 +370,26 @@ def run_protocol(
     v2_path = v2_artifact_path or (root / "ml" / "train_m2" / "out" / "rft_v2" / "m2.joblib")
     pooled_path = root / "ml" / "train_m2" / "out" / "m2" / "m2.joblib"
 
+    effective_log = log_path or RO.LOG
+    effective_prereg = prereg_path or RO.PREREG
+    should_check_preflight = (
+        require_preflight
+        if require_preflight is not None
+        else (effective_log == RO.LOG and effective_prereg == RO.PREREG)
+    )
+    if should_check_preflight and not resume_unlogged:
+        from ml.train_m2.eval.preflight_heldout import PreflightError, require_preflight_pass
+        try:
+            require_preflight_pass(
+                root=root,
+                pairs=list(pairs),
+                skip_test_suites=skip_test_suites_in_preflight,
+            )
+        except PreflightError as exc:
+            raise RO.RunOnceError(f"Preflight held-out checks failed: {exc}") from exc
+
     ro_kwargs: dict[str, Any] = {
-        "require_preflight": require_preflight,
+        "require_preflight": False,
         "root": root,
         "skip_test_suites_in_preflight": skip_test_suites_in_preflight,
     }
@@ -381,6 +400,9 @@ def run_protocol(
 
     results: dict[tuple[str, str], dict[str, Any]] = {}
     for m_name, s_name in pairs:
+        if resume_unlogged and RO._previous(effective_log, m_name, s_name) > 0:
+            LOG.info("Skipping already-logged pair (%s, %s)", m_name, s_name)
+            continue
         if m_name == "sft_gate_only":
             t_keys = sft_unseen if s_name == "heldout_unseen92" else heldout_all
             is_in_sample = s_name == "heldout_all132"
@@ -426,6 +448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
     p = argparse.ArgumentParser(description="Run ARGUS M2 held-out protocol (plan section 11)")
     p.add_argument("--skip-test-suites-in-preflight", action="store_true", default=False)
+    p.add_argument("--resume-unlogged", action="store_true", default=False)
     p.add_argument("--reps", type=int, default=1000)
     p.add_argument("--seed", type=int, default=SEED)
     args = p.parse_args(argv)
@@ -435,6 +458,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         root=root,
         pairs=ALLOWED_PAIRS,
         skip_test_suites_in_preflight=args.skip_test_suites_in_preflight,
+        resume_unlogged=args.resume_unlogged,
         reps=args.reps,
         seed=args.seed,
     )
