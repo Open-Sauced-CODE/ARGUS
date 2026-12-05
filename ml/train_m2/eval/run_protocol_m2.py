@@ -290,6 +290,21 @@ def evaluate_pooled_baseline(
 ) -> dict[str, Any]:
     """Evaluate saved pooled P6a artifact on target_keys (confounded baseline, no claim)."""
     mask = meta["input_key"].isin(target_keys).to_numpy()
+    if not mask.any():
+        out_empty: dict[str, Any] = {
+            "n_clusters": 0,
+            "n_decisions": 0,
+            "base_error_rate": None,
+            "auroc": float("nan"),
+            "ece": float("nan"),
+            "brier": float("nan"),
+            "tau": tau,
+            "note": "confounded baseline, no claim",
+            "detail": "0 reference-labeled unseen decisions",
+        }
+        if tau is None:
+            out_empty["autonomy"] = "OFF (no certified threshold)"
+        return out_empty
     X_sub = X.loc[mask].reset_index(drop=True)
     meta_sub = meta.loc[mask].reset_index(drop=True)
     scores_all = T.predict(art, X_sub)

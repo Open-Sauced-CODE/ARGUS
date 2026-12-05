@@ -114,6 +114,11 @@ def test_evaluate_pooled_baseline_labels_confounded_and_autonomy_off(monkeypatch
     assert res["autonomy"] == "OFF (no certified threshold)"
     assert res["auroc"] == pytest.approx(1.0)
 
+    res_empty = RP.evaluate_pooled_baseline({"dummy": True}, X, meta, set(), tau=None, reps=50)
+    assert res_empty["n_decisions"] == 0
+    assert res_empty["note"] == "confounded baseline, no claim"
+    assert res_empty["autonomy"] == "OFF (no certified threshold)"
+
 
 def test_run_protocol_refuses_unregistered_pair(tmp_path: Path):
     with pytest.raises(ValueError, match="Refusing unregistered protocol pair"):
