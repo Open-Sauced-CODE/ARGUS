@@ -94,4 +94,5 @@ Audited via `ml/train_m2/licence_audit.py` (documented in `ml/train_m2/out/repor
 - Held-out scoring is permitted ONLY via `ml/train_m2/eval/run_once.py`.
 - No model, feature, threshold, or calibrator selection may inspect held-out data.
 - Primary evaluation is pre-registered exclusively on the 92 unseen held-out clusters.
-- Held-out evaluation results status: **PENDING**.
+- Held-out evaluation results (`RUN_LOG_M2.md`): `sft_gate_only` (`heldout_unseen92`: `n_target_clusters=76`, `n_decisions=0`, `b4_verdict=uninformative`, `b5_verdict=FAIL`; `heldout_all132` in-sample: `n_decisions=46`, `strict_errors=0`, `ucb_strict=0.06304930167405448`, `b4_verdict=uninformative`, `b5_verdict=FAIL`); `rft_v2_m2_per_generator` (`NOT RUN: artifact absent`); `pooled_p6a_baseline` (`n_decisions=0`, `confounded baseline, no claim`, `autonomy=OFF`).
+- Caveats: `sft_oof` folds 2 and 4 come from models retrained by Prabhav with an unverified recipe; Ollama was `0.40.19` for `sft_oof` vs `0.40.11` for the other generators; gate-only SFT error rates depend on the inference stack.

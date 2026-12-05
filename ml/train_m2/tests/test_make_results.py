@@ -49,10 +49,14 @@ def test_load_functions_return_dicts_or_lists():
 
 def test_heldout_not_yet_run():
     root = repo_root()
-    # Confirm held-out results do not exist in default state
-    assert load_heldout_results(root) is None
+    run_log = root / "ml" / "train_m2" / "eval" / "RUN_LOG_M2.md"
     md = render_phase6_results(root)
-    assert "held-out: not yet run" in md
+    if run_log.is_file():
+        assert isinstance(load_heldout_results(root), dict)
+        assert "### Held-Out Evaluation Results" in md
+    else:
+        assert load_heldout_results(root) is None
+        assert "held-out: not yet run" in md
     assert md.isascii()
 
 
@@ -149,16 +153,18 @@ def test_visible_pending_section_when_run_log_absent():
     """When RUN_LOG_M2.md is absent, render_phase6_results outputs a visible PENDING section for held-out and certification."""
     root = repo_root()
     run_log = root / "ml" / "train_m2" / "eval" / "RUN_LOG_M2.md"
-    assert not run_log.exists(), "RUN_LOG_M2.md must not exist prior to Stage 3"
-
     md = render_phase6_results(root)
-    assert "Held-Out Evaluation Status (PENDING)" in md
-    assert "### Status: PENDING" in md
-    if (root / "ml" / "train_m2" / "out" / "reports" / "oof_unseen_clean.json").is_file():
+    if run_log.is_file():
+        assert "### Held-Out Evaluation Results" in md
         assert "### Certification Status: NOT CERTIFIED; auto-apply OFF" in md
-        assert "Certification: NOT CERTIFIED; auto-apply OFF" in md
     else:
-        assert "### Certification Status: PENDING" in md
-        assert "Certification: PENDING" in md
+        assert "Held-Out Evaluation Status (PENDING)" in md
+        assert "### Status: PENDING" in md
+        if (root / "ml" / "train_m2" / "out" / "reports" / "oof_unseen_clean.json").is_file():
+            assert "### Certification Status: NOT CERTIFIED; auto-apply OFF" in md
+            assert "Certification: NOT CERTIFIED; auto-apply OFF" in md
+        else:
+            assert "### Certification Status: PENDING" in md
+            assert "Certification: PENDING" in md
     assert md.isascii()
 

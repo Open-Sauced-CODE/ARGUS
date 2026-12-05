@@ -82,8 +82,11 @@
   - CRC baseline demonstrated failure of conditional error control in covariate shift regime (conditional error 0.0754 > alpha + SE).
 - **Feature Parity:**
   - 100% bit-identical match across 500-row replay of harvest features (0 mismatches).
-- **Held-Out Evaluation:**
-  - Held-out test sets remain sealed.
-  - Held-out evaluation metrics: **PENDING**
+- **Held-Out Evaluation (One-Shot Protocol, `RUN_LOG_M2.md`):**
+  - `sft_gate_only` on `heldout_unseen92` (76 unseen clusters; reference-labeled `n_decisions = 0`, `n_accepted = 0`, `ucb_strict = 1.0`): `b4_verdict = uninformative`, `b5_verdict = FAIL` (`B4=uninformative`).
+  - `sft_gate_only` on `heldout_all132` (in-sample; 46 reference-labeled `n_decisions`, `strict_errors = 0`, `harmful_errors = 0`, `ucb_strict = 0.06304930167405448`, `auto_apply_rate = 1.0`): `b4_verdict = uninformative`, `b5_verdict = FAIL` (`n_accepted=46 < 59`).
+  - `rft_v2_m2_per_generator` on `heldout_unseen92`: `NOT RUN: artifact absent` (`b2_verdict = NOT RUN`, `b3_verdict = NOT RUN`, `autonomy = OFF (no certified threshold)`).
+  - `pooled_p6a_baseline` on `heldout_unseen92`: `n_decisions = 0` (`0 reference-labeled unseen decisions`, `note = confounded baseline, no claim`, `autonomy = OFF (no certified threshold)`).
+  - Caveats: `sft_oof` folds 2 and 4 come from models retrained by Prabhav with an unverified recipe; Ollama was `0.40.19` for `sft_oof` vs `0.40.11` for the other generators; gate-only SFT error rates depend on the inference stack.
   - Certification status: **NOT CERTIFIED; auto-apply OFF** (`tau = null`)
   - Stop Rule S4 resolution: **not closed** (failed `C4`, `C5`, `C6`)

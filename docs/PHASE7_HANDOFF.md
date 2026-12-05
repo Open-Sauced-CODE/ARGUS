@@ -140,13 +140,15 @@ Phase 7 loads operational configurations from `ml/train_m2/configs/`:
 
 ## 5. How `tau_star.json` Governs Behavior
 
+**Final Phase 6 Status (`ml/train_m2/out/tau_star.json`):** `certified: false`, `tau: null` (**NOT CERTIFIED; auto-apply OFF**; Stop Rule S4 not closed).
+
 The contents of `ml/train_m2/out/tau_star.json` strictly control system autonomy:
 
 - **Uncertified Status (`certified: false`):**
   - Autonomy is **OFF**.
   - `tau` is `null`.
   - `decide()` guarantees that `action` will be `"human_review"`, appending `"no certified threshold: autonomy off"`.
-  - Phase 7 MUST NOT attempt to override `tau = null` with a default numerical threshold.
+  - Phase 7 MUST NOT attempt to override `tau = null` with a default numerical threshold or enable auto-apply in production until a future certified `tau_star.json` is produced.
 - **Certified Status (`certified: true`):**
   - Autonomy is **ACTIVE**.
   - `tau` contains a certified numerical cutoff (e.g. 0.950).
@@ -163,8 +165,10 @@ M2 is calibrated strictly for patches generated under the **Phase 5/6 Harvest Co
   - `presence_penalty 1.5`
   - `top_k 20`
   - `top_p 0.95`
+  - `num_predict 1024`
+- **Ollama Version:** `0.40.11` for `zeroshot`, `sft`, `rft`, and `rft_v2`; `0.40.19` for `sft_oof`.
 - **Sampling:** Profile A (sample 0 greedy; samples 1-7 at `temperature 0.7` with seeds 1-7).
-- Any deviation in prompt structure, temperature, or sampling frequency invalidates M2 confidence calibration and breaks the LTT selective error guarantee.
+- **Known Caveats:** `sft_oof` folds 2 and 4 come from models retrained by Prabhav with an unverified recipe; gate-only SFT error rates depend on the inference stack; any deviation in prompt structure, temperature, or sampling frequency invalidates M2 confidence calibration and breaks the LTT selective error guarantee.
 
 ## 7. What Phase 7 Must NOT Assume
 

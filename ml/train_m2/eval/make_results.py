@@ -111,8 +111,23 @@ def is_run_log_present(root: Path) -> bool:
 
 
 def load_heldout_results(root: Path) -> dict[str, Any] | None:
-    """Check if held-out evaluation results exist and are non-empty."""
+    """Load held-out evaluation results from RUN_LOG_M2.md or report JSONs."""
+    run_log = root / "ml" / "train_m2" / "eval" / "RUN_LOG_M2.md"
+    if run_log.is_file():
+        parsed: dict[str, Any] = {}
+        for ln in run_log.read_text(encoding="utf-8").splitlines():
+            if ln.startswith("- ") and " | " in ln:
+                parts = [p.strip() for p in ln[2:].split(" | ", 4)]
+                if len(parts) >= 4:
+                    try:
+                        parsed[f"{parts[1]}::{parts[2]}"] = json.loads(parts[3])
+                    except Exception:
+                        pass
+        if parsed:
+            return parsed
+
     candidates = [
+        root / "ml" / "train_m2" / "out" / "reports" / "heldout_protocol_summary.json",
         root / "ml" / "train_m2" / "out" / "reports" / "heldout_results.json",
         root / "ml" / "train_m2" / "out" / "heldout_results.json",
         root / "ml" / "train_m2" / "out" / "reports" / "heldout_eval.json",
@@ -204,7 +219,7 @@ def render_phase6_results(root: Path) -> str:
         "## 4. Calibration & LTT Guarantee Status (tau_star.json)" + ("" if (run_log_active or oof_delivered) else " (PENDING)"),
         "",
     ]
-    if not run_log_active and oof_delivered and not (tau or {}).get("certified"):
+    if not (tau or {}).get("certified") and (run_log_active or oof_delivered):
         lines += [
             "### Certification Status: NOT CERTIFIED; auto-apply OFF",
             "",

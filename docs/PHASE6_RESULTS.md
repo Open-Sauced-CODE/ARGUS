@@ -1,14 +1,64 @@
 # Phase 6 Results Summary
 
-## 1. Held-Out Evaluation Status (PENDING)
+## 1. Held-Out Evaluation Status
 
-held-out: not yet run
+### Held-Out Evaluation Results
 
-### Status: PENDING
-
-> Per Hard Rule 5 and stop rule S4: held-out test sets remain sealed and un-opened.
-> Run log (ml/train_m2/eval/RUN_LOG_M2.md) is absent: evaluation is PENDING.
-> Held-out evaluation will be run only after OOF harvest ingestion is completed.
+```json
+{
+  "sft_gate_only::heldout_unseen92": {
+    "auto_apply_rate": 0.0,
+    "b4_verdict": "uninformative",
+    "b5_blocker": "B4=uninformative (n_accepted=0, ucb_strict=1.0000)",
+    "b5_verdict": "FAIL",
+    "harmful_errors": 0,
+    "in_sample": false,
+    "n_accepted": 0,
+    "n_decisions": 0,
+    "n_target_clusters": 76,
+    "realized_error_rate": null,
+    "realized_harmful_error_rate": null,
+    "strict_errors": 0,
+    "ucb_harmful": 1.0,
+    "ucb_strict": 1.0
+  },
+  "sft_gate_only::heldout_all132": {
+    "auto_apply_rate": 1.0,
+    "b4_verdict": "uninformative",
+    "b5_blocker": "B4=uninformative (n_accepted=46, ucb_strict=0.0630)",
+    "b5_verdict": "FAIL",
+    "harmful_errors": 0,
+    "in_sample": true,
+    "in_sample_note": "includes seen clusters (in-sample; error rate understated)",
+    "n_accepted": 46,
+    "n_decisions": 46,
+    "n_target_clusters": 132,
+    "realized_error_rate": 0.0,
+    "realized_harmful_error_rate": 0.0,
+    "strict_errors": 0,
+    "ucb_harmful": 0.06304930167405448,
+    "ucb_strict": 0.06304930167405448
+  },
+  "rft_v2_m2_per_generator::heldout_unseen92": {
+    "autonomy": "OFF (no certified threshold)",
+    "b2_verdict": "NOT RUN",
+    "b3_verdict": "NOT RUN",
+    "status": "NOT RUN: artifact absent"
+  },
+  "pooled_p6a_baseline::heldout_unseen92": {
+    "auroc": NaN,
+    "autonomy": "OFF (no certified threshold)",
+    "base_error_rate": null,
+    "brier": NaN,
+    "detail": "0 reference-labeled unseen decisions",
+    "ece": NaN,
+    "n_clusters": 0,
+    "n_decisions": 0,
+    "note": "confounded baseline, no claim",
+    "tau": null
+  }
+}
+```
 
 ## 2. Baseline Test Verification
 

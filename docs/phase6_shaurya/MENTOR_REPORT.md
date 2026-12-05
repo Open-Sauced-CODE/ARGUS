@@ -43,7 +43,10 @@ Across Phase 6, we delivered an end-to-end trust architecture:
 
 ## 6. What Is Pending
 
-Held-out test sets (`B1`, `B2`, `C_verifier`, `gold`) remain strictly sealed under Hard Rule 5:
-- out-of-fold folds delivered: 5 folds (1,840 rows); audit verdict **NOT CERTIFIED; auto-apply OFF**; S4 **not closed** (`C4`, `C5`, `C6` failed).
-- One-shot evaluation execution on unseen held-out clusters (`PATH B` in `HELDOUT_DECISION.md`).
-- Final held-out metrics: **PENDING**.
+Held-out evaluation executed once (`RUN_LOG_M2.md`, Path B, at owner instruction):
+- Out-of-fold folds delivered: 5 folds (1,840 rows, Ollama `0.40.19` vs `0.40.11` for other generators; folds 2 and 4 retrained by Prabhav with an unverified recipe); audit verdict **NOT CERTIFIED; auto-apply OFF**; S4 **not closed** (`C4`, `C5`, `C6` failed).
+- `sft_gate_only` (`heldout_unseen92`): `n_target_clusters=76`, `n_decisions=0`, `ucb_strict=1.0`, `b4_verdict=uninformative`, `b5_verdict=FAIL`.
+- `sft_gate_only` (`heldout_all132`, in-sample): `n_decisions=46`, `strict_errors=0`, `harmful_errors=0`, `ucb_strict=0.06304930167405448`, `auto_apply_rate=1.0`, `b4_verdict=uninformative`, `b5_verdict=FAIL`.
+- `rft_v2_m2_per_generator` (`heldout_unseen92`): `NOT RUN: artifact absent` (`b2_verdict=NOT RUN`, `b3_verdict=NOT RUN`, `autonomy=OFF`).
+- `pooled_p6a_baseline` (`heldout_unseen92`): `n_decisions=0` (`0 reference-labeled unseen decisions`, `confounded baseline, no claim`, `autonomy=OFF`).
+- Caveat: gate-only SFT error rates depend on the inference stack.

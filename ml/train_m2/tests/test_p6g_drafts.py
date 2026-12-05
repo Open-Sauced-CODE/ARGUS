@@ -48,13 +48,17 @@ def test_draft_files_exist(root_dir: Path) -> None:
 
 
 def test_pending_token_present_in_model_card_and_mentor_report(root_dir: Path) -> None:
+    run_log_exists = (root_dir / "ml" / "train_m2" / "eval" / "RUN_LOG_M2.md").is_file()
     for rel_path in [
         "ml/train_m2/MODEL_CARD.md",
         "ml/train_m2/DATASHEET.md",
         "docs/phase6_shaurya/MENTOR_REPORT.md",
     ]:
         text = (root_dir / rel_path).read_text(encoding="utf-8")
-        assert "PENDING" in text, f"Literal token PENDING missing from {rel_path}"
+        if run_log_exists:
+            assert "PENDING" not in text, f"Unexpected PENDING remaining in {rel_path} after close-out"
+        else:
+            assert "PENDING" in text, f"Literal token PENDING missing from {rel_path}"
 
 
 def test_pending_oof_delivery_wording(root_dir: Path) -> None:
