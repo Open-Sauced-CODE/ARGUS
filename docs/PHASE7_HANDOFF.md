@@ -140,7 +140,7 @@ Phase 7 loads operational configurations from `ml/train_m2/configs/`:
 
 ## 5. How `tau_star.json` Governs Behavior
 
-**Final Phase 6 Status (`ml/train_m2/out/tau_star.json`):** `certified: false`, `tau: null` (**NOT CERTIFIED; auto-apply OFF**; Stop Rule S4 not closed).
+**Final Phase 6 Status (`ml/train_m2/out/tau_star.json`):** `certified: false`, `tau: null` (**NOT CERTIFIED; auto-apply OFF**; Stop Rule S4 not closed; one-shot held-out `B4 = uninformative` on `76` unseen clusters without reference patches and `46 < 59` in-sample seen clusters; `E-v2` `NOT RUN: artifact absent` with `0 < 5` reference-labeled unseen negatives).
 
 The contents of `ml/train_m2/out/tau_star.json` strictly control system autonomy:
 

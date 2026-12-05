@@ -143,3 +143,16 @@ def test_every_ollama_version_in_drafts_appears_in_a_manifest(root_dir: Path) ->
                 f"Ollama version string {ver!r} in {rel_path} does not appear in any committed harvest manifest: {manifest_versions}"
             )
 
+
+def test_b7_label_is_reported_not_pass(root_dir: Path) -> None:
+    """B7 has no pass/fail bar in EXPERIMENT_PLAN_M2.md and must be labelled REPORTED (no pass/fail bar)."""
+    for rel_path in [
+        "ml/train_m2/MODEL_CARD.md",
+        "ml/train_m2/DATASHEET.md",
+        "docs/phase6_shaurya/MENTOR_REPORT.md",
+    ]:
+        text = (root_dir / rel_path).read_text(encoding="utf-8")
+        assert "REPORTED (no pass/fail bar)" in text, f"B7 label missing in {rel_path}"
+        assert "B7=PASS" not in text and "B7 = PASS" not in text, f"B7 wrongly labelled PASS in {rel_path}"
+
+

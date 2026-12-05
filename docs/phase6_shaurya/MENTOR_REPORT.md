@@ -45,8 +45,10 @@ Across Phase 6, we delivered an end-to-end trust architecture:
 
 Held-out evaluation executed once (`RUN_LOG_M2.md`, Path B, at owner instruction):
 - Out-of-fold folds delivered: 5 folds (1,840 rows, Ollama `0.40.19` vs `0.40.11` for other generators; folds 2 and 4 retrained by Prabhav with an unverified recipe); audit verdict **NOT CERTIFIED; auto-apply OFF**; S4 **not closed** (`C4`, `C5`, `C6` failed).
+- Held-out set coverage: `C_verifier` unseen (76) and `gold` unseen (16) overlap completely (`76` distinct unseen clusters); all 76 unseen clusters lack reference patches (`oracle_class=unknown`, `strict_correct=None`), yielding `0` reference-oracle decisions (`rft_v2` has `59` unseen clusters with gate-passing fix drafts, `0` reference-labeled -> `0 < 5` negative clusters). Reference-labeled held-out decisions (`n_decisions=46`) exist only on the 56 seen clusters (`B1`: 26, `B2`: 8, `C_verifier` seen: 31, `gold` seen: 13; in-sample).
 - `sft_gate_only` (`heldout_unseen92`): `n_target_clusters=76`, `n_decisions=0`, `ucb_strict=1.0`, `b4_verdict=uninformative`, `b5_verdict=FAIL`.
 - `sft_gate_only` (`heldout_all132`, in-sample): `n_decisions=46`, `strict_errors=0`, `harmful_errors=0`, `ucb_strict=0.06304930167405448`, `auto_apply_rate=1.0`, `b4_verdict=uninformative`, `b5_verdict=FAIL`.
 - `rft_v2_m2_per_generator` (`heldout_unseen92`): `NOT RUN: artifact absent` (`b2_verdict=NOT RUN`, `b3_verdict=NOT RUN`, `autonomy=OFF`).
 - `pooled_p6a_baseline` (`heldout_unseen92`): `n_decisions=0` (`0 reference-labeled unseen decisions`, `confounded baseline, no claim`, `autonomy=OFF`).
+- Pre-registered bars (`B1..B8`): `B1=FAIL`, `B2=INSUFFICIENT EVIDENCE`, `B3=INSUFFICIENT EVIDENCE`, `B4=INSUFFICIENT EVIDENCE` (`uninformative`), `B5=FAIL`, `B6=PASS`, `B7=REPORTED (no pass/fail bar)`, `B8=PASS`.
 - Caveat: gate-only SFT error rates depend on the inference stack.
