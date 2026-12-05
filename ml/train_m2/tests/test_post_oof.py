@@ -537,3 +537,26 @@ def test_main_cli_include_folds_filters_partial_oof(tmp_path: Path):
     assert rep["folds_present"] == [0, 1]
 
 
+def test_select_decisions_rejects_sft_vs_sft_oof_collision_without_explicit_choice():
+    """Synthetic fixture: same input_key having both 'sft' and 'sft_oof' must raise unless prefer_source is set."""
+    import pandas as pd
+    from ml.train_m2.risk.decisions import select_decisions
+
+    df = pd.DataFrame([
+        {"input_key": "k1", "generator": "sft", "source_generator": "sft", "sample_idx": 0, "y": 1, "score": 0.99},
+        {"input_key": "k1", "generator": "sft", "source_generator": "sft_oof", "sample_idx": 0, "y": 0, "score": 0.40},
+        {"input_key": "k2", "generator": "sft", "source_generator": "sft", "sample_idx": 0, "y": 1, "score": 0.95},
+    ])
+    with pytest.raises(ValueError, match="Collision"):
+        select_decisions(df)
+
+    picked_oof = select_decisions(df, prefer_source="sft_oof")
+    assert len(picked_oof) == 2
+    row_k1 = picked_oof[picked_oof["input_key"] == "k1"].iloc[0]
+    assert row_k1["source_generator"] == "sft_oof"
+    assert int(row_k1["y"]) == 0
+    row_k2 = picked_oof[picked_oof["input_key"] == "k2"].iloc[0]
+    assert row_k2["source_generator"] == "sft"
+
+
+

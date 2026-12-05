@@ -752,7 +752,8 @@ def run_post_oof(
                     X_ca, meta_ca = DS.load_partition(X_all_ca, meta_all_ca, new_splits, "cal")
                 fr_ca = meta_ca.assign(score=T.predict(art, X_ca))
                 eff_gen = "sft" if generator == "sft_oof" else generator
-                sel = select_decisions(fr_ca[fr_ca["generator"] == eff_gen])
+                prefer_src = "sft_oof" if "sft_oof" in cal_gens else None
+                sel = select_decisions(fr_ca[fr_ca["generator"] == eff_gen], prefer_source=prefer_src)
                 scores = sel["score"].to_numpy()
                 wrong = (1 - sel["y"]).to_numpy()
             except Exception as e:
