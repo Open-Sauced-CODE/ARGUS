@@ -36,7 +36,8 @@ Thumbs.db
 
 # Installers and temporary files
 *.zip
-aws/
+# AWS CLI installer unpacked at the repo root (not deploy/aws/, which holds the scanner-role templates)
+/aws/
 
 # Terraform
 .terraform/
