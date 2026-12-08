@@ -89,11 +89,11 @@ export const ResultsPage: React.FC = () => {
           </span>
         </div>
         <h1 className="font-headline text-3xl sm:text-4xl text-ink tracking-tight font-medium">
-          Empirical Benchmarks & Statistical Safety Proof
+          Empirical Benchmarks & Statistical Safety Evidence
         </h1>
         <p className="text-[15px] text-ink-muted leading-relaxed">
-          All ARGUS patch generators, interdiction solvers, and conformal safety gates are evaluated against frozen,
-          reproducible test harnesses—never LLM-as-a-judge heuristics.
+          ARGUS patch generators, interdiction solvers and conformal safety gates are evaluated against frozen,
+          reproducible test harnesses with deterministic checks rather than a model grading another model.
         </p>
       </section>
 
@@ -192,7 +192,7 @@ export const ResultsPage: React.FC = () => {
           { id: 'oof', label: '1. Phase 6 CrossFit OOF (Folds 0–3)', icon: GitBranch },
           { id: 'phase5', label: '2. Phase 5 M1 vs Zeroshot & Safety', icon: Cpu },
           { id: 'interdiction', label: '3. MILP Interdiction Solver (50 Seeds)', icon: Activity },
-          { id: 'ltt', label: '4. M2 LTT Guarantees & Test Suites', icon: ShieldCheck },
+          { id: 'ltt', label: '4. M2 LTT Simulation & Test Suites', icon: ShieldCheck },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = activeModelTab === tab.id;
@@ -261,10 +261,11 @@ export const ResultsPage: React.FC = () => {
             <div className="p-5 bg-paper border border-ink-border rounded-xl shadow-xs space-y-4">
               <div>
                 <h2 className="font-headline text-xl text-ink font-medium">
-                  Stop Rule S4 Mathematical Certification Margin
+                  Stop rule S4: certification margin
                 </h2>
                 <p className="text-xs text-ink-muted mt-1">
-                  Clopper-Pearson upper bound guarantees P(wrong | auto-applied) &le; 0.05 at &delta;=0.05 with resilience for up to 2 empirical errors.
+                  When certification succeeds, the Clopper-Pearson upper bound keeps P(wrong | auto-applied) &le; 0.05 at &delta;=0.05,
+                  assuming new findings resemble the calibration set, and tolerates up to 2 observed errors. M2 is not certified, so nothing is auto-applied.
                 </p>
               </div>
 

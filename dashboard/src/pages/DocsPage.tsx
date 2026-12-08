@@ -15,26 +15,28 @@ import { DocsPayload } from '../types';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { FooterTitleBlock } from '../components/layout/FooterTitleBlock';
 
-const IAM_TERRAFORM_MODULE = `# ARGUS Least-Privilege Read-Only Cross-Account Audit Role
-resource "aws_iam_role" "argus_audit_role" {
-  name = "argus-audit-role"
+const IAM_TERRAFORM_MODULE = `# ARGUS read-only scanner role. Same allowlist as deploy/aws/argus-scanner-policy.json
+resource "aws_iam_role" "argus_scanner" {
+  name                 = "ArgusScannerRole"
+  max_session_duration = 3600
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Action = "sts:AssumeRole"
-      Effect = "Allow"
-      Principal = { AWS = "arn:aws:iam::<YOUR_ARGUS_HOST_ACCOUNT>:root" }
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
+      Principal = { AWS = "arn:aws:iam::<YOUR_ACCOUNT_ID>:root" }
       Condition = {
-        StringEquals = { "sts:ExternalId" = "argus-dpdp-audit-external-id" }
+        StringEquals = { "sts:ExternalId" = "<EXTERNAL_ID_FROM_ARGUS_SETUP>" }
+        ArnLike      = { "aws:PrincipalArn" = "<ROLE_ARN_OR_PATTERN_THAT_RUNS_ARGUS>" }
       }
     }]
   })
 }
 
-# Read-only control plane policy (zero S3 GetObject / secret read access)
-resource "aws_iam_role_policy_attachment" "argus_security_audit" {
-  role       = aws_iam_role.argus_audit_role.name
-  policy_arn = "arn:aws:iam::aws:policy/SecurityAudit"
+# Metadata reads ARGUS makes, plus an explicit Deny on data-plane reads (no managed policies)
+resource "aws_iam_role_policy" "argus_scanner" {
+  role   = aws_iam_role.argus_scanner.name
+  policy = file("argus-scanner-policy.json")
 }`;
 
 export const DocsPage: React.FC = () => {
@@ -165,7 +167,7 @@ export const DocsPage: React.FC = () => {
               <div className="p-3 bg-mist/40 border border-ink-border/70 rounded-lg space-y-1">
                 <p className="font-semibold text-ink">AWS IAM + STS ExternalId</p>
                 <p className="text-ink-muted">
-                  Least-privilege read-only <code className="font-mono">SecurityAudit</code> delegation checked by{' '}
+                  A read-only role limited to the metadata calls ARGUS makes, screened by{' '}
                   <code className="font-mono">privacy/iam_guard.py</code> before any scan executes.
                 </p>
               </div>

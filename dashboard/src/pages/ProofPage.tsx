@@ -1,9 +1,11 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useFindingsStore } from '../store/findingsStore';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { PrivacyReceipt } from '../types';
-import { getReceipts } from '../api';
+import { getReceipts, isLocalBackend } from '../api';
+import { useLiveData } from '../hooks/useLiveData';
+import { LocalDataNotice } from '../components/common/LocalDataNotice';
 import { FooterTitleBlock } from '../components/layout/FooterTitleBlock';
 import {
   CheckCircle2,
@@ -19,29 +21,18 @@ import rawReceipts from '../mock/mockReceipts.json';
 export const ProofPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const findings = useFindingsStore((s) => s.findings);
-  const { runtimeTarget, workspaceRevision, tenant } = useWorkspaceStore();
+  const { runtimeTarget, workspaceRevision, tenant, lastScan } = useWorkspaceStore();
 
-  // Synchronously initialize receipts with fallback, then fetch live backend receipts
-  const [receipts, setReceipts] = useState<PrivacyReceipt[]>(() =>
-    JSON.parse(JSON.stringify(rawReceipts as unknown as PrivacyReceipt[]))
+  // Receipts: empty against the local engine until it answers (the fictional sample on the showcase).
+  const live = useLiveData<PrivacyReceipt[]>(
+    async () => {
+      const r = await getReceipts();
+      return Array.isArray(r) ? r : [];
+    },
+    [runtimeTarget, workspaceRevision],
+    () => (isLocalBackend() ? [] : JSON.parse(JSON.stringify(rawReceipts as unknown as PrivacyReceipt[])))
   );
-
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const liveReceipts = await getReceipts();
-        if (mounted && Array.isArray(liveReceipts)) {
-          setReceipts(liveReceipts);
-        }
-      } catch (err) {
-        console.warn('Failed to load receipts from backend:', err);
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, [runtimeTarget, workspaceRevision]);
+  const receipts = live.data;
 
   const [copied, setCopied] = useState(false);
   const [isJsonOpen, setIsJsonOpen] = useState(false);
@@ -84,15 +75,21 @@ export const ProofPage: React.FC = () => {
     );
   }, [receipts]);
 
-  const headline = anyLeaked
-    ? `${receipts.length} privacy receipts audited with outbound network events.`
-    : 'Nothing left this device.';
+  const headline =
+    receipts.length === 0
+      ? 'No privacy receipts yet.'
+      : anyLeaked
+      ? `${receipts.length} privacy receipts record an outbound network event.`
+      : 'No receipt records data leaving this device.';
 
-  const subline = anyLeaked
-    ? `${receipts.length} privacy receipts audited — outbound network transmission flagged.`
-    : `${receipts.length} privacy receipts certified under local inspection${
-        totalScrubbed > 0 ? ` • ${totalScrubbed} PII & secret entities scrubbed prior to synthesis` : ''
-      }.`;
+  const subline =
+    receipts.length === 0
+      ? 'A receipt is written for each finding the privacy airlock prepares for fix drafting.'
+      : anyLeaked
+      ? `${receipts.length} privacy receipts. At least one records an outbound transmission: review it below.`
+      : `${receipts.length} privacy receipts, each recording which attributes were projected and tokenised before fix drafting${
+          totalScrubbed > 0 ? `; ${totalScrubbed} PII or secret values were masked` : ''
+        }.`;
 
   const handleCopyJson = () => {
     if (!selectedReceipt) return;
@@ -113,6 +110,14 @@ export const ProofPage: React.FC = () => {
         </p>
       </section>
 
+      <LocalDataNotice
+        loading={live.loading}
+        loaded={live.loaded}
+        error={live.error}
+        onRetry={live.reload}
+        subject="privacy receipts"
+      />
+
       {/* 2. Main Two-Pane Workspace with Hairline Divider (no cards) */}
       <section
         aria-label="Privacy Receipts Workspace"
@@ -126,7 +131,7 @@ export const ProofPage: React.FC = () => {
                 Privacy receipts
               </h2>
               <span className="text-[12px] font-mono text-ink-muted">
-                {receipts.length} certified
+                {receipts.length} {receipts.length === 1 ? 'receipt' : 'receipts'}
               </span>
             </div>
 
@@ -337,9 +342,9 @@ export const ProofPage: React.FC = () => {
 
       {/* 3. Footer Title Block */}
       <FooterTitleBlock
-        scanId={tenant.tenantId || 'scan-swasthya-mumbai-042'}
-        region={tenant.region || 'ap-south-1'}
-        scannedTime={tenant.connectedAt || 'Verified On-Device'}
+        scanId={isLocalBackend() ? lastScan?.scan_id || '' : tenant.tenantId || 'sample'}
+        region={isLocalBackend() ? (lastScan?.regions || []).join(', ') : tenant.region || 'ap-south-1'}
+        scannedTime={isLocalBackend() ? lastScan?.scanned_at || '' : tenant.connectedAt || ''}
         isOnDevice={true}
       />
     </div>

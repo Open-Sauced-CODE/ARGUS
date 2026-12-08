@@ -73,16 +73,17 @@ export const OnboardingTutorial: React.FC<OnboardingTutorialProps> = ({
         <div className="space-y-3 text-[13px] text-slate-700 leading-relaxed">
           <p>
             Under India's <strong className="text-slate-900 font-semibold">Digital Personal Data Protection (DPDP) Act 2023</strong> (Rules 6, 6a, 7, 8, 15), 
-            Indian startups and institutions face statutory penalties up to <span className="font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">₹250 Crores (~$30M)</span> for 
-            citizen PII leaks, unencrypted data stores, or missing forensic audit trails.
+            organisations must take reasonable security safeguards for personal data. The Act allows penalties of up to
+            <span className="font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">₹250 crore</span> for failing to,
+            and gaps such as unencrypted stores or missing audit trails are where reviews start.
           </p>
           <div className="p-3 bg-amber-50/90 border border-amber-300 rounded-lg text-slate-800 text-xs space-y-1">
             <span className="font-bold text-amber-900 flex items-center gap-1">
-              ⚠️ The Sovereign Data Privacy Conflict:
+              ⚠️ Why ARGUS runs locally:
             </span>
             <p className="text-slate-700 leading-normal">
-              Piping production Terraform configs, IAM access keys, or citizen Aadhaar records to external LLM APIs (OpenAI, Anthropic) 
-              violates statutory sovereignty rules. ARGUS runs <strong className="text-slate-900">100% on-device / in-VPC</strong> with zero data egress.
+              Many teams handling personal data cannot send Terraform, IAM details or records to a hosted AI service. ARGUS runs
+              scanning and fix drafting <strong className="text-slate-900">on a machine you control</strong> and sends nothing to an ARGUS-operated service.
             </p>
           </div>
         </div>
@@ -163,7 +164,7 @@ export const OnboardingTutorial: React.FC<OnboardingTutorialProps> = ({
           </p>
           <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono text-slate-800">
             <span className="p-1.5 bg-slate-100 rounded border border-slate-200 font-medium">1. Cloud IaC Ingestion</span>
-            <span className="p-1.5 bg-slate-100 rounded border border-slate-200 font-medium">2. Privacy Airlock (HMAC)</span>
+            <span className="p-1.5 bg-slate-100 rounded border border-slate-200 font-medium">2. Privacy airlock</span>
             <span className="p-1.5 bg-slate-100 rounded border border-slate-200 font-medium">3. PageRank Blast Radius</span>
             <span className="p-1.5 bg-slate-100 rounded border border-slate-200 font-medium">4. Local Ollama Model (M1)</span>
             <span className="p-1.5 bg-slate-100 rounded border border-slate-200 font-medium">5. OPA Rego Policy Gate</span>
@@ -186,21 +187,21 @@ export const OnboardingTutorial: React.FC<OnboardingTutorialProps> = ({
       content: (
         <div className="space-y-3 text-[13px] text-slate-700 leading-relaxed">
           <p>
-            Unlike unconstrained AI assistants, ARGUS passes every generated patch through a formal 
-            <strong className="text-slate-900"> OPA Rego Verification Gate</strong> enforcing:
+            ARGUS passes every drafted patch through an
+            <strong className="text-slate-900"> OPA policy gate</strong> that checks:
           </p>
           <ul className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5 text-xs text-slate-800">
             <li className="flex items-start gap-1.5">
               <span className="text-teal-600 font-bold">✓</span>
-              <span><strong>Schema Conformance:</strong> 100% syntactically valid JSON Patch-IR.</span>
+              <span><strong>Schema:</strong> the draft is valid Patch-IR JSON; anything else is rejected.</span>
             </li>
             <li className="flex items-start gap-1.5">
               <span className="text-teal-600 font-bold">✓</span>
-              <span><strong>Intent Preservation:</strong> 0 unauthorized resource deletions.</span>
+              <span><strong>Intent:</strong> the draft fixes the rule, deletes no resource and adds no principal.</span>
             </li>
             <li className="flex items-start gap-1.5">
               <span className="text-teal-600 font-bold">✓</span>
-              <span><strong>Risk-Controlled Dispatch:</strong> High-confidence certified fixes auto-apply; complex cases route to human architect review.</span>
+              <span><strong>Human approval:</strong> every fix that passes the gate waits for your approval, and a re-scan confirms it.</span>
             </li>
           </ul>
         </div>
@@ -208,25 +209,25 @@ export const OnboardingTutorial: React.FC<OnboardingTutorialProps> = ({
       actionLabel: 'Next: Privacy Receipts',
     },
     {
-      title: 'Zero-Egress Cryptographic Privacy Proof',
-      subtitle: 'Tamper-evident proof that 0 bytes left your local tenancy',
+      title: 'Privacy Receipts',
+      subtitle: 'A record of exactly what the fix-drafting step was shown',
       icon: Lock,
       iconColor: 'text-blue-700 bg-blue-50 border-blue-200',
-      badge: 'Step 6 of 6 • Cryptographic Proof',
+      badge: 'Step 6 of 6 • Privacy Receipts',
       previewPath: '/proof',
       content: (
         <div className="space-y-3 text-[13px] text-slate-700 leading-relaxed">
           <p>
-            Every execution generates a tamper-evident, cryptographically signed 
-            <strong className="text-slate-900"> Privacy Receipt</strong> containing HMAC-SHA256 digests.
+            For every finding sent to fix drafting, the airlock writes a
+            <strong className="text-slate-900"> privacy receipt</strong>: which attributes were projected, which were masked, and a SHA-256 digest of the record that was used.
           </p>
           <div className="p-3 bg-blue-50 border border-blue-300 rounded-lg text-slate-800 text-xs space-y-1">
             <span className="font-bold text-blue-900 flex items-center gap-1">
-              🛡️ Auditor-Ready Statutory Evidence:
+              🛡️ Evidence for your auditor:
             </span>
             <p className="text-slate-700 leading-normal">
-              Provides irrefutable technical evidence to the Data Protection Board of India (DPBI) and CERT-In 
-              proving that proprietary secrets, AWS keys, and Aadhaar numbers remained strictly within your local VPC boundary.
+              Receipts, scan coverage and the audit export are technical evidence you can give a reviewer. They support a
+              DPDP assessment; they are not a certification and do not prove compliance on their own.
             </p>
           </div>
         </div>

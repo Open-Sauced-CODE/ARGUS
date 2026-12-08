@@ -19,8 +19,10 @@
     "tailwind-merge": "^2.5.4",
     "zustand": "^5.0.1"
   },
+  "optionalDependencies": {
+    "@rollup/rollup-win32-x64-msvc": "^4.66.0"
+  },
   "devDependencies": {
-    "@rollup/rollup-win32-x64-msvc": "^4.66.0",
     "@types/node": "^22.9.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",

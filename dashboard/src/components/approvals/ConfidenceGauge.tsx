@@ -123,7 +123,7 @@ export const ConfidenceGauge: React.FC<ConfidenceGaugeProps> = ({
                 isApproved ? 'text-verdigris' : 'text-saffron'
               }`}
             >
-              {isApproved ? 'Auto-apply approved' : 'Needs human approval'}
+              {isApproved ? 'Approved' : 'Needs human approval'}
             </span>
           </div>
 

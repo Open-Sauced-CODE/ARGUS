@@ -1,6 +1,9 @@
-import React from 'react';
-import { iamNodes, iamEdges, NodeKind, EdgeType } from '../../types';
+import React, { useEffect, useState } from 'react';
+import { iamNodes, iamEdges, NodeKind, EdgeType, NodeMark } from '../../types';
 import { X, AlertTriangle, Shield, KeyRound, Database, FileText, User } from 'lucide-react';
+import { getNodeMarksApi, setNodeMarksApi } from '../../api';
+import { useScanJob } from '../scan/useScanJob';
+import { ScanProgress } from '../scan/ScanProgress';
 
 // ---- Risk helpers ----
 function riskColor(risk: number): string {
@@ -55,7 +58,57 @@ interface NodeDetailPanelProps {
   allNodes: iamNodes[];
   onClose: () => void;
   onSelectNode: (id: string) => void;
+  /** Local engine: allow marking crown jewels / entry points (persisted + re-scan). */
+  localMode?: boolean;
 }
+
+type TriValue = boolean | null;
+
+const TriStateToggle: React.FC<{
+  label: string;
+  value: TriValue;
+  effective: boolean;
+  disabled?: boolean;
+  onChange: (v: TriValue) => void;
+}> = ({ label, value, effective, disabled, onChange }) => {
+  const options: Array<{ v: TriValue; text: string; title: string }> = [
+    { v: null, text: 'Auto', title: 'Let ARGUS decide from tags and topology' },
+    { v: true, text: 'Yes', title: `Mark as ${label.toLowerCase()}` },
+    { v: false, text: 'No', title: `Never treat as ${label.toLowerCase()}` },
+  ];
+  const stateText =
+    value === null
+      ? `${effective ? 'Yes' : 'No'} (automatic)`
+      : `${value ? 'Yes' : 'No'} (marked by you)`;
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between">
+        <span className="text-paper/70 text-[12px]">Mark as {label.toLowerCase()}</span>
+        <span className="text-[11px] text-paper/50">{stateText}</span>
+      </div>
+      <div className="inline-flex rounded-control border border-contour/60 overflow-hidden" role="group" aria-label={`Mark as ${label}`}>
+        {options.map((o) => {
+          const active = value === o.v;
+          return (
+            <button
+              key={String(o.v)}
+              type="button"
+              title={o.title}
+              disabled={disabled}
+              aria-pressed={active}
+              onClick={() => !active && onChange(o.v)}
+              className={`px-2.5 py-0.5 text-[11px] transition-colors disabled:opacity-50 ${
+                active ? 'bg-contour/70 text-paper font-semibold' : 'text-paper/60 hover:text-paper hover:bg-contour/30'
+              }`}
+            >
+              {o.text}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
 
 export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   node,
@@ -63,7 +116,57 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
   allNodes,
   onClose,
   onSelectNode,
+  localMode = false,
 }) => {
+  const [mark, setMark] = useState<NodeMark | null>(null);
+  const [markError, setMarkError] = useState<string | null>(null);
+  const [marksUnavailable, setMarksUnavailable] = useState(false);
+  const [savingMark, setSavingMark] = useState(false);
+  const [markNote, setMarkNote] = useState<string | null>(null);
+  const rescan = useScanJob();
+
+  useEffect(() => {
+    if (!localMode) return;
+    let cancelled = false;
+    setMarkError(null);
+    setMarkNote(null);
+    getNodeMarksApi()
+      .then((all) => {
+        if (cancelled) return;
+        setMarksUnavailable(false);
+        setMark(all[node.id] ?? { crown_jewel: null, entry: null });
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setMarksUnavailable(true);
+        setMark({ crown_jewel: null, entry: null });
+        setMarkError(err?.message || 'Node marks are unavailable on this engine.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [node.id, localMode]);
+
+  const handleMarkChange = async (field: 'crown_jewel' | 'entry', value: TriValue) => {
+    const current = mark ?? { crown_jewel: null, entry: null };
+    const next: NodeMark = { ...current, [field]: value };
+    setSavingMark(true);
+    setMarkError(null);
+    setMarkNote(null);
+    try {
+      const res = await setNodeMarksApi(node.id, next);
+      setMark(res?.marks?.[node.id] ?? next);
+      if (!res?.rescan_scan_id && res?.message) setMarkNote(res.message);
+      if (res?.rescan_scan_id) {
+        await rescan.follow(res.rescan_scan_id);
+      }
+    } catch (err: any) {
+      setMarkError(err?.message || 'Could not save the mark.');
+    } finally {
+      setSavingMark(false);
+    }
+  };
+
   const nodeMap = React.useMemo(() => {
     const m = new Map<string, iamNodes>();
     allNodes.forEach((n) => m.set(n.id, n));
@@ -118,6 +221,32 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
             </span>
           )}
         </div>
+
+        {/* Local engine: mark crown jewel / entry point (persisted, triggers a re-scan) */}
+        {localMode && (
+          <div className="space-y-2.5 pb-1" data-testid="node-marks">
+            <TriStateToggle
+              label="Crown jewel"
+              value={mark?.crown_jewel ?? null}
+              effective={Boolean(node.isCrownJewel)}
+              disabled={savingMark || rescan.running || marksUnavailable || !mark}
+              onChange={(v) => handleMarkChange('crown_jewel', v)}
+            />
+            <TriStateToggle
+              label="Entry point"
+              value={mark?.entry ?? null}
+              effective={Boolean(node.isEntry)}
+              disabled={savingMark || rescan.running || marksUnavailable || !mark}
+              onChange={(v) => handleMarkChange('entry', v)}
+            />
+            {savingMark && !rescan.status && <p className="text-[11px] text-paper/60">Saving mark...</p>}
+            {rescan.status && (
+              <ScanProgress status={rescan.status} tone="dark" compact title="Re-scan" />
+            )}
+            {markNote && <p className="text-[11px] text-paper/60">{markNote}</p>}
+            {markError && <p className="text-[11px] text-garnet">{markError}</p>}
+          </div>
+        )}
 
         {/* Risk score */}
         <div>

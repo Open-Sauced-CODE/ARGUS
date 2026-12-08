@@ -80,6 +80,72 @@ export interface iamFindings {
   };
   privacy_receipt_id?: string;
   privacy_receipt?: PrivacyReceipt;
+  // Local-engine scan metadata (contract §1.3 / §3)
+  source?: 'iac' | 'live' | null;
+  source_file?: string | null;
+  account_id?: string | null;
+  region?: string | null;
+  resource_address?: string | null;
+  resource_name?: string | null;
+  gate_status?: 'PASSED' | 'REJECTED' | 'SKIPPED_NO_OPA' | 'NOT_RUN' | string | null;
+  remediation_status?: RemediationStatus | null;
+  /** When a reviewer approved it. Approval records a decision; the finding stays open. */
+  approved_at?: string | null;
+  /** "not_rechecked": the latest re-scan could not read this resource, so the finding is carried forward open. */
+  coverage_state?: 'not_rechecked' | string | null;
+  coverage_reason?: string | null;
+  last_seen_scan_id?: string | null;
+  /** Set on findings a covered re-scan confirmed as fixed (remediation_status VERIFIED). */
+  verified_at?: string | null;
+  verified_by_scan_id?: string | null;
+  verification_evidence?: string | null;
+  previous_remediation_status?: RemediationStatus | null;
+  /** Server-computed lifecycle: open/closed, the label to show, and the three verification stages. */
+  lifecycle?: FindingLifecycle;
+  // Phase 7 decision fields (remediate.pipeline + ml/train_m2/decide.py)
+  route?: 'auto_applied' | 'queued' | 'escalated' | string;
+  decision?: 'auto_apply' | 'human_review' | 'reject' | string;
+  decision_reasons?: string[];
+  threshold_used?: number | null;
+  top_contributors?: TrustContributor[];
+  breaker_state?: string | null;
+  autonomy?: 'ON' | 'OFF' | string;
+  trust_record_id?: string;
+  gate_checks?: Record<string, boolean | null> | null;
+  gate_reasons?: string[];
+  plain_diff?: string[];
+  risk_delta?: {
+    target?: string | null;
+    before?: number | null;
+    after?: number | null;
+    status?: string | null;
+  } | null;
+  candidates_considered?: number;
+}
+
+export interface TrustContributor {
+  feature: string;
+  value: number | null;
+  contribution: number;
+  text: string;
+}
+
+export type RemediationStatus = 'PATCH_EXPORTED' | 'PR_OPENED' | 'BRANCH_CREATED' | 'VERIFIED' | string;
+
+/**
+ * Three separate meanings of "verified":
+ * - gate: the drafted fix passed the verification gate (a check of the candidate, not of the deployed system)
+ * - patch: a Terraform patch was rendered and checked to apply cleanly
+ * - rescan: a re-scan that covered the resource confirmed the finding is gone
+ */
+export interface FindingLifecycle {
+  state: 'open' | 'closed';
+  label: string;
+  verification: {
+    gate: 'passed' | 'failed' | 'not_run';
+    patch: 'validated' | 'exported_unvalidated' | 'not_exported';
+    rescan: 'confirmed' | 'pending' | 'not_rechecked';
+  };
 }
 
 export interface iamComp {
@@ -95,6 +161,14 @@ export interface iamComp {
   category: string;
   description?: string;
   finding_ids?: string[];
+  /** Resources the scan checked for this rule (denominator of score_pct). */
+  checked_count?: number | null;
+  open_count?: number;
+  failing_resources?: number;
+  not_rechecked_count?: number;
+  approved_open_count?: number;
+  verified_count?: number;
+  score_basis?: string;
   residency?: {
     home_region: string;
     cross_border_resources: string[];
@@ -108,7 +182,13 @@ export interface SelectedFix {
   rule_id: string;
   resource_id: string;
   edge_cut: string;
-  marginal_reduction: number;
+  /**
+   * Leave-one-out contribution: modeled exposure that returns if only this fix is dropped from the
+   * selected plan. Depends on the other fixes; contributions need not add up to the joint improvement.
+   * null when it could not be computed.
+   */
+  marginal_reduction: number | null;
+  attribution?: 'leave_one_out' | string;
 }
 
 export interface ParetoPoint {
@@ -129,6 +209,13 @@ export interface iamRem {
   baseline_path_cost?: number;
   selected_fixes?: SelectedFix[];
   pareto_curve: ParetoPoint[];
+  /** baseline - residual for the whole selected plan (report this first). */
+  joint_reduction?: number;
+  /** "modeled_exposure": exp(-shortest attack-path length); ranks fixes, not a measured probability. */
+  metric?: 'modeled_exposure' | string;
+  metric_note?: string;
+  /** Attack paths through AWS-managed policies that the MILP cannot cut (detach by hand). */
+  non_actionable?: Array<{ statement: string; policy: string; principals: string[] }>;
 }
 
 export interface PrivacyReceipt {
@@ -168,6 +255,69 @@ export interface OverviewPayload {
     total_nodes: number;
     total_edges: number;
   };
+  data_source?: DataSourceKind;
+  last_scan?: LastScanInfo | null;
+  verified_count?: number;
+  warnings?: string[];
+  coverage_summary?: CoverageSummary | null;
+}
+
+/** live_scan: the local engine's latest scan. none: local engine, nothing scanned yet. showcase/sample: fictional data. */
+export type DataSourceKind = 'live_scan' | 'none' | 'sample' | 'showcase';
+
+export interface CoverageSummary {
+  overall: 'complete' | 'partial' | 'unreadable' | null;
+  complete: number;
+  partial: number;
+  unreadable: number;
+  gaps: number;
+  files_unreadable: number;
+  skipped_targets?: number;
+}
+
+export interface CoverageCollector {
+  account_id: string;
+  region: string;
+  collector: string;
+  label: string;
+  state: 'complete' | 'partial' | 'unreadable' | 'out_of_scope';
+  detail: string | null;
+  resources: number | null;
+  evidence?: Record<string, any>;
+}
+
+export interface CoverageGap {
+  account_id: string;
+  region: string;
+  collector: string;
+  resource_id: string;
+  operation: string;
+  error: string;
+  controls: string[];
+}
+
+/** What a scan was able to read (local_engine/coverage.py). */
+export interface ScanCoverage {
+  version: number;
+  source_type: string;
+  root: string | null;
+  overall: 'complete' | 'partial' | 'unreadable';
+  accounts: string[];
+  regions: string[];
+  skipped_targets: Array<{ target: string; reason: string }>;
+  collectors: CoverageCollector[];
+  gaps: CoverageGap[];
+  files: Array<{ path: string; state: string; detail: string | null }>;
+  scope: Record<string, any>;
+}
+
+export interface LastScanInfo {
+  scan_id: string;
+  scanned_at: string;
+  source_type: string;
+  target: string;
+  account_ids?: string[];
+  regions?: string[];
 }
 
 export interface PipelineStageResult {
@@ -250,14 +400,12 @@ export interface HealthPayload {
   runtime_mode?: 'cloud_showcase' | 'local_agent';
   can_scan_local?: boolean;
   can_run_local_llm?: boolean;
-  cloud_host: string;
-  hackathon: string;
   compliance_engines: string[];
-  zero_data_egress_enforced: boolean;
+  remote_model_tier_enabled?: boolean;
+  data_handling?: string;
   m1_primary_model?: string;
   m2_certified?: boolean;
   autonomy_status?: string;
-  active_models: string[];
   verification_gate: string;
   ollama_available: boolean;
   airlock_available: boolean;
@@ -302,6 +450,9 @@ export interface LocalStatusPayload {
     models: string[];
     argus_sft_ready: boolean;
     argus_rft_ready: boolean;
+    /** Base (not fine-tuned) model Tier 1 falls back to, e.g. qwen3.5:4b. */
+    base_model?: string | null;
+    base_model_ready?: boolean;
     ollama_installed?: boolean;
     error?: string | null;
   };
@@ -326,6 +477,8 @@ export interface LocalStatusPayload {
     nodes_count: number;
     edges_count: number;
   }>;
+  data_source?: DataSourceKind;
+  last_scan?: LastScanInfo | null;
 }
 
 export interface ReleasesPayload {
@@ -573,7 +726,11 @@ export interface DocsPayload {
 export interface ScanResultPayload {
   success: boolean;
   scan_id: string;
-  source_type: 'terraform' | 'aws';
+  source_type: 'terraform' | 'tfplan' | 'github' | 'aws' | string;
+  account_ids?: string[];
+  regions?: string[];
+  resources_count?: number;
+  warnings?: string[];
   target?: string;
   repo_url?: string;
   branch?: string | null;
@@ -606,14 +763,185 @@ export interface TenantInfo {
   connectedAt?: string;
 }
 
+/** Hosted preview only: relabels the sample workspace for this view. Never carries account IDs or role ARNs. */
 export interface TenantConnectPayload {
   orgName: string;
-  awsAccountId: string;
   region: string;
-  iamRoleArn: string;
-  externalId: string;
-  ollamaEndpoint: string;
-  dpdpScope: string[];
+}
+
+// -----------------------------------------------------------------------------
+// Local-engine scan jobs, inventory, doctor, marks, remediation (contract §3)
+// -----------------------------------------------------------------------------
+
+export type ScanSourceType = 'terraform' | 'tfplan' | 'github' | 'aws';
+
+export type ScanStage =
+  | 'queued'
+  | 'auth_check'
+  | 'enumerate'
+  | 'clone'
+  | 'parse'
+  | 'graph'
+  | 'risk'
+  | 'plan'
+  | 'remediate'
+  | 'gate'
+  | 'done'
+  | string;
+
+export interface ScanCounts {
+  accounts?: number;
+  regions?: number;
+  resources?: number;
+  nodes?: number;
+  edges?: number;
+  findings?: number;
+}
+
+export interface ScanJobStatus {
+  scan_id: string;
+  state: 'running' | 'done' | 'failed';
+  stage: ScanStage;
+  progress: number;
+  counts: ScanCounts;
+  warnings: string[];
+  error: string | null;
+  code?: string | null;
+  error_code?: string | null;
+  forbidden_permissions?: string[];
+  started_at?: string | null;
+  finished_at?: string | null;
+  source_type?: string;
+  target?: string;
+  result?: ScanResultPayload | null;
+}
+
+export interface ScanStartResponse {
+  scan_id: string;
+  state: 'running' | 'done' | 'failed';
+}
+
+export interface ScanHistoryRow {
+  scan_id: string;
+  scanned_at?: string;
+  source_type?: string;
+  target?: string;
+  findings_count?: number;
+  nodes_count?: number;
+  edges_count?: number;
+  state?: string;
+  [key: string]: any;
+}
+
+export interface ScansPayload {
+  scans: ScanHistoryRow[];
+  active: string[];
+}
+
+export interface AwsScanTarget {
+  profile?: string;
+  roleArn?: string;
+  externalId?: string;
+  label?: string;
+}
+
+export interface NodeMark {
+  crown_jewel: boolean | null;
+  entry: boolean | null;
+}
+
+export interface NodeMarksResponse {
+  marks: Record<string, NodeMark>;
+  rescan_scan_id?: string | null;
+  message?: string | null;
+}
+
+export interface InventoryRow {
+  resource_id: string;
+  name: string;
+  type: string;
+  account_id: string | null;
+  region: string | null;
+  source: 'iac' | 'live' | string;
+  tags: Record<string, string>;
+  data_class: string | null;
+  source_file: string | null;
+  address: string | null;
+  kind: string | null;
+  node_id: string | null;
+  is_entry: boolean;
+  is_crown_jewel: boolean;
+  findings_count: number;
+  risk: number | null;
+}
+
+export interface InventoryPayload {
+  rows: InventoryRow[];
+  summary: {
+    by_type: Record<string, number>;
+    by_account: Record<string, number>;
+    by_region: Record<string, number>;
+    by_source: Record<string, number>;
+  };
+  last_scan: LastScanInfo | null;
+  warnings: string[];
+  coverage?: ScanCoverage | null;
+  coverage_summary?: CoverageSummary | null;
+}
+
+export type DoctorState = 'ok' | 'warn' | 'error' | 'info';
+
+export interface DoctorAction {
+  kind: 'start_ollama' | 'setup_model' | 'scan' | 'open_url' | 'copy' | string;
+  label: string;
+  value?: string;
+}
+
+export interface DoctorCheck {
+  id: string;
+  label: string;
+  state: DoctorState;
+  detail: string;
+  action: DoctorAction | null;
+}
+
+export interface DoctorPayload {
+  checks: DoctorCheck[];
+  generated_at: string;
+}
+
+export interface ScannerRolePayload {
+  external_id: string;
+  template_yaml: string;
+  deploy_command: string;
+  stackset_command: string;
+  role_arn_hint: string;
+}
+
+export interface ExportPatchResult {
+  success: boolean;
+  finding_id: string;
+  patch_path: string;
+  content: string;
+  applies_cleanly: boolean;
+  finding?: iamFindings;
+}
+
+export interface OpenPrResult {
+  success: boolean;
+  branch: string;
+  commit: string;
+  pushed: boolean;
+  pr_url: string | null;
+  compare_url: string | null;
+  message: string;
+  finding?: iamFindings;
+}
+
+export interface CliFixResult {
+  commands: string[];
+  notes: string;
+  supported: boolean;
 }
 
 

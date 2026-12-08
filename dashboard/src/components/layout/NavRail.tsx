@@ -13,6 +13,8 @@ import {
   BarChart3,
   BookOpen,
   Download,
+  Boxes,
+  Stethoscope,
 } from 'lucide-react';
 import { Logo } from '../common/LogoMark';
 import { useWorkspaceStore } from '../../store/workspaceStore';
@@ -26,12 +28,13 @@ export const NavRail: React.FC<NavRailProps> = ({
   approvalsCount = 9,
   onOpenTutorial,
 }) => {
-  const { runtimeTarget } = useWorkspaceStore();
+  const { runtimeTarget, serverHealth, healthOk, localStatus, dataOrigin } = useWorkspaceStore();
 
   const workspaceItems = [
     { to: '/', label: 'Overview', icon: Home, end: true },
     { to: '/pipeline', label: 'Live Pipeline', icon: Activity, badge: 'Live' },
     { to: '/map', label: 'Attack Map', icon: MapIcon },
+    { to: '/inventory', label: 'Inventory', icon: Boxes },
     { to: '/plan', label: 'Plan (MILP)', icon: Route },
     { to: '/compliance', label: 'Compliance', icon: ShieldCheck },
     {
@@ -44,11 +47,63 @@ export const NavRail: React.FC<NavRailProps> = ({
   ];
 
   const platformItems = [
-    { to: '/results', label: 'Results & OOF', icon: BarChart3, badge: '94.5%' },
+    { to: '/setup', label: 'Setup & Health', icon: Stethoscope },
+    { to: '/results', label: 'Results & OOF', icon: BarChart3, badge: '95.2%' },
     { to: '/architecture', label: 'Architecture', icon: Cpu },
     { to: '/docs', label: 'Documentation', icon: BookOpen },
     { to: '/downloads', label: 'Versions & .exe', icon: Download, badge: 'v2.0' },
   ];
+
+  // Real engine health (from /api/health polling + local status), not a static indicator.
+  const isLocalAgent = serverHealth?.runtime_mode === 'local_agent' || runtimeTarget === 'local';
+  let healthTone: 'ok' | 'warn' | 'down' | 'unknown' = 'unknown';
+  let healthTitle = isLocalAgent ? 'Local Engine (127.0.0.1)' : 'AWS ap-south-1 Showcase';
+  let healthDetail = 'Checking engine health...';
+  if (healthOk === false) {
+    healthTone = 'down';
+    healthTitle = isLocalAgent ? 'Local engine unreachable' : 'Showcase API unreachable';
+    healthDetail =
+      dataOrigin === 'fallback'
+        ? 'Showing bundled offline demo data. Nothing here is live.'
+        : 'Health check failed. Data may be stale; retrying.';
+  } else if (healthOk && serverHealth) {
+    if (isLocalAgent) {
+      const opaReady = localStatus ? Boolean(localStatus.opa_ready) : Boolean(serverHealth.gate_available);
+      const ollamaUp = localStatus ? Boolean(localStatus.ollama?.running) : Boolean(serverHealth.ollama_available);
+      healthTone = opaReady ? 'ok' : 'warn';
+      healthDetail = `Zero cloud egress. OPA gate ${opaReady ? 'ready' : 'missing (gate skipped)'} · Ollama ${
+        ollamaUp
+          ? localStatus?.ollama?.argus_sft_ready
+            ? 'running (argus-m1-sft)'
+            : localStatus?.ollama?.argus_rft_ready
+            ? 'running (argus-m1-rft)'
+            : localStatus?.ollama?.base_model
+            ? `running (${localStatus.ollama.base_model})`
+            : 'running, no model (T0 only)'
+          : 'offline (T0 only)'
+      }.`;
+    } else {
+      healthTone = 'ok';
+      healthDetail = 'Zero customer secrets stored on AWS EC2. Pre-seeded sandbox.';
+    }
+  }
+
+  const dotClass =
+    healthTone === 'ok'
+      ? 'bg-forest animate-pulse'
+      : healthTone === 'warn'
+      ? 'bg-saffron'
+      : healthTone === 'down'
+      ? 'bg-garnet'
+      : 'bg-ink-faint';
+  const titleClass =
+    healthTone === 'ok'
+      ? 'text-forest'
+      : healthTone === 'warn'
+      ? 'text-saffron-dark'
+      : healthTone === 'down'
+      ? 'text-garnet'
+      : 'text-ink-muted';
 
   const renderGroup = (title: string, items: typeof workspaceItems) => (
     <div className="space-y-0.5">
@@ -134,17 +189,18 @@ export const NavRail: React.FC<NavRailProps> = ({
           <span className="text-[10px] uppercase font-mono px-1 bg-peacock/20 rounded">Demo</span>
         </button>
 
-        <div className="p-2.5 bg-mist/50 border border-ink-border/60 rounded-control text-[11px] text-ink-muted space-y-1">
-          <div className="flex items-center gap-1.5 text-forest font-semibold">
-            <span className="w-1.5 h-1.5 rounded-full bg-forest animate-pulse" />
-            <span>{runtimeTarget === 'local' ? 'Local Engine (127.0.0.1)' : 'AWS ap-south-1 Showcase'}</span>
+        <NavLink
+          to="/setup"
+          className="block p-2.5 bg-mist/50 border border-ink-border/60 rounded-control text-[11px] text-ink-muted space-y-1 hover:bg-mist/80 transition-colors"
+          title="Engine health from /api/health. Open Setup & Health for the full checklist."
+          data-testid="engine-health"
+        >
+          <div className={`flex items-center gap-1.5 font-semibold ${titleClass}`}>
+            <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
+            <span>{healthTitle}</span>
           </div>
-          <p className="text-[10px] text-ink-muted/80 leading-tight">
-            {runtimeTarget === 'local'
-              ? 'Zero cloud egress active. Local scanners + OPA gate ready.'
-              : 'Zero customer secrets stored on AWS EC2. Pre-seeded sandbox.'}
-          </p>
-        </div>
+          <p className="text-[10px] text-ink-muted/80 leading-tight">{healthDetail}</p>
+        </NavLink>
       </div>
     </aside>
   );

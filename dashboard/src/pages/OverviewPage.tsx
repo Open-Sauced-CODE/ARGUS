@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getInitialOverview, getInitialGraph, getOverview, getGraph } from '../api';
 import { OverviewPayload, GraphPayload } from '../types';
+import { useLiveData } from '../hooks/useLiveData';
+import { LocalDataNotice } from '../components/common/LocalDataNotice';
 import { useBudgetStore } from '../store/budgetStore';
 import { useFindingsStore } from '../store/findingsStore';
 import { useWorkspaceStore } from '../store/workspaceStore';
@@ -38,31 +40,45 @@ export const OverviewPage: React.FC = () => {
     openOnboardingModal,
     openTour,
     setMode,
+    lastScan,
+    dataSource,
   } = useWorkspaceStore();
 
-  // Initialize synchronously with store budget K
-  const [overview, setOverview] = useState<OverviewPayload>(() => getInitialOverview(k));
-  const [graph, setGraph] = useState<GraphPayload>(() => getInitialGraph());
+  // In the local engine, describe the real last scan instead of the demo tenant profile.
+  const liveScan = runtimeTarget === 'local' && lastScan ? lastScan : null;
+  const liveScanLabel = (() => {
+    if (!liveScan) return '';
+    const kind: Record<string, string> = {
+      terraform: 'Terraform', tfplan: 'Terraform plan', github: 'GitHub repo', aws: 'Live AWS',
+    };
+    const target = (liveScan.target || '').replace(/[\\/]+$/, '');
+    const short = target.split(/[\\/]/).slice(-2).join('/') || target;
+    return `${kind[liveScan.source_type] || liveScan.source_type}: ${short}`;
+  })();
+  // Local engine running but nothing scanned yet: the workspace is empty (never sample data).
+  const awaitingFirstScan = runtimeTarget === 'local' && !liveScan && dataSource === 'none';
+  const liveScanScope = liveScan
+    ? [
+        liveScan.account_ids?.length ? `account ${liveScan.account_ids.join(', ')}` : '',
+        liveScan.regions?.length ? liveScan.regions.join(', ') : '',
+      ].filter(Boolean).join(' · ')
+    : '';
+
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
   const findings = useFindingsStore((s) => s.findings);
 
-  // Update when store K, findings, runtimeTarget, or workspaceRevision changes
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const [overviewData, graphData] = await Promise.all([getOverview(k), getGraph()]);
-        if (mounted) {
-          setOverview(overviewData);
-          setGraph(graphData);
-        }
-      } catch (err) {
-        console.warn('Async refresh failed, using initial data:', err);
-      }
-    })();
-    return () => { mounted = false; };
-  }, [k, findings, runtimeTarget, workspaceRevision]);
+  // Initial render: empty against the local engine, the fictional sample on the showcase.
+  // A failed refresh keeps the last loaded results and the notice labels them with their scan time.
+  const live = useLiveData<{ overview: OverviewPayload; graph: GraphPayload }>(
+    async () => {
+      const [overview, graph] = await Promise.all([getOverview(k), getGraph()]);
+      return { overview, graph };
+    },
+    [k, findings, runtimeTarget, workspaceRevision],
+    () => ({ overview: getInitialOverview(k), graph: getInitialGraph() })
+  );
+  const { overview, graph } = live.data;
 
   return (
     <div className="w-full space-y-5">
@@ -77,37 +93,55 @@ export const OverviewPage: React.FC = () => {
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="font-headline text-base font-bold text-ink">
-                    Connected Startup Tenancy: {tenant.orgName}
+                    {liveScan
+                      ? `Connected source: ${liveScanLabel}`
+                      : awaitingFirstScan
+                      ? 'No scan yet'
+                      : runtimeTarget === 'local'
+                      ? 'Local engine'
+                      : `Sample tenancy: ${tenant.orgName}`}
                   </h3>
                   <span className="px-2 py-0.5 text-[10px] font-mono font-semibold bg-forest/15 text-forest rounded-full flex items-center gap-1">
                     <span className="w-1.5 h-1.5 rounded-full bg-forest animate-pulse" />
-                    <span>{runtimeTarget === 'local' ? 'On-Device Zero Egress' : 'Active In-VPC Monitoring'}</span>
+                    <span>{runtimeTarget === 'local' ? 'Runs on this device' : 'Sample data'}</span>
                   </span>
                   <span className="px-2 py-0.5 text-[10px] font-mono text-ink-muted bg-paper rounded border border-ink-border">
-                    {overview.source_mode === 'terraform' || tenant.awsAccountId === 'local-tf'
-                      ? `Terraform HCL (${tenant.region})`
-                      : `AWS: ${tenant.awsAccountId} (${tenant.region})`}
+                    {liveScan
+                      ? `Last scan ${new Date(liveScan.scanned_at).toLocaleString()}${liveScanScope ? ` · ${liveScanScope}` : ''}`
+                      : awaitingFirstScan
+                      ? 'Empty workspace'
+                      : runtimeTarget === 'local'
+                      ? 'Loading…'
+                      : overview.source_mode === 'terraform' || tenant.awsAccountId === 'local-tf'
+                        ? `Terraform HCL (${tenant.region})`
+                        : `AWS: ${tenant.awsAccountId} (${tenant.region})`}
                   </span>
                 </div>
                 <p className="text-xs text-ink-muted leading-relaxed">
-                  {overview.source_mode === 'terraform' || tenant.awsAccountId === 'local-tf'
+                  {liveScan
+                    ? `Scanned on this device from ${liveScan.target}. The graph, fix plan, privacy airlock and policy gate ran locally on ${window.location.host || '127.0.0.1:8742'}; scan data was not sent anywhere.`
+                    : awaitingFirstScan
+                    ? 'Scan a Terraform folder, a GitHub repo, a terraform plan.json or a read-only AWS account to see your attack paths, fix plan and DPDP evidence. The scan runs on this device.'
+                    : runtimeTarget === 'local'
+                    ? 'Reading the latest scan from the ARGUS local engine.'
+                    : overview.source_mode === 'terraform' || tenant.awsAccountId === 'local-tf'
                     ? `Local Terraform & .tfvars static scanner + OPA Rego verification active on 127.0.0.1:8742 (${tenant.iamRoleArn || 'Zero network egress'}).`
-                    : `Least-privilege metadata audit role active via STS delegation (${tenant.iamRoleArn}). Local inference directed to in-VPC Ollama edge agent (${tenant.ollamaEndpoint || 'http://localhost:11434'}).`}
+                    : `Fictional sample tenancy. A real workspace reads AWS through a read-only role (${tenant.iamRoleArn}) and runs the model locally (${tenant.ollamaEndpoint || 'http://localhost:11434'}).`}
                 </p>
-                <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-mono text-ink">
+                <div className={`flex flex-wrap items-center gap-3 pt-1 text-[11px] font-mono text-ink ${awaitingFirstScan || (runtimeTarget === 'local' && !liveScan) ? 'hidden' : ''}`}>
                   <span className="flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5 text-forest" />
-                    <span>{overview.graph_summary?.total_nodes ?? tenant.nodesDiscovered ?? 0} Nodes Discovered</span>
+                    <span>{overview.graph_summary?.total_nodes ?? tenant.nodesDiscovered ?? 0} graph nodes</span>
                   </span>
                   <span className="text-ink-border">•</span>
                   <span className="flex items-center gap-1">
                     <Zap className="w-3.5 h-3.5 text-peacock" />
-                    <span>{overview.graph_summary?.total_edges ?? tenant.edgesDiscovered ?? 0} Multi-Hop Edges</span>
+                    <span>{overview.graph_summary?.total_edges ?? tenant.edgesDiscovered ?? 0} edges</span>
                   </span>
                   <span className="text-ink-border">•</span>
                   <span className="flex items-center gap-1">
                     <Lock className="w-3.5 h-3.5 text-peacock" />
-                    <span>0 Bytes Data Egress</span>
+                    <span>Processed on device</span>
                   </span>
                 </div>
               </div>
@@ -117,17 +151,21 @@ export const OverviewPage: React.FC = () => {
               <button
                 type="button"
                 onClick={openOnboardingModal}
-                className="px-3 py-1.5 text-xs font-semibold bg-paper text-peacock border border-peacock/30 rounded-control hover:bg-peacock/10 transition-colors flex items-center gap-1.5 shadow-xs"
+                className={`px-3 py-1.5 text-xs font-semibold rounded-control transition-colors flex items-center gap-1.5 shadow-xs whitespace-nowrap ${
+                  awaitingFirstScan
+                    ? 'bg-ink text-paper hover:bg-ink/90'
+                    : 'bg-paper text-peacock border border-peacock/30 hover:bg-peacock/10'
+                }`}
               >
                 <Cloud className="w-3.5 h-3.5" />
-                <span>{runtimeTarget === 'local' ? 'Scan Repo / AWS' : 'Configure AWS Role'}</span>
+                <span>{runtimeTarget === 'local' ? (liveScan ? 'New scan' : 'Run your first scan') : 'Configure AWS role'}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setMode('sandbox')}
                 className="px-3 py-1.5 text-xs font-medium text-ink-muted hover:text-ink hover:bg-mist rounded-control border border-ink-border transition-colors"
               >
-                <span>Switch to Demo Sandbox</span>
+                <span>Demo sandbox</span>
               </button>
             </div>
           </div>
@@ -141,14 +179,14 @@ export const OverviewPage: React.FC = () => {
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-xs font-bold text-ink">
-                  Campus to Cloud Hackathon • Pre-Seeded Evaluation Sandbox
+                  Sample workspace
                 </span>
                 <span className="px-1.5 py-0.5 text-[9px] font-mono font-semibold bg-saffron/20 text-ink rounded">
-                  Judge Demo Mode
+                  Fictional data
                 </span>
               </div>
               <p className="text-[11px] text-ink-muted mt-0.5">
-                Pre-loaded with 14 Indian healthtech findings, multi-hop Crown Jewel attack corridors, and 100% zero-egress proofs.
+                A fictional healthtech company (SwasthyaPay) with {findings.length} findings, attack paths to its personal-data stores, and privacy receipts. Install the local agent to scan your own infrastructure.
               </p>
             </div>
           </div>
@@ -168,11 +206,19 @@ export const OverviewPage: React.FC = () => {
               className="px-3 py-1.5 text-xs font-semibold bg-paper text-peacock border border-peacock/30 rounded-control hover:bg-peacock/10 transition-colors flex items-center gap-1.5 shadow-xs"
             >
               <Activity className="w-3.5 h-3.5" />
-              <span>Pipeline GUI (demo.py)</span>
+              <span>Pipeline</span>
             </button>
           </div>
         </section>
       )}
+
+      <LocalDataNotice
+        loading={live.loading}
+        loaded={live.loaded}
+        error={live.error}
+        onRetry={live.reload}
+        subject="attack paths and findings"
+      />
 
       {/* Top Headline & Primary Action Banner */}
       <section className="space-y-2 max-w-2xl">
@@ -198,7 +244,7 @@ export const OverviewPage: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-control border border-peacock/40 bg-peacock/5 hover:bg-peacock/10 text-peacock font-medium text-[13.5px] transition-colors"
           >
             <Activity strokeWidth={1.5} className="w-4 h-4 animate-pulse" />
-            <span>Live Pipeline (demo.py)</span>
+            <span>Watch the pipeline</span>
           </button>
           <button
             onClick={() => navigate('/architecture')}
@@ -211,7 +257,7 @@ export const OverviewPage: React.FC = () => {
             onClick={() => navigate('/results')}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-control border border-ink-border bg-paper hover:bg-mist text-ink font-medium text-[13.5px] transition-colors"
           >
-            <span>Empirical Results (94.5% OOF)</span>
+            <span>Model evaluation results</span>
             <ArrowRight strokeWidth={1.5} className="w-4 h-4 text-ink-muted" />
           </button>
         </div>
