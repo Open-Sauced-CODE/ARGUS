@@ -35,6 +35,10 @@ Fixed items move to [CHANGELOG.md](../../CHANGELOG.md).
 | K-23 | P2 | T1 drafting always calls Ollama at `127.0.0.1:11434`: the orchestrator passes `ollama.get("host")`, but the status reports the address as `endpoint`. A non-default local port is ignored. | Eng | Runtime model wiring; fixed with Stage 2. |
 | K-24 | P2 | `ARGUS_M1_MODEL` is read by `remediate/local_model` but scans pass an explicit model name, so the variable has no effect on scans. | Eng | Decide in Stage 2 whether to honour or remove it. |
 | K-21 | P3 | `docs/` still contains phase reports, the paper and other historical material next to product docs. | Eng | Indexed separately in [docs/README.md](../README.md). |
+| K-25 | P2 | `/api/health` → `ollama_available` reports whether the `remediate.local_model` module imported, not whether Ollama is installed or running. | Eng | Rename it, or report the Ollama probe that `/api/local/status` already makes. |
+| K-26 | P3 | Status codes: an unavailable scanner returns 500 instead of 503, and `/api/findings/{id}/remediate` returns 409 for every error, including ones that are not conflicts. | Eng | Map "dependency unavailable" to 503 and keep 409 for state conflicts. |
+| K-27 | P3 | `/api/overview` → `waiting_findings` returns findings without the `lifecycle` field that the finding endpoints add. | Eng | Use the same lifecycle helper as `/api/findings`. |
+| K-28 | P3 | Cloned GitHub repositories are deleted only when the clone fails. Successful clones stay in `<data dir>/repos` indefinitely. | Eng | Delete or rotate old clones after the scan (they are needed for patch export until then). |
 
 ## Environment notes
 
