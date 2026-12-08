@@ -47,10 +47,10 @@ Lifecycle: `PENDING → ANALYSING → IMPLEMENTING → TESTING → FIXING → VE
 | T-01 | Playwright E2E suite in the repo | P1 | D-02, E-04 | Core journeys automated: first run, scan, approve stays open, re-scan verifies, error recovery | COMPLETE | `tests/e2e/`, CI `e2e` job |
 | R-01 | README status table and reproducible walkthrough | P1 | E-04 | Walkthrough commands run as written and produce the stated results | COMPLETE | README walkthrough executed by `tests/test_readme_walkthrough.py` |
 | DOC-01 | Documentation tree | P1 | most above | `docs/{product,architecture,api,guides,deployment,engineering,testing,security,release}` | COMPLETE | `docs/README.md` index |
-| DOC-02 | Word document + generator | P1 | DOC-01 | `docs/Product_and_Technical_Documentation.docx` built by a script in the repo | IMPLEMENTING |  |
+| DOC-02 | Word document + generator | P1 | DOC-01 | `docs/Product_and_Technical_Documentation.docx` built by a script in the repo | COMPLETE | `tools/docs/build_product_docx.py` (built in CI); `docs/Product_and_Technical_Documentation.docx`, 58 pages, checked as PDF through Microsoft Word |
 | REL-01 | Production readiness report (P0–P3) | P1 | all | `docs/release/PRODUCTION_READINESS_REPORT.md` | COMPLETE | `docs/release/PRODUCTION_READINESS_REPORT.md` |
 | AI-01 | Stage 2: model management proposal | P1 | — | `docs/ai/MODEL_MANAGEMENT_PROPOSAL.md`; nothing implemented before approval | VERIFIED | `docs/ai/MODEL_MANAGEMENT_PROPOSAL.md`; figures checked against `ml/train_m1/eval/results_grid.md`; **awaiting owner approval, nothing implemented** |
-| G-01 | Commits and push | P0 | all | Conventional commits on the release branch, pushed; no force-push; `main` untouched | PENDING | |
+| G-01 | Commits and push | P0 | all | Conventional commits on the release branch, pushed; no force-push; `main` untouched | COMPLETE | Conventional commits on `release/production-readiness`, pushed without force; `main` untouched. Not committed: the Stage 2 base-model list in `local_engine/ollama_manager.py` (TD-17) and the team's paper, poster and report files |
 
 ## Notes carried from earlier work
 
