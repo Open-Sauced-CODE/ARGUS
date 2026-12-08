@@ -69,6 +69,7 @@ were not fabricated.
 | K-06 | Model management awaiting approval | Owner review of [MODEL_MANAGEMENT_PROPOSAL.md](../ai/MODEL_MANAGEMENT_PROPOSAL.md) |
 | K-07 | Private vulnerability reporting not enabled | Repository setting |
 | K-10 | M2 not certified (no automatic fixes) | Research; by design until then |
+| K-22 | Model trust is name-based; release digests are not checked at run time | Digest-pinned catalogue from the Stage 2 proposal (needs approval) |
 
 All P0 and P1 items that engineering could resolve inside the approved scope were resolved on this branch (see
 [CHANGELOG.md](../../CHANGELOG.md)): approval semantics, coverage-based verification, no sample data in local
@@ -78,12 +79,14 @@ mode, scanner-role templates, CI, audit checkpoints, preview data leakage, reque
 
 K-12 stable finding IDs · K-13 surface Phase 7 endpoints in the UI · K-14 code splitting · K-15 sample receipt
 field · K-16 macOS/Linux packages and Docker image · K-17 real-model integration tests · K-18 real multi-account AWS
-run · automated dependency, secret and SBOM scanning (RR-05) · vault key in the OS keychain (RR-01) · split
+run · K-23/K-24 model wiring (with Stage 2) · K-25 an `ollama_available` field that reports Ollama itself ·
+automated dependency, secret and SBOM scanning (RR-05) · vault key in the OS keychain (RR-01) · split
 `api_server.py` into modules.
 
 ### P3 — optional
 
 K-19 per-session preview state · K-20 Presidio by default · K-21 archive historical docs separately ·
+K-26 503 for unavailable dependencies · K-27 lifecycle on overview findings · K-28 clean up old repository clones ·
 accessibility audit (WCAG 2.1 AA) · third-party timestamping for audit checkpoints.
 
 ## What was verified versus assumed
