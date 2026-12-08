@@ -19,14 +19,14 @@ were not fabricated.
 | Check | Result |
 |---|---|
 | `opa test policy/` | 39 / 39 pass |
-| `ARGUS_REQUIRE_OPA=1 pytest tests` | 253 passed; 4 skipped (browser E2E, run separately) |
+| `ARGUS_REQUIRE_OPA=1 pytest tests` | 257 passed; 4 skipped (browser E2E, run separately) |
 | `pytest risk/tests privacy/tests prioritize/tests ml/tests/test_contracts_doc.py` | 273 passed, 8 skipped (optional dependencies / live checks) |
-| `ARGUS_E2E=1 pytest tests/e2e` (Microsoft Edge) | 4 / 4 pass |
+| `ARGUS_E2E=1 pytest tests/e2e` (Microsoft Edge) and the desktop packaging smoke test | 4 / 4 and 1 / 1 pass |
 | README walkthrough (`tests/test_readme_walkthrough.py`) | Pass: 12 findings → approve → export → `git apply` → re-scan → 10 findings, 1 verified |
 | Dashboard `tsc --noEmit`, `vite build` | Pass (one bundle-size warning, K-14) |
 | `cfn-lint` on both templates | Clean |
 | `cfn-guard test` and `validate` | Pass |
-| GitHub Actions | **Not yet run on GitHub** (K-11); runs on the first push of this branch |
+| GitHub Actions (Linux runners, Python 3.13, Node 20) | All four jobs pass: run 48093226031 on commit `a49220b`. The first runs failed; the fixes are in the changelog |
 
 ## Assessment by area
 
@@ -44,7 +44,7 @@ were not fabricated.
 | Deployment readiness | Partial | Windows build script with smoke test; run-from-source on any OS. No macOS/Linux package or Docker image (K-16); preview on HTTP/IP (K-05). |
 | Monitoring | Minimal | Local logs in the data directory; scan history and audit log in the app. No crash reporting (deliberately: no telemetry). Preview: systemd status only. |
 | Documentation | Good | README with tested walkthrough; product, architecture, API, user, deployment, testing, security docs; Word document generated from them. |
-| Testing | Good | Unit, API, policy, infrastructure, walkthrough and browser suites; CI defined for all of them. Real-model and real-AWS tests are manual (K-17, K-18). |
+| Testing | Good | Unit, API, policy, infrastructure, walkthrough and browser suites; CI runs all of them on Linux and passes. Real-model and real-AWS tests are manual (K-17, K-18). |
 | Operational requirements | Not started | No support process, SLA, incident response runbook or release cadence. |
 | Software licensing | **Blocker** | Proprietary "all rights reserved" licence forbids use (K-01); fine-tuned model licence unverified (K-02). |
 | Third-party dependencies | Adequate | Main dependencies use permissive licences (Apache-2.0, MIT, BSD); versions pinned for CI. No SBOM or licence audit has been run. |
@@ -69,7 +69,6 @@ were not fabricated.
 | K-06 | Model management awaiting approval | Owner review of [MODEL_MANAGEMENT_PROPOSAL.md](../ai/MODEL_MANAGEMENT_PROPOSAL.md) |
 | K-07 | Private vulnerability reporting not enabled | Repository setting |
 | K-10 | M2 not certified (no automatic fixes) | Research; by design until then |
-| K-11 | CI not yet run on GitHub | First push of the branch |
 
 All P0 and P1 items that engineering could resolve inside the approved scope were resolved on this branch (see
 [CHANGELOG.md](../../CHANGELOG.md)): approval semantics, coverage-based verification, no sample data in local
@@ -92,5 +91,5 @@ accessibility audit (WCAG 2.1 AA) · third-party timestamping for audit checkpoi
 - **Verified by running:** everything in the Evidence table.
 - **Verified by reading code:** the security controls listed in the security review; data handling statements in
   `/api/health`.
-- **Not verified:** CI on Linux runners; behaviour against a real AWS Organization; T1/T2 with real models; the
+- **Not verified:** behaviour against a real AWS Organization; T1/T2 with real models; the
   installer on a clean machine; the hosted preview after these changes (it was not redeployed).

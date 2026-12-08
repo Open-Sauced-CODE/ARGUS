@@ -15,7 +15,6 @@ Item IDs refer to [KNOWN_ISSUES.md](../engineering/KNOWN_ISSUES.md) and the mode
 
 ## 2. Pilot readiness (engineering, after step 1)
 
-- First CI run on GitHub and any Linux fixes it shows (K-11).
 - Model management phases 1–2 from the proposal, if approved: digest-pinned model catalogue, consent-gated
   downloads, the configured Ollama address used for drafting (K-22, K-23, K-24).
 - Domain and TLS for the hosted preview (K-05), when the deployment is unfrozen.

@@ -22,7 +22,6 @@ Fixed items move to [CHANGELOG.md](../../CHANGELOG.md).
 | ID | P | Issue | Owner | Notes |
 |---|---|---|---|---|
 | K-10 | P1 | M2 is not certified, so automatic application is off. | Research | By design until certification ([PHASE6_RESULTS.md](../PHASE6_RESULTS.md)). Every fix needs a person. |
-| K-11 | P1 | CI has not run on GitHub yet for this branch; Linux compatibility of the new jobs (OPA, cfn-guard, Playwright) is unverified until the first push. | Eng | Every command was run locally on Windows. |
 | K-12 | P2 | Finding IDs (`F-TF-001` …) are numbered per scan. After a re-scan the same ID can name a different finding. Carry-over and verification match on rule and resource, so the state is right, but bookmarks and links with an old ID can point at another finding. | Eng | Use a stable fingerprint (rule + resource address) as the public ID. |
 | K-13 | P2 | Phase 7 endpoints with no dashboard caller: `/api/approval-queue`, `/api/audit-log`, `/api/trust/status`, `/api/trust-records/{id}`, `/api/findings/{id}/remediate`, `/api/trust/breaker/*`, `/api/tenant/status`. | Eng | Covered by API tests; surface them in the UI or document them as API-only. |
 | K-14 | P2 | The dashboard bundle is one chunk over 500 kB (Vite warning). | Eng | Route-level code splitting. |

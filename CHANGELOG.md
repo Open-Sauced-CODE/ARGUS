@@ -35,6 +35,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `tests/test_readme_walkthrough.py`: the README walkthrough as a test.
 - CI: pinned and checksum-verified OPA and cfn-guard, `ARGUS_REQUIRE_OPA`, API/scanner/pipeline tests,
   CloudFormation checks, dashboard typecheck and build, browser E2E job; pinned `requirements-ci.txt`.
+- CI passes on GitHub's Linux runners. The first runs exposed three test-environment problems, now fixed: API tests
+  get a stand-in page when the dashboard is not built; the packaging smoke test and OPA moved to the e2e job; the
+  remediation tests cover LF and CRLF on every platform instead of assuming a Windows checkout.
+- CI reports each failing test as an annotation on the run (`tools/ci/junit_annotations.py`).
 - Documentation: product overview, system architecture, API reference, integration matrix, user guide with
   troubleshooting, deployment, testing, security review, feature matrix, known issues, technical decisions,
   production readiness report, model-management proposal, and a generated Word document.
