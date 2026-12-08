@@ -1,0 +1,74 @@
+# cfn-guard unit tests: cfn-guard test -r argus-scanner-role.guard -t argus-scanner-role.tests.yaml
+- name: compliant scanner role
+  input:
+    Resources:
+      ArgusScannerRole:
+        Type: AWS::IAM::Role
+        Properties:
+          MaxSessionDuration: 3600
+          AssumeRolePolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Principal: { AWS: "arn:aws:iam::111122223333:root" }
+                Condition:
+                  StringEquals: { "sts:ExternalId": "0123456789abcdef" }
+                  ArnLike: { "aws:PrincipalArn": "arn:aws:iam::111122223333:role/argus-operator" }
+          Policies:
+            - PolicyName: ArgusScannerReadOnly
+              PolicyDocument:
+                Statement:
+                  - Effect: Allow
+                    Action: [ "s3:GetBucketVersioning", "iam:ListRoles" ]
+                    Resource: "*"
+                  - Effect: Deny
+                    Action: [ "s3:GetObject", "secretsmanager:GetSecretValue", "kms:Decrypt" ]
+                    Resource: "*"
+  expectations:
+    rules:
+      argus_role_no_managed_policies: PASS
+      argus_role_short_sessions: PASS
+      argus_role_scoped_trust: PASS
+      argus_role_allow_is_explicit_metadata_only: PASS
+      argus_role_denies_data_plane_reads: PASS
+
+- name: managed policy, long session, account-wide trust, wildcard and data read
+  input:
+    Resources:
+      ArgusScannerRole:
+        Type: AWS::IAM::Role
+        Properties:
+          MaxSessionDuration: 43200
+          ManagedPolicyArns: [ "arn:aws:iam::aws:policy/SecurityAudit" ]
+          AssumeRolePolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Principal: { AWS: "arn:aws:iam::111122223333:root" }
+          Policies:
+            - PolicyName: ArgusScannerReadOnly
+              PolicyDocument:
+                Statement:
+                  - Effect: Allow
+                    Action: [ "s3:Get*", "s3:GetObject" ]
+                    Resource: "*"
+  expectations:
+    rules:
+      argus_role_no_managed_policies: FAIL
+      argus_role_short_sessions: FAIL
+      argus_role_scoped_trust: FAIL
+      argus_role_allow_is_explicit_metadata_only: FAIL
+      argus_role_denies_data_plane_reads: FAIL
+
+- name: template without IAM roles is not checked
+  input:
+    Resources:
+      Bucket:
+        Type: AWS::S3::Bucket
+  expectations:
+    rules:
+      argus_role_no_managed_policies: SKIP
+      argus_role_short_sessions: SKIP
+      argus_role_scoped_trust: SKIP
+      argus_role_allow_is_explicit_metadata_only: SKIP
+      argus_role_denies_data_plane_reads: SKIP
