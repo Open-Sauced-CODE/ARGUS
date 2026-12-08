@@ -1015,7 +1015,8 @@ def git_meta() -> dict:
             return ""
 
     commit = git("rev-parse", "--short", "HEAD") or "unknown"
-    dirty = git("status", "--porcelain", "--", "docs", ":(exclude)docs/Product_and_Technical_Documentation.docx")
+    dirty = git("status", "--porcelain", "--untracked-files=no", "--", "docs",
+                ":(exclude)docs/Product_and_Technical_Documentation.docx")
     return {
         "commit": commit + (" with uncommitted documentation changes" if dirty else ""),
         "branch": git("rev-parse", "--abbrev-ref", "HEAD") or "unknown",
