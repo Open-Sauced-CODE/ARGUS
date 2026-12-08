@@ -107,7 +107,22 @@ def test_no_hardcoded_arns_or_account_ids_in_source():
 
 
 def test_allowed_paths_only_changed():
-    """git diff --name-only main should only show allowed paths."""
+    """On a phase3/* work branch, git diff --name-only main should only show allowed paths.
+
+    This is a scope guard for the Phase 3 prioritization branch. On main or any other
+    branch, changes outside prioritize/ are expected, so the check does not apply.
+    """
+    try:
+        branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True,
+            cwd=str(_PRIORITIZE_DIR.parent),
+            timeout=10,
+        ).stdout.strip()
+    except Exception:
+        pytest.skip("git not available")
+    if not branch.startswith("phase3/"):
+        pytest.skip(f"scope guard applies to phase3/* branches only (on {branch or 'unknown'})")
     try:
         result = subprocess.run(
             ["git", "diff", "--name-only", "main"],
