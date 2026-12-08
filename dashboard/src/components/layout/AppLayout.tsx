@@ -50,6 +50,21 @@ export const AppLayout: React.FC = () => {
     }
   }, []);
 
+  // Keep the engine health indicator real: re-check /api/health periodically.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      getHealth()
+        .then((h) => {
+          // Only refresh the payload; do not re-run the runtime/persona switch side effects.
+          if (h) useWorkspaceStore.setState({ serverHealth: h });
+        })
+        .catch(() => {});
+    }, 20000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Page state is keyed on the runtime target (see <Outlet key>), so switching between the showcase and a
+  // local agent never carries sample data into local views or local results into the showcase.
   useEffect(() => {
     getFindings().catch((err) => console.warn('Could not sync findings with backend:', err));
     if (runtimeTarget === 'local') {
@@ -83,11 +98,11 @@ export const AppLayout: React.FC = () => {
         {/* Page Container */}
         {isFullBleed ? (
           <main className="flex-1 min-h-0 overflow-hidden">
-            <Outlet />
+            <Outlet key={runtimeTarget} />
           </main>
         ) : (
           <main className="flex-1 px-8 py-4 w-full max-w-7xl mx-auto overflow-y-auto">
-            <Outlet />
+            <Outlet key={runtimeTarget} />
           </main>
         )}
       </div>

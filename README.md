@@ -2,180 +2,246 @@
 
 # ARGUS
 
-**A game-theoretic, graph-driven risk prioritization and compliance verification platform for AWS**
+**Graph-driven risk prioritisation, reviewed fixes and DPDP evidence for AWS and Terraform**
 
-*Find what an attacker would actually exploit. Fix it safely. Prove it complies. Never send your cloud data to a third party.*
+*Find what an attacker would actually exploit. Fix it with a reviewed patch. Keep the evidence. Keep your cloud data on your own machine.*
 
-[![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
-[![Neo4j](https://img.shields.io/badge/graph-Neo4j-008CC1.svg)](https://neo4j.com/)
+[![Python](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/)
 [![OPA](https://img.shields.io/badge/policy-OPA%20%2F%20Rego-7D9199.svg)](https://www.openpolicyagent.org/)
-[![Status](https://img.shields.io/badge/status-in%20development-orange.svg)](#status)
-[![Compliance](https://img.shields.io/badge/maps%20to-India%20DPDP%20Rules%202025-green.svg)](#what-argus-does)
+[![Status](https://img.shields.io/badge/status-beta-orange.svg)](#status)
+[![DPDP](https://img.shields.io/badge/maps%20to-India%20DPDP%20Rules%202025-green.svg)](#what-argus-does)
+[![Licence](https://img.shields.io/badge/licence-proprietary-lightgrey.svg)](LICENSE)
 
 <br/>
 
-<img src="docs/assets/social_preview.png" alt="ARGUS Overview" width="850" />
+<img src="docs/assets/social_preview.png" alt="ARGUS" width="850" />
 
 </div>
 
-Built as an RVCE experiential-learning capstone and entered in the Campus to Cloud Hackathon (Techfest, IIT Bombay and AWS).
-
 | Resource | Link |
 | :--- | :--- |
-| Live demo | [http://13.201.224.53/](http://13.201.224.53/) <!-- TODO(owner): confirm live demo URL stays up through Demo Day --> |
-| Demo video (under 3 min) | _added at submission_ <!-- TODO(owner): add Demo Video URL (script at docs/hackathon/Demo_Video_Script.md) --> |
-| Idea brief | [docs/hackathon/Idea_Brief.md](docs/hackathon/Idea_Brief.md) |
-| Build summary | [docs/hackathon/Build_Summary.md](docs/hackathon/Build_Summary.md) |
+| Hosted preview (fictional sample data, no scanning) | [http://13.201.224.53/](http://13.201.224.53/) |
+| Documentation index | [docs/README.md](docs/README.md) |
+| Product and technical documentation (Word) | [docs/Product_and_Technical_Documentation.docx](docs/Product_and_Technical_Documentation.docx) |
+| Production readiness report | [docs/release/PRODUCTION_READINESS_REPORT.md](docs/release/PRODUCTION_READINESS_REPORT.md) |
 | Code repository | [https://github.com/Open-Sauced-CODE/ARGUS](https://github.com/Open-Sauced-CODE/ARGUS) |
 
 ---
 
-## The Problem
+## The problem
 
-Cloud breaches commonly stem from mundane misconfigurations: public S3 buckets, wildcard IAM policies, unencrypted RDS databases, and disabled CloudTrail logging. Conventional scanners rank findings individually and leave small teams with hundreds of "Critical" alerts, ignoring how attackers chain identity, network, and storage flaws into multi-hop compromise paths. Meanwhile, pasting infrastructure configs or logs into hosted AI APIs exposes sensitive topology and customer metadata.
+Cloud breaches usually start with ordinary misconfigurations: public S3 buckets, wildcard IAM policies, unencrypted databases, logging switched off. Conventional scanners rank each finding on its own and leave small teams with hundreds of "critical" alerts, while attackers chain identity, network and storage weaknesses into multi-step paths. Pasting infrastructure configuration into a hosted AI service to get help exposes the topology and metadata you are trying to protect.
 
-### Why It Matters in India
+### Why it matters in India
 
-India's Digital Personal Data Protection (DPDP) Rules, 2025 were notified on 13 November 2025 and take full effect in mid-May 2027 ([v3 design doc](docs/ARGUS_v3_Tiered_Privacy_First_Remediation.md), [DPDP mapping table](docs/dpdp-mapping-table.md)). Small startup, university, and public-portal engineering teams rarely have dedicated SecOps staff, yet must demonstrate technical safeguards under **Rule 6** (encryption, access control, versioning, logging), **Rule 7** (72-hour breach detection readiness), **Rule 8** (retention and erasure lifecycles), and **Rule 15** (cross-border transfer visibility).
+India's Digital Personal Data Protection (DPDP) Rules, 2025 were notified on 13 November 2025, with most obligations taking effect in May 2027 ([DPDP mapping table](docs/dpdp-mapping-table.md)). Small engineering teams rarely have dedicated security staff, yet must show technical safeguards under **Rule 6** (encryption, access control, logging), **Rule 7** (breach detection readiness), **Rule 8** (retention and erasure) and **Rule 15** (cross-border transfer visibility). ARGUS produces technical evidence for those rules. It is not a certification and does not by itself establish compliance.
 
 ---
 
-## Who It Helps
+## Who it helps
 
-| Persona | Core Need | Dashboard Feature Used |
+| Persona | Need | Where in ARGUS |
 | :--- | :--- | :--- |
-| **Founder-Engineer** | Fix the few misconfigurations that actually stop breaches without breaking production | Interdiction budget cut-set (`/plan`) and verified patch diff export (`/approvals`) |
-| **SOC Analyst** | Trace multi-hop IAM and network paths instead of triaging flat alert lists | Interactive attack graph explorer (`/map`) and candidate verification pipeline (`/pipeline`) |
-| **Compliance Officer** | Track DPDP Rules 2025 readiness and confirm what data any model saw | DPDP readiness scorecard (`/compliance`) and Privacy Receipt viewer (`/proof`) |
+| **Founder-engineer** | Fix the few misconfigurations that matter most without breaking production | Fix plan (`/plan`), reviewed patches and pull requests (`/approvals`) |
+| **Security analyst** | Follow multi-step IAM and network paths instead of a flat alert list | Attack map (`/map`), inventory and scan coverage (`/inventory`) |
+| **Compliance officer** | Track DPDP readiness and see exactly what any model was shown | DPDP view (`/compliance`), privacy receipts (`/proof`), audit export |
 
 ---
 
-## What ARGUS Does
+## What ARGUS does
 
-| Stage | Name | Mechanism | Outcome |
-| :--- | :--- | :--- | :--- |
-| **See** | Attack Graph Ingestion | Ingests AWS configuration into Neo4j (or in-memory NetworkX for local scans); models assets, IAM trust edges, and ingress exposure. | Discovers lateral movement and privilege escalation attack paths. |
-| **Decide** | Game-Theoretic Prioritization | Computes asset criticality using Personalized PageRank; solves a budget-constrained network interdiction MILP. | Identifies the minimum-cost cut-set of fixes that maximizes attacker path cost. |
-| **Protect** | Privacy Airlock | Projects only rule-declared fields, tokenizes identifiers with deterministic mappings, and scrubs secrets/PII via regex and Presidio. | Ensures zero customer credentials, account IDs, or private data reach an LLM. |
-| **Draft** | Multi-Tier Remediation | Routes findings through deterministic templates (T0) and a fine-tuned local `unsloth/Qwen3.5-4B` model (T1) outputting closed JSON Patch-IR. | Produces deterministic, schema-constrained remediation edits locally. |
-| **Verify** | Deterministic Verification Gate | Evaluates candidate patches against Open Policy Agent (OPA) Rego rules covering CIS benchmarks and India DPDP Rules 2025. | Rejects invalid patches, deletions, or privilege widenings before application. |
-| **Trust** | Risk-Controlled Confidence | Calibrated M2 confidence scoring (`ml/train_m2/`) paired with Learn-Then-Test / conformal risk control (calibration in progress). | Keeps autonomy OFF until certified; routes uncertified or uncertain patches to human approval. |
+| Stage | What happens | Code |
+| :--- | :--- | :--- |
+| **Scan** | Reads a Terraform folder, a Git repository, a `terraform show -json` plan, or live AWS control-plane metadata through a read-only identity. Records what was and was not covered. | `local_engine/scanners/` |
+| **Model** | Builds an in-memory attack graph, scores assets with Personalized PageRank and picks a budget-limited set of fixes with a MILP interdiction model. Reductions are *modeled exposure*, not measured risk. | `risk/`, `prioritize/`, `local_engine/pipeline_orchestrator.py` |
+| **Protect** | Before any model sees a finding, the Privacy Airlock keeps only the fields the rule needs, replaces identifiers with tokens, scrubs secrets and writes a privacy receipt. | `privacy/` |
+| **Draft** | Deterministic templates first (T0); a local fine-tuned model through Ollama if installed (T1); an optional remote model only if you switch it on (T2); otherwise escalate to a person (T3). | `remediate/` |
+| **Check** | Every draft passes a verification gate: OPA/Rego policy, modeled graph exposure, intent and no-new-principal checks. | `verify/`, `policy/` |
+| **Review** | A person approves each fix. Approval does not deploy anything: you export a patch, open a pull request or copy an AWS CLI command, apply it yourself, and re-scan. Only a re-scan that covers the resource marks the fix verified. | `backend/`, `dashboard/` |
+| **Evidence** | DPDP rule status, privacy receipts, and an audit log with a hash chain and checkpoint you can verify outside ARGUS. | `local_engine/state_store.py`, `local_engine/hcl_writer.py` |
 
-> *"Core idea: don't require the AI to be right. Require the checker to be strong, and keep the AI blind to sensitive data."*
+> *Core idea: don't require the AI to be right. Require the checks to be strong, keep a person in the loop, and keep the AI blind to sensitive data.*
+
+The confidence model (M2) that would allow automatic application is **not certified** ([docs/PHASE6_RESULTS.md](docs/PHASE6_RESULTS.md)), so automatic application is off and every fix goes to human review.
 
 ---
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph Ingest["1. Graph Ingestion"]
-        AWS[("AWS Account")] --> Carto["Cartography"]
-        Carto --> Neo4j[("Neo4j Attack Graph")]
-    end
-
-    subgraph RiskDecide["2. Risk & Prioritization"]
-        Neo4j --> PPR["Personalized PageRank\n(Risk Scoring)"]
-        PPR --> Interdict["Interdiction Optimizer\n(Budgeted Cut-Set)"]
-    end
-
-    subgraph Protect["3. Privacy Airlock"]
-        Interdict --> Airlock["Privacy Airlock\n* Structural Projection\n* HMAC Tokenization\n* Secret Scrubbing"]
-    end
-
-    subgraph Remediation["4. Remediation Tiers"]
-        Airlock --> Choice{Tier Selector}
-        Choice -->|Known Safe| T0["T0: Deterministic Templates"]
-        Choice -->|Complex| T1["T1: Local Model M1\n(Patch-IR via Qwen3.5-4B)"]
-        Choice -->|Optional| T2["T2: Remote LLM\n(Opt-in Stub, Off by Default)"]
-    end
-
-    subgraph VerifyTrust["5. Verification & Trust"]
-        T0 & T1 & T2 --> Gate["OPA / Rego Verification Gate\n(CIS Benchmarks + DPDP Rules 6,7,8,15)"]
-        Gate --> M2["M2 Confidence Model\n(LTT Threshold - Pending)"]
-        M2 -->|Above Threshold| Apply["Auto-Apply Patch"]
-        M2 -->|Below Threshold / Escalate| Human["Human Approval Queue"]
-    end
-```
-
 <div align="center">
-  <img src="docs/assets/architecture.png" alt="ARGUS Architecture Diagram" width="950" />
+  <img src="docs/assets/architecture.png" alt="ARGUS architecture" width="950" />
 </div>
 
----
+```mermaid
+flowchart LR
+    subgraph Sources["1. Sources (read-only)"]
+        TF["Terraform folder / Git repo / plan JSON"]
+        AWS[("AWS account(s)\nSSO profile or ArgusScannerRole")]
+    end
 
-## See It Work
+    subgraph Agent["ARGUS local agent (127.0.0.1)"]
+        Scan["Scanners + coverage"] --> Graph["In-memory attack graph\nPersonalized PageRank"]
+        Graph --> Plan["Interdiction MILP\n(modeled exposure)"]
+        Plan --> Airlock["Privacy Airlock\nprojection, tokens, scrubbing, receipt"]
+        Airlock --> Tiers{"Fix drafting"}
+        Tiers -->|T0| T0["Templates"]
+        Tiers -->|T1| T1["Local model via Ollama\n(optional)"]
+        Tiers -->|T2| T2["Remote model\n(off unless enabled)"]
+        Tiers -->|T3| Human["Escalate to a person"]
+        T0 & T1 & T2 --> Gate["Verification gate\nOPA/Rego + graph + intent + principal"]
+        Gate --> Review["Human approval\n(M2 not certified: autonomy off)"]
+        State[("SQLite state\naudit hash chain")]
+    end
 
-A 3-minute walkthrough from vulnerable infrastructure to verified fix:
+    TF & AWS --> Scan
+    Review --> Out["Patch / pull request / AWS CLI command\n(you apply it)"]
+    Out -->|re-scan| Scan
+```
 
-1. **Vulnerable AWS testbed** (`testbeds/`): Scan the local DPDP/CIS Terraform workspace (`testbeds/sample_dpdp_infra/main.tf`) or read-only AWS control-plane metadata via `local_engine/` (live in local mode; simulated showcase scenario in cloud mode).
-2. **Attack graph** (`graph/`, `risk/`): Build the asset graph and run Personalized PageRank (`risk/pagerank.py`) to expose multi-hop IAM and network paths to PII stores.
-3. **Ranked fixes** (`prioritize/`): Solve the MILP network interdiction problem (`prioritize/interdiction.py`) to pick the highest-impact $K$ fixes within budget.
-4. **Privacy airlock** (`privacy/`): Project rule-declared fields (`privacy/airlock/`), tokenize real identifiers (`privacy/vault/`), scrub secrets/Aadhaar/PAN (`privacy/scrubbers/`), and emit a leak-checked Privacy Receipt.
-5. **Verified patch** (`remediate/`, `policy/`, `ml/`): Draft Patch-IR via T0 templates or local `unsloth/Qwen3.5-4B` (M1) and verify against OPA Rego rules (`policy/dpdp/`, `policy/generic/`) and intent checks.
-6. **Approve or auto-apply** (`ml/train_m2/`, `backend/`, `dashboard/`): Inspect confidence scores, diffs, and receipts in the React UI (`dashboard/` uses mock fallback data under `dashboard/src/mock/` in standalone/cloud showcase mode, and connects to live local scans when launched via `deploy_dashboard.py --local`; see [docs/hackathon/Build_Summary.md](docs/hackathon/Build_Summary.md)).
-
----
-
-## Built on AWS
-
-| Category | AWS Service | What We Use It For | Why |
-| :--- | :--- | :--- | :--- |
-| **Analysed** | **IAM** | Inspect users, roles, attached policies, trust policies, and access keys (`testbeds/`, `graph/schema.md`). | Detects privilege-escalation chains and wildcard permissions without reading data planes. |
-| **Analysed** | **Amazon S3** | Audit bucket public access blocks, encryption, versioning, logging, and lifecycle rules (`testbeds/sample_dpdp_infra/main.tf`). | Primary storage surface for DPDP Rules 6 and 8 compliance checks. |
-| **Analysed** | **Amazon EC2 & VPC** | Audit security group ingress CIDRs, VPCs, subnets, NACLs, and route tables (`graph/schema.md`). | Identifies internet-exposed entry points feeding lateral movement. |
-| **Analysed** | **Amazon RDS** | Check `storage_encrypted` posture on database instances (`testbeds/sample_dpdp_infra/main.tf`). | Protects personal-data relational stores under DPDP Rule 6a. |
-| **Analysed** | **AWS CloudTrail** | Check `enable_logging` state (`testbeds/sample_dpdp_infra/main.tf`, `docs/dpdp-mapping-table.md`). | Signals readiness for DPDP Rule 7 breach detection and investigation. |
-| **Demo Hosting** | _added at submission_ | Public web showcase host <!-- TODO(owner): confirm exact AWS hosting services for submission (e.g., EC2 t3.micro ap-south-1 in docs/hackathon/Build_Summary.md and packaging/deploy_ec2.ps1, or S3 + CloudFront) --> | Keeps sensitive local scanning on-device while serving the live demo portal on AWS. |
-
----
-
-## Remediation Tiers
-
-| Tier | Engine | Description | Data Exposure | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **T0** | Deterministic Templates | Rule-keyed Patch-IR edits for 7 single-attribute S3 CIS and DPDP rules (`remediate/templates/__init__.py`). | Local execution only | **Implemented** |
-| **T1** | Local Model (M1) | `unsloth/Qwen3.5-4B` fine-tuned for schema-constrained Patch-IR via Ollama (`remediate/local_model/__init__.py`, `ml/train_m1/`). | Local execution only | **Trained, runtime wiring in progress** |
-| **T2** | Remote LLM (Opt-in) | Optional scrubbed fallback (`remediate/remote_opt/` placeholder only; off by default). | Pseudonymized & scrubbed | **Stub** |
-| **T3** | Human Escalation | Routes `escalate`-only, low-confidence, or uncertified patches (`ml/train_m2/decide.py`) to `/approvals`. | Internal only | **Planned** |
+The dashboard is served by the agent on the same origin. The hosted preview runs the same dashboard against fictional sample data and cannot scan. Neo4j and Cartography are used only by research scripts (`risk/`, `seed_neo4j.py`), not by the agent.
 
 ---
 
 ## Status
 
-* **Works today**: Neo4j / NetworkX attack graph ingestion (`graph/`, `local_engine/`), Personalized PageRank risk engine (`risk/`), PuLP/SciPy network interdiction optimizer (`prioritize/`), Privacy Airlock (`privacy/`), OPA Rego policies for CIS and DPDP (`policy/`), T0 templates (`remediate/templates/`), fine-tuned M1 `unsloth/Qwen3.5-4B` training pipeline (`ml/train_m1/`), React showcase dashboard (`dashboard/`), and dual-mode Python server (`backend/api_server.py`, `deploy_dashboard.py`).
-* **In progress**: M2 calibrated confidence evaluation (`ml/train_m2/`, [docs/PHASE6_RESULTS.md](docs/PHASE6_RESULTS.md) reports certification as `PENDING` until full 5-fold cross-fit regeneration and one-shot held-out evaluation complete), runtime M1/M2 integration, and live dashboard API wiring beyond mock fallbacks.
-* **Next**: Complete clean cross-fit regeneration and certify `tau_star.json`, finish standalone `verify/` orchestration (`verify/README.md`), and complete end-to-end live testbed remediation.
+| Capability | Status | Evidence |
+| :--- | :--- | :--- |
+| Terraform folder, Git repository and plan-JSON scans | Works | `tests/test_scan_jobs_api.py`, `tests/test_readme_walkthrough.py` |
+| Live AWS scan (multi-account, multi-region, read-only, coverage recorded) | Works against stubbed AWS in tests; needs your own account to try for real | `tests/test_scan_jobs_api.py`, `local_engine/scanners/aws_scanner.py` |
+| Scanner role (CloudFormation, StackSet, explicit metadata-only allowlist) | Works; cfn-lint and cfn-guard in CI | `deploy/aws/`, `tests/test_scanner_role_templates.py` |
+| Attack graph, PageRank, interdiction plan | Works | `risk/tests`, `prioritize/tests` |
+| Privacy Airlock, vault, receipts | Works | `privacy/tests` |
+| T0 templates and verification gate | Works | `tests/`, `opa test policy/` |
+| T1 local model | Works when Ollama and a model are installed; otherwise findings escalate | `remediate/local_model/`; real-model tests are manual |
+| T2 remote model | Implemented, off by default | `remediate/remote_opt/` |
+| Approval keeps findings open; re-scan verifies with coverage | Works | `tests/test_readme_walkthrough.py`, `tests/e2e/` |
+| Patch export, pull request, AWS CLI fix | Works | `tests/test_scan_jobs_api.py` |
+| Audit log hash chain, checkpoint, self-verifying export | Works | `tests/test_audit_chain.py` |
+| M2 confidence model and automatic application | **Not certified; off** | [docs/PHASE6_RESULTS.md](docs/PHASE6_RESULTS.md) |
+| Windows desktop installer | Builds; **not code-signed** | `packaging/` |
+| macOS / Linux packages, Docker image | Not yet | [docs/release/PRODUCTION_READINESS_REPORT.md](docs/release/PRODUCTION_READINESS_REPORT.md) |
+
+Known problems and open decisions: [docs/engineering/KNOWN_ISSUES.md](docs/engineering/KNOWN_ISSUES.md).
+
+---
+
+## Walkthrough
+
+Every step below is automated in [`tests/test_readme_walkthrough.py`](tests/test_readme_walkthrough.py), so the numbers stay true. It needs no AWS account, no model and no GPU.
+
+### 1. Install
+
+Prerequisites: Python 3.13 (what CI uses), Node.js 20, Git, and [OPA v1.4.2](https://github.com/open-policy-agent/opa/releases/tag/v1.4.2) (on `PATH`, or set `OPA_BIN` to its path).
+
+```bash
+git clone https://github.com/Open-Sauced-CODE/ARGUS.git
+cd ARGUS
+python -m venv .venv
+source .venv/bin/activate              # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -r requirements-ci.txt
+
+cd dashboard && npm ci && npx vite build && cd ..
+```
+
+Check the install:
+
+```bash
+opa test policy/                       # PASS: 39/39
+pytest tests -q                        # all pass; tests/e2e is skipped unless ARGUS_E2E=1
+```
+
+### 2. Start the local agent
+
+Use a separate data folder so this run does not share state with an installed ARGUS app:
+
+```bash
+export ARGUS_DATA_DIR="$PWD/.argus-walkthrough"     # PowerShell: $env:ARGUS_DATA_DIR = "$PWD\.argus-walkthrough"
+python deploy_dashboard.py --local --port 8743
+```
+
+Open `http://127.0.0.1:8743/`. The agent puts a session token into the page it serves, so open it from that address. The Overview says **No scan yet**: a fresh agent shows no sample data.
+
+### 3. Scan the sample Terraform
+
+Copy the sample so you can change it later: `cp -r testbeds/sample_dpdp_infra /tmp/argus-infra` (PowerShell: `Copy-Item -Recurse testbeds\sample_dpdp_infra $env:TEMP\argus-infra`).
+
+In the dashboard click **New scan**, open **GitHub / Local Terraform**, choose the copy under **Scan Local Terraform Folder** and start the scan. Without a local model you should see:
+
+- **12 findings**. 7 have a template fix that passed the verification gate; 5 (open security groups, a full-admin IAM policy, RDS encryption, detection) are escalated for a person to fix.
+- **DPDP view**: Rule 6 encryption, Rule 6 public exposure and Rule 7 logging **failing**, Rule 8 retention **warning**, Rule 15 residency **passing**.
+- **Attack map and fix plan** for the modeled paths to the personal-data bucket.
+
+### 4. Approve a fix
+
+Open **Approvals**, select *Turn on default encryption* (`cis.s3_default_encryption`) and click **Approve fix**. The finding reads **Approved, awaiting verification**. It still counts as open in the DPDP view, because nothing has changed in your infrastructure yet.
+
+### 5. Apply it and re-scan
+
+Click **Export .patch**. ARGUS writes `F-TF-001.patch` (or the ID shown) under `$ARGUS_DATA_DIR/exports/`. Apply it to the copy:
+
+```bash
+cd /tmp/argus-infra && git apply "$ARGUS_DATA_DIR/exports/F-TF-001.patch"
+```
+
+Click **Re-scan to verify**. The finding count drops from **12 to 10** (the same change also clears the related DPDP Rule 6a encryption finding) and the approved finding moves to **Verified**: confirmed by a re-scan that covered the bucket. The other findings stay open. Finding IDs are numbered per scan, so after a re-scan the same ID can name a different finding; follow the rule and resource names.
+
+### 6. Keep the evidence
+
+Click **DPDP Audit ZIP** in Approvals. Inside, `README.txt` explains the files; check the log with:
+
+```bash
+python verify_audit_chain.py audit_log.jsonl                          # exit 0: chain intact
+python verify_audit_chain.py audit_log.jsonl --seq N --hash H         # also compare with a checkpoint you stored
+```
+
+A hash chain alone shows the log is internally consistent. To detect a rewritten log, record the checkpoint from `GET /api/audit-log/checkpoint` somewhere ARGUS cannot write (a ticket, an email to yourself) and compare later.
+
+### Live AWS (optional)
+
+Deploy the read-only scanner role from [`deploy/aws/`](deploy/aws/argus-readonly-permission-set.md) (or use an SSO permission set with the same policy), then click **New scan**, open **Live AWS (Read-Only)** and choose your profile, or a role ARN with its ExternalId, and the regions to scan. The IAM guard screens the identity before any read; the role's explicit allowlist is the actual control.
+
+---
+
+## Remediation tiers
+
+| Tier | Engine | Data exposure | Status |
+| :--- | :--- | :--- | :--- |
+| **T0** | Deterministic templates for single-attribute S3 rules (`remediate/templates/`) | None (local code) | Implemented |
+| **T1** | Fine-tuned `unsloth/Qwen3.5-4B` (M1) through Ollama on this machine (`remediate/local_model/`) | Airlock output, on this machine | Implemented; needs Ollama and a model |
+| **T2** | Any OpenAI-compatible endpoint (`remediate/remote_opt/`) | Airlock output leaves the machine | Implemented; **off** unless `ARGUS_T2_ENABLED=true` |
+| **T3** | Escalate to a person in `/approvals` | None | Implemented |
+
+How models are chosen, installed and updated is under review: see [docs/ai/MODEL_MANAGEMENT_PROPOSAL.md](docs/ai/MODEL_MANAGEMENT_PROPOSAL.md).
 
 ---
 
 ## Results
 
-Figures measured on inputs seen during model training are **in-sample**, not generalization estimates.
+Figures measured on inputs seen during model training are **in-sample** and are not estimates of performance on new infrastructure.
 
 <details>
-<summary>Verified metrics from committed repository reports and benchmarks (click to expand)</summary>
+<summary>Metrics from committed reports (click to expand)</summary>
 
-| Area | Metric & Source | Honest Caveat |
+| Area | Metric and source | Caveat |
 | :--- | :--- | :--- |
-| **Network Interdiction** | Outperformed naive and Stackelberg baselines in **43/50** (budget 2), **49/50** (budget 4), and **49/50** (budget 6) random graphs; mean solve time **35.3 ms**, scale probe 58 findings ([prioritize/benchmark_results.json](prioritize/benchmark_results.json)). | Evaluated on 50 synthetic random graph instances (`brute_force_checks = 0` in artifact), not production AWS accounts. |
-| **M1 Patch Synthesis (In-Sample Common Keys)** | On **181** common model-input keys, greedy gate pass rates were **99.4% (180/181)** for SFT and **98.3% (178/181)** for RFT vs **11.0% (20/181)** zero-shot ([ml/train_m2/out/reports/harvest_vs_phase5.md](ml/train_m2/out/reports/harvest_vs_phase5.md)). | Common keys overlap training inputs (**in-sample**); rates across different input sets are not comparable. |
-| **M1 Cross-Fit OOF (Partial)** | Across validated folds 0, 1, and 3, **105/105** clean unseen clusters passed the gate and **103/105** were minimal-correct (`k=2`, `n=120` vs `cp_min_n=124` at $\alpha=0.05, \delta=0.05$; **22/105** near-duplicates flagged) ([oof_greedy_labels.md](ml/train_m2/out/reports/oof_greedy_labels.md), [near_dup_oof.md](ml/train_m2/out/reports/near_dup_oof.md)). | Folds 2 and 4 were marked `INVALID` (missing stop token); certification remains `PENDING` until clean regeneration and held-out evaluation. |
-| **Counterfactual Oracle** | **100.0% agreement (2,868 / 2,868)** across all 14 rule families ([cf_validation_summary.md](ml/train_m2/out/reports/cf_validation_summary.md)). | BFS (`max_edits=3`) is permissive on compound multi-field S3 rules (`dpdp.rule6_public_exposure`, `cis.s3_public_access_block`). |
-| **M2 Label Leak-Guard Audit** | **18,607** label rows audited with **0** violations ([leak_audit.md](ml/train_m2/out/reports/leak_audit.md)); `500/500` feature-parity checks passed ([docs/PHASE6_RESULTS.md](docs/PHASE6_RESULTS.md)). | Audits M2 label partitioning via `leakguard`, not runtime Privacy Airlock egress; held-out test sets remain sealed (`PENDING`). |
+| **Network interdiction** | Beat naive and Stackelberg baselines in **43/50** (budget 2), **49/50** (budget 4) and **49/50** (budget 6) random graphs; mean solve time **35.3 ms** ([prioritize/benchmark_results.json](prioritize/benchmark_results.json)). | 50 synthetic random graphs, not production AWS accounts. |
+| **M1 patch drafting (in-sample)** | On **181** common model-input keys, greedy gate pass rates were **99.4% (180/181)** for SFT and **98.3% (178/181)** for RFT vs **11.0% (20/181)** zero-shot ([report](ml/train_m2/out/reports/harvest_vs_phase5.md)). | Keys overlap training inputs (in-sample). |
+| **M1 cross-fit OOF (partial)** | Across folds 0, 1 and 3, **105/105** unseen clusters passed the gate and **103/105** were minimal-correct ([oof_greedy_labels.md](ml/train_m2/out/reports/oof_greedy_labels.md), [near_dup_oof.md](ml/train_m2/out/reports/near_dup_oof.md)). | Folds 2 and 4 invalid; 22/105 near-duplicates flagged; M2 not certified. |
+| **Counterfactual oracle** | **2,868 / 2,868** agreement across 14 rule families ([cf_validation_summary.md](ml/train_m2/out/reports/cf_validation_summary.md)). | Search is permissive on compound S3 rules. |
+| **M2 label leak audit** | **18,607** label rows, **0** violations ([leak_audit.md](ml/train_m2/out/reports/leak_audit.md)). | Audits training-label partitioning, not runtime egress. |
 
 </details>
 
 ---
 
-## Honest Limitations
+## Limitations
 
-* **Confidence threshold not yet certified**: `ml/train_m2/out/tau_star.json` currently has `certified: false` ([docs/PHASE6_RESULTS.md](docs/PHASE6_RESULTS.md)), so autonomous apply stays **OFF** and candidates route to human review (`decide.py`).
-* **Single AWS account scope**: Graph ingestion models single-account topologies; cross-account AWS Organizations peering is outside current scope.
-* **Heuristic edge weights**: Attack graph transition probabilities use calibrated heuristic weights rather than learned runtime attacker telemetry.
-* **Scope of DPDP Rules mapping**: Rego policies check technical proxies for Rules 6, 7, and 8 (retention/erasure). **Rule 15 (cross-border transfer)** is a permissive negative-list check surfaced as an inventory visibility flag rather than an automated blocking violation ([docs/dpdp-mapping-table.md](docs/dpdp-mapping-table.md)).
-* **Pseudonymization preserves structure**: The Privacy Airlock strips secrets and replaces identifiers with deterministic tokens, while preserving structural resource relations needed for synthesis.
-* **Exchangeability assumption**: Conformal / LTT risk bounds assume deployment findings share exchangeability with the calibration distribution.
+- **No automatic fixes.** M2 is not certified, so every fix needs a person; ARGUS never changes your infrastructure itself.
+- **Modeled, not measured, exposure.** Graph edge weights are heuristic; plan figures compare configurations, they do not predict breaches.
+- **Coverage limits.** A finding is only as good as what the scanner could read. Unreadable settings are reported as unknown, not as failures, and the scan coverage table says what was not checked. CloudTrail and GuardDuty checks are recorded per region and account.
+- **Evidence labels.** S3 shows configured controls and effective exposure separately. A Lambda function URL with `AuthType=NONE` is an entry point only when its resource policy lets anyone invoke it (or, conservatively, when that policy cannot be read). Network exposure is labelled by how much evidence supports it (configuration only, potential, or confirmed by an external reachability analysis). RDS encryption changes stay in human review because they need a migration.
+- **DPDP scope.** Rules 6, 7 and 8 are checked through technical proxies; Rule 15 is a visibility flag. The output is evidence for an assessment, not a certification.
+- **Platform.** The packaged app is Windows-only and not code-signed; other platforms run from source.
 
 ---
 
@@ -184,69 +250,38 @@ Figures measured on inputs seen during model training are **in-sample**, not gen
 
 ```text
 ARGUS/
-├── backend/              # Dual-mode HTTP server (showcase & local agent API)
-├── dashboard/            # React + TypeScript UI (implemented with mock fallback data)
-├── docs/                 # Architecture specs, glossary, DPDP mapping, hackathon briefs
-├── graph/                # Attack graph schema and Cartography ingestion docs (implemented)
-├── local_engine/         # Local Terraform/AWS scanners, Ollama GGUF & OPA helpers (implemented)
-├── ml/
-│   ├── mutation_engine/  # Synthetic AWS finding mutator and QA gate harness (implemented)
-│   ├── train_m1/         # M1 Qwen3.5-4B SFT/RFT notebooks & OOF scorer (implemented)
-│   └── train_m2/         # M2 confidence model, labels, features & LTT calibration (in progress)
-├── packaging/            # Windows desktop installer build & EC2 deploy scripts (implemented)
-├── policy/               # OPA Rego suites: CIS AWS (generic/) and DPDP Rules (dpdp/) (implemented)
-├── prioritize/           # Network interdiction MILP cut-set optimizer (implemented)
-├── privacy/              # Airlock projection, Fernet vault, Presidio/regex scrubbers (implemented)
-├── remediate/
-│   ├── local_model/      # T1 local Ollama client wrapper (implemented)
-│   ├── patch_ir/         # Closed Patch-IR JSON schema (implemented)
-│   ├── remote_opt/       # T2 remote LLM placeholder (stub)
-│   └── templates/        # T0 deterministic templates (implemented)
-├── risk/                 # Neo4j/graph loader and Personalized PageRank scorer (implemented)
-├── testbeds/             # Sample DPDP Terraform workspace and AWS test templates (implemented)
-├── tools/                # Parallel development ownership and frozen-contract checks (implemented)
-└── verify/               # Standalone verification runner placeholder (stub)
+├── backend/              # HTTP API (local agent and hosted preview modes)
+├── dashboard/            # React + TypeScript dashboard
+├── deploy/aws/           # Scanner role CloudFormation, StackSet, policy JSON, cfn-guard rules
+├── docs/                 # Product, architecture, API, guides, security, testing, release docs
+├── local_engine/         # Desktop agent, scanners, pipeline, SQLite state, Ollama and OPA helpers
+├── ml/                   # M1 training, M2 confidence model, mutation engine (research)
+├── packaging/            # Windows installer build
+├── policy/               # OPA Rego policies: CIS (generic/) and DPDP (dpdp/)
+├── prioritize/           # Interdiction MILP
+├── privacy/              # Airlock, vault, scrubbers, IAM guard
+├── remediate/            # Patch-IR schema, templates (T0), local model (T1), remote tier (T2), compiler
+├── risk/                 # Attack graph loader and Personalized PageRank
+├── testbeds/             # Sample Terraform used in tests and the walkthrough
+├── tests/                # API, scanner, pipeline, audit, walkthrough and browser (e2e) tests
+├── tools/                # Ownership and frozen-contract checks
+└── verify/               # Verification gate
 ```
 
 </details>
 
 ---
 
-## Getting Started
+## Contributing and security
 
-**Prerequisites**: Python 3.11+ (3.12 recommended), Docker & Docker Compose, [OPA CLI](https://www.openpolicyagent.org/) (`opa` on `PATH`, required for policy tests), Node.js/npm (for dashboard), Git.
-
-```powershell
-# 1. Clone and start Neo4j
-git clone https://github.com/Open-Sauced-CODE/ARGUS.git
-cd ARGUS
-docker compose up -d neo4j
-
-# 2. Python environment & offline hermetic tests (matching .github/workflows/tests.yml)
-python -m venv .venv
-.\.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt   # Or requirements-ci.txt for offline tests
-pytest risk/tests privacy/tests ml/tests/test_contracts_doc.py -q
-```
-
-**Run the dashboard locally** (`dashboard/package.json` scripts: `dev`, `build`, `preview`, `typecheck`; uses `dashboard/src/mock/` data unless paired with `python deploy_dashboard.py --local`):
-
-```powershell
-cd dashboard
-npm install
-npm run dev
-```
-
----
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and checks, and [SECURITY.md](SECURITY.md) to report a vulnerability. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Team
 
-Built by undergraduate engineering students at **R. V. College of Engineering (RVCE)** as part of the Experiential Learning capstone programme:
+Built by engineering students at **R. V. College of Engineering (RVCE)**:
 
-* **Prabhav Tiwari** ([@prabhavtiwari](https://github.com/prabhavtiwari)) 
+* **Prabhav Tiwari** ([@prabhavtiwari](https://github.com/prabhavtiwari))
 * **Shaurya Khanna** ([@khannashaurya0108-ux](https://github.com/khannashaurya0108-ux))
-* **Yashraj** 
+* **Yashraj**
 
----
-
-
+ARGUS is proprietary software; see [LICENSE](LICENSE).

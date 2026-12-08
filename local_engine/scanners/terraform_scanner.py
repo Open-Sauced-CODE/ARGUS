@@ -1481,6 +1481,9 @@ def scan_terraform_directory(
     approved = approved_regions or ["ap-south-1", "ap-south-2"]
     default_region = approved[0]
     parse_warnings: List[str] = []
+    from local_engine.coverage import COMPLETE as _COV_COMPLETE, UNREADABLE as _COV_UNREADABLE, CoverageRecorder
+
+    cov = CoverageRecorder("terraform", root=str(root))
 
     # Collect parsed resources, data blocks, variable defaults, locals, and provider region
     all_blocks: List[Block] = []
@@ -1489,7 +1492,12 @@ def scan_terraform_directory(
     tf_locals: Dict[str, str] = {}
     provider_region: Optional[str] = None
     for path in tf_files:
+        before = len(parse_warnings)
         blocks, data_blocks, file_vars, file_locals, prov_reg, text = _parse_tf_file(path, parse_warnings)
+        if len(parse_warnings) > before:
+            cov.file(str(path), _COV_UNREADABLE, parse_warnings[-1][:200])
+        else:
+            cov.file(str(path), _COV_COMPLETE)
         tf_vars.update(file_vars)
         tf_locals.update(file_locals)
         if prov_reg and not provider_region:
@@ -1533,4 +1541,5 @@ def scan_terraform_directory(
         "resources": analysis["resources"],
         "scan_warnings": parse_warnings + analysis["scan_warnings"],
         "resource_counts": analysis["resource_counts"],
+        "coverage": cov.to_dict(),
     }

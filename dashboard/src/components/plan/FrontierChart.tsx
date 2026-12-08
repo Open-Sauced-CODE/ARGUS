@@ -158,7 +158,7 @@ export const FrontierChart: React.FC<FrontierChartProps> = ({ data, selectedK })
             <strong className="text-ink font-semibold font-tabular">
               {diff > 0 ? `${diff} percentage points lower` : 'equal to'}
             </strong>{' '}
-            than naive prioritization ({milpValue}% vs {naiveValue}%).
+            {diff > 0 ? 'than' : ''} naive prioritization ({milpValue}% vs {naiveValue}%).
           </span>
         )}
       </div>

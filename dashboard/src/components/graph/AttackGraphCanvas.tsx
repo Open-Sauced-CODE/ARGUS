@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { iamNodes, iamEdges, iamRem, NodeKind, EdgeType } from '../../types';
 import { Plus, Minus, RotateCcw } from 'lucide-react';
 
@@ -18,6 +18,8 @@ interface AttackGraphCanvasProps {
   showResidual?: boolean;
   /** Node IDs to visually emphasise (e.g. shortest path highlight) */
   highlightNodeIds?: Set<string>;
+  /** Pixels on the left covered by an overlay (e.g. a filter panel); the graph is fitted to the rest. */
+  insetLeft?: number;
 }
 
 interface Point {
@@ -45,7 +47,8 @@ const ETYPE_LABELS: Record<string, string> = {
 
 export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
   nodes,
-  edges,
+  edges: rawEdges,
+  interdiction,
   selectedId = null,
   onSelect,
   compact = true,
@@ -56,7 +59,28 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
   showAttackPath = true,
   showResidual = true,
   highlightNodeIds,
+  insetLeft = 0,
 }) => {
+  // Follow the interdiction budget K: the cut set comes from interdiction.budget_table[K]
+  // when the payload carries the table, else from interdiction.edges_interdicted. Without
+  // interdiction data the edges' own isInterdicted flags are used unchanged.
+  const edges = useMemo<iamEdges[]>(() => {
+    if (!interdiction) return rawEdges;
+    const table = (interdiction as iamRem & { budget_table?: Record<string, any> }).budget_table;
+    const entry = table ? table[String(interdiction.budget)] : undefined;
+    const cuts: Array<{ source: string; target: string }> | undefined = Array.isArray(entry?.edges_interdicted)
+      ? entry.edges_interdicted
+      : Array.isArray(interdiction.edges_interdicted)
+      ? interdiction.edges_interdicted
+      : undefined;
+    if (!cuts) return rawEdges;
+    const cutSet = new Set(cuts.map((c) => `${c.source}->${c.target}`));
+    return rawEdges.map((e) => {
+      const isCut = cutSet.has(`${e.source}->${e.target}`);
+      return isCut === Boolean(e.isInterdicted) ? e : { ...e, isInterdicted: isCut };
+    });
+  }, [rawEdges, interdiction]);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -118,14 +142,17 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
     (vx: number, vy: number, width: number, canvasH: number): Point => {
       const virtualW = 1000;
       const virtualH = 500;
-      const scale = Math.min(width / virtualW, canvasH / virtualH);
-      const offsetX = (width - virtualW * scale) / 2;
+      // Leave room on the left for overlays, but never squeeze the graph below 60% of the canvas.
+      const inset = Math.min(insetLeft, width * 0.4);
+      const usableW = width - inset;
+      const scale = Math.min(usableW / virtualW, canvasH / virtualH) * 0.94;
+      const offsetX = inset + (usableW - virtualW * scale) / 2;
       const offsetY = (canvasH - virtualH * scale) / 2;
       const px = (vx * scale + offsetX) * zoom + pan.x;
       const py = (vy * scale + offsetY) * zoom + pan.y;
       return { x: px, y: py };
     },
-    [zoom, pan]
+    [zoom, pan, insetLeft]
   );
 
   // Helper to draw kind icons inside nodes
@@ -388,7 +415,7 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
         ctx.save();
         ctx.globalAlpha = dimAlpha;
 
-        if (isAttack) {
+        if (isAttack || isInterdicted) {
           const effectiveT = Math.min(1.0, animProgress);
           const currentEndX = p1.x + (arrowTipX - p1.x) * effectiveT;
           const currentEndY = p1.y + (arrowTipY - p1.y) * effectiveT;

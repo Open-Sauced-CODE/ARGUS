@@ -1,0 +1,150 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ARGUS read-only scanner role (ArgusScannerRole). Grants only the metadata reads the
+  ARGUS scanner makes (an explicit allowlist, no managed policies) and explicitly denies
+  data-plane reads. Only principals matching TrustedPrincipalArnPattern in the trusted
+  account can assume it, and only with the per-install ExternalId. Sessions last at most 1 hour.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "Who may assume the role" }
+        Parameters: [ExternalId, TrustedAccountId, TrustedPrincipalArnPattern]
+  ArgusNotes:
+    Deploy: >-
+      aws cloudformation deploy --template-file argus-scanner-role.yaml --stack-name ArgusScanner
+      --capabilities CAPABILITY_NAMED_IAM --parameter-overrides ExternalId=<external-id>
+      TrustedAccountId=<account-id> TrustedPrincipalArnPattern=<principal-arn-or-pattern>
+    Allowlist: >-
+      The Allow statement must list every call in local_engine/scanners/aws_scanner.py and
+      privacy/iam_guard.py, and nothing else. tests/test_scanner_role_templates.py checks this,
+      and that the list matches deploy/aws/argus-scanner-policy.json.
+    IamGuard: >-
+      ARGUS runs privacy/iam_guard before every scan and ignores Deny statements on purpose:
+      if any Allow ever grants a forbidden action, the scan is blocked (fail closed). The Deny
+      below is defence in depth.
+
+Parameters:
+  ExternalId:
+    Type: String
+    Description: Per-install external id shown by ARGUS (Setup > Scanner role). Required in every AssumeRole call.
+    MinLength: 16
+    MaxLength: 1224
+    AllowedPattern: "[A-Za-z0-9+=,.@:/_-]+"
+    ConstraintDescription: "16-1224 characters from A-Z a-z 0-9 and + = , . @ : / _ -"
+  TrustedAccountId:
+    Type: String
+    Description: 12-digit AWS account whose identities run ARGUS (often this same account).
+    AllowedPattern: "^[0-9]{12}$"
+    ConstraintDescription: A 12-digit AWS account id.
+  TrustedPrincipalArnPattern:
+    Type: String
+    Description: >-
+      Role (or role pattern) in the trusted account that may assume the scanner role, for example
+      arn:aws:iam::<acct>:role/aws-reserved/sso.amazonaws.com/*/AWSReservedSSO_ArgusReadOnly_* for an
+      Identity Center permission set, or arn:aws:iam::<acct>:role/argus-operator. The account root is not accepted.
+    AllowedPattern: "^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/*-]+$"
+    ConstraintDescription: An IAM role ARN (wildcards allowed) in the trusted account.
+
+Resources:
+  ArgusScannerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ArgusScannerRole
+      Description: ARGUS read-only posture scanner (metadata allowlist; data-plane reads denied).
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ArgusAgentAssumeWithExternalId
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${TrustedAccountId}:root"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+              ArnLike:
+                aws:PrincipalArn: !Ref TrustedPrincipalArnPattern
+      Policies:
+        - PolicyName: ArgusScannerReadOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ArgusScannerReadMetadata
+                Effect: Allow
+                Action:
+                  - cloudtrail:DescribeTrails
+                  - cloudtrail:GetTrailStatus
+                  - ec2:DescribeInstances
+                  - ec2:DescribeSecurityGroups
+                  - guardduty:GetDetector
+                  - guardduty:ListDetectors
+                  - iam:GetAccountSummary
+                  - iam:GetGroupPolicy
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                  - iam:GetRolePolicy
+                  - iam:GetUserPolicy
+                  - iam:ListAccessKeys
+                  - iam:ListAttachedGroupPolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListAttachedUserPolicies
+                  - iam:ListGroupPolicies
+                  - iam:ListGroupsForUser
+                  - iam:ListInstanceProfiles
+                  - iam:ListRolePolicies
+                  - iam:ListRoles
+                  - iam:ListUserPolicies
+                  - iam:ListUsers
+                  - lambda:GetFunctionUrlConfig
+                  - lambda:GetPolicy
+                  - lambda:ListFunctions
+                  - rds:DescribeDBInstances
+                  - s3:GetAccountPublicAccessBlock
+                  - s3:GetBucketLocation
+                  - s3:GetBucketLogging
+                  - s3:GetBucketPolicyStatus
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:GetBucketTagging
+                  - s3:GetBucketVersioning
+                  - s3:GetEncryptionConfiguration
+                  - s3:GetLifecycleConfiguration
+                  - s3:ListAllMyBuckets
+                Resource: "*"
+              # Mirrors privacy/iam_guard.py FORBIDDEN_ACTIONS.
+              - Sid: DenyDataPlaneReads
+                Effect: Deny
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:BatchGetSecretValue
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                  - kms:Decrypt
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - rds-data:ExecuteStatement
+                  - rds-data:BatchExecuteStatement
+                  - rds-db:connect
+                  - athena:StartQueryExecution
+                  - redshift-data:ExecuteStatement
+                  - sqs:ReceiveMessage
+                  - kinesis:GetRecords
+                Resource: "*"
+      Tags:
+        - Key: argus:managed
+          Value: "true"
+        - Key: argus:purpose
+          Value: read-only-posture-scan
+
+Outputs:
+  RoleArn:
+    Description: Paste this into ARGUS (Connect > AWS > Role ARN) together with the ExternalId.
+    Value: !GetAtt ArgusScannerRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-RoleArn"

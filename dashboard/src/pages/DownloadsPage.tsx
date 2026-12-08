@@ -28,7 +28,7 @@ import {
   getPullStatusApi,
   startOllamaApi,
 } from '../api';
-import { useWorkspaceStore } from '../store/workspaceStore';
+import { useWorkspaceStore, isServedByLocalAgent, switchToLocalEngine } from '../store/workspaceStore';
 import { ReleasesPayload, LocalStatusPayload, DiscoveredGguf, OllamaPullStatus } from '../types';
 import { FooterTitleBlock } from '../components/layout/FooterTitleBlock';
 import rawReleases from '../mock/mockReleases.json';
@@ -257,9 +257,9 @@ export const DownloadsPage: React.FC = () => {
           ARGUS Desktop Agent & Version Releases
         </h1>
         <p className="text-[15px] text-ink-muted leading-relaxed">
-          To uphold India DPDP Act 2023 Zero-Data-Egress guarantees, real AWS/Terraform scanning and local Qwen3.5-4B inference
-          run strictly inside your private workstation (<code className="font-mono text-xs bg-paper px-1.5 py-0.5 rounded border border-ink-border">127.0.0.1:8742</code>),
-          never on this public AWS showcase portal.
+          Scanning your AWS accounts and Terraform, and running the optional local Qwen3.5-4B model, happen in the desktop agent on
+          your own machine (<code className="font-mono text-xs bg-paper px-1.5 py-0.5 rounded border border-ink-border">127.0.0.1:8742</code>),
+          never on this public showcase.
         </p>
       </section>
 
@@ -400,7 +400,7 @@ export const DownloadsPage: React.FC = () => {
               <span>Windows SmartScreen & Integrity Note</span>
             </div>
             <p className="text-ink-muted leading-relaxed">
-              This open-source hackathon/research build is not signed with a commercial Authenticode EV certificate.
+              This build is not code-signed yet.
               If Windows SmartScreen displays <em>&ldquo;Windows protected your PC&rdquo;</em>, click{' '}
               <strong className="text-ink">More info &rarr; Run anyway</strong>, and verify the exact SHA-256 above using:
             </p>
@@ -473,8 +473,12 @@ export const DownloadsPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  setRuntimeTarget('local');
-                  navigate('/');
+                  if (isServedByLocalAgent()) {
+                    setRuntimeTarget('local');
+                    navigate('/');
+                  } else {
+                    switchToLocalEngine();
+                  }
                 }}
                 className="px-4 py-2 text-xs font-semibold bg-forest text-paper rounded-control hover:bg-forest/90 transition-colors flex-shrink-0"
               >
@@ -565,7 +569,7 @@ export const DownloadsPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[10.5px] font-mono text-forest">
                   {localStatus?.ollama?.running
-                    ? `Ollama v${localStatus.ollama.version || '?'} • SFT: ${localStatus.ollama.argus_sft_ready ? 'Ready' : 'Not loaded'} • RFT: ${localStatus.ollama.argus_rft_ready ? 'Ready' : 'Not loaded'}`
+                    ? `Ollama v${localStatus.ollama.version || '?'} • SFT: ${localStatus.ollama.argus_sft_ready ? 'Ready' : 'Not loaded'} • RFT: ${localStatus.ollama.argus_rft_ready ? 'Ready' : 'Not loaded'}${localStatus.ollama.base_model ? ` • Base: ${localStatus.ollama.base_model}` : ''}`
                     : 'Ollama offline — click Start Ollama or install Ollama for Windows'}
                 </span>
                 {!localStatus?.ollama?.running && localStatus?.ollama?.ollama_installed && (

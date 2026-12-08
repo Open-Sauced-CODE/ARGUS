@@ -1,0 +1,65 @@
+#
+# cfn-guard (3.x) rules for the ARGUS scanner role templates in deploy/aws/.
+#
+#   cfn-guard validate -r deploy/aws/rules/argus-scanner-role.guard -d deploy/aws/argus-scanner-role.yaml
+#   cfn-guard test     -r deploy/aws/rules/argus-scanner-role.guard -t deploy/aws/rules/argus-scanner-role.tests.yaml
+#
+
+let scanner_roles = Resources.*[ Type == 'AWS::IAM::Role' ]
+
+let data_plane_reads = [
+  's3:GetObject', 's3:GetObjectVersion',
+  'secretsmanager:GetSecretValue', 'secretsmanager:BatchGetSecretValue',
+  'ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath',
+  'kms:Decrypt',
+  'dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:Query', 'dynamodb:Scan',
+  'rds-data:ExecuteStatement', 'rds-data:BatchExecuteStatement', 'rds-db:connect',
+  'athena:StartQueryExecution', 'redshift-data:ExecuteStatement',
+  'sqs:ReceiveMessage', 'kinesis:GetRecords'
+]
+
+# Permissions come from the explicit allowlist only, never from broad AWS-managed policies.
+rule argus_role_no_managed_policies when %scanner_roles !empty {
+  %scanner_roles.Properties.ManagedPolicyArns !exists
+    <<ArgusScannerRole must not attach managed policies; use the ArgusScannerReadOnly allowlist>>
+}
+
+# Short-lived credentials: sessions last at most one hour.
+rule argus_role_short_sessions when %scanner_roles !empty {
+  %scanner_roles.Properties.MaxSessionDuration exists
+  %scanner_roles.Properties.MaxSessionDuration <= 3600
+    <<MaxSessionDuration must be set and at most 3600 seconds>>
+}
+
+# Scoped trust: every trust statement needs the ExternalId and a named principal (pattern).
+rule argus_role_scoped_trust when %scanner_roles !empty {
+  %scanner_roles.Properties.AssumeRolePolicyDocument.Statement[*] {
+    Effect == 'Allow'
+    Action == 'sts:AssumeRole'
+    Condition.StringEquals.'sts:ExternalId' exists
+      <<Trust must require sts:ExternalId>>
+    Condition.ArnLike.'aws:PrincipalArn' exists
+      <<Trust must name the principal (aws:PrincipalArn), not the whole account>>
+  }
+}
+
+# No wildcard actions and no data-plane reads in any Allow statement.
+rule argus_role_allow_is_explicit_metadata_only when %scanner_roles !empty {
+  %scanner_roles.Properties.Policies[*].PolicyDocument.Statement[ Effect == 'Allow' ] {
+    Action[*] != /\*/
+      <<Allow statements must list actions explicitly (no wildcards)>>
+    Action[*] not in %data_plane_reads
+      <<Allow statements must not grant data-plane reads>>
+  }
+}
+
+# Defence in depth: an explicit Deny for data-plane reads is present.
+rule argus_role_denies_data_plane_reads when %scanner_roles !empty {
+  let deny = %scanner_roles.Properties.Policies[*].PolicyDocument.Statement[ Effect == 'Deny' ]
+  %deny !empty
+    <<A Deny statement for data-plane reads is required>>
+  %deny.Resource == '*'
+  some %deny.Action[*] == 's3:GetObject'
+  some %deny.Action[*] == 'secretsmanager:GetSecretValue'
+  some %deny.Action[*] == 'kms:Decrypt'
+}

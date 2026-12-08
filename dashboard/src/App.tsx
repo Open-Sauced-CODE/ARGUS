@@ -12,6 +12,8 @@ import { ArchitecturePage } from './pages/ArchitecturePage';
 import { ResultsPage } from './pages/ResultsPage';
 import { DocsPage } from './pages/DocsPage';
 import { DownloadsPage } from './pages/DownloadsPage';
+import { InventoryPage } from './pages/InventoryPage';
+import { SetupPage } from './pages/SetupPage';
 
 export const App: React.FC = () => {
   return (
@@ -21,6 +23,8 @@ export const App: React.FC = () => {
           <Route index element={<OverviewPage />} />
           <Route path="pipeline" element={<PipelinePage />} />
           <Route path="map" element={<MapPage />} />
+          <Route path="inventory" element={<InventoryPage />} />
+          <Route path="setup" element={<SetupPage />} />
           <Route path="plan" element={<PlanPage />} />
           <Route path="compliance" element={<CompliancePage />} />
           <Route path="approvals" element={<ApprovalsPage />} />

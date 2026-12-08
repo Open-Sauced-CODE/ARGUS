@@ -18,13 +18,14 @@ import {
   BookOpen,
   Download,
 } from 'lucide-react';
-import { getArchitecture, runLivePipeline, resetPipeline, getFindings } from '../api';
+import { getArchitecture, runLivePipeline, resetPipeline, getFindings, isLocalBackend } from '../api';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { ArchitecturePayload, PipelineExecutionResult } from '../types';
 import { FooterTitleBlock } from '../components/layout/FooterTitleBlock';
 
 export const ArchitecturePage: React.FC = () => {
-  const { runtimeTarget, workspaceRevision, tenant } = useWorkspaceStore();
+  const { runtimeTarget, workspaceRevision, tenant, lastScan } = useWorkspaceStore();
+  const localMode = isLocalBackend();
   const [arch, setArch] = useState<ArchitecturePayload | null>(null);
   const [selectedScenario, setSelectedScenario] = useState<string>('public');
   const [isRunning, setIsRunning] = useState<boolean>(false);
@@ -112,11 +113,12 @@ export const ArchitecturePage: React.FC = () => {
           <span className="text-xs text-ink-muted">AWS ap-south-1 (Mumbai)</span>
         </div>
         <h1 className="font-headline text-3xl sm:text-4xl text-ink tracking-tight font-medium">
-          Autonomous Cloud Remediation for Non-DPDP Compliant Startups
+          How ARGUS is built and where it runs
         </h1>
         <p className="text-[15px] text-ink-muted leading-relaxed">
-          How Indian startups & campuses combine the AWS Free Tier Showcase Portal with a 100% on-device Local Execution Engine
-          to achieve India DPDP Act 2023 compliance with zero customer data egress.
+          Scanning, planning and fix drafting run in a local agent on a machine you control. The public portal only hosts a
+          fictional sample, the research results and the downloads. ARGUS produces technical evidence for DPDP Act 2023
+          reviews; it does not certify compliance.
         </p>
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Link
@@ -124,21 +126,21 @@ export const ArchitecturePage: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control bg-peacock text-paper text-xs font-semibold hover:bg-peacock-hover transition-colors"
           >
             <BarChart3 className="w-3.5 h-3.5" />
-            <span>View Empirical Results (94.48% OOF)</span>
+            <span>Research results</span>
           </Link>
           <Link
             to="/docs"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control bg-paper border border-ink-border text-ink text-xs font-semibold hover:bg-mist transition-colors"
           >
             <BookOpen className="w-3.5 h-3.5 text-peacock" />
-            <span>DPDP & IAM Docs</span>
+            <span>DPDP and IAM docs</span>
           </Link>
           <Link
             to="/downloads"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control bg-paper border border-ink-border text-ink text-xs font-semibold hover:bg-mist transition-colors"
           >
             <Download className="w-3.5 h-3.5 text-forest" />
-            <span>Desktop Versions & .exe</span>
+            <span>Downloads</span>
           </Link>
         </div>
       </section>
@@ -148,14 +150,14 @@ export const ArchitecturePage: React.FC = () => {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-ink-border/60 pb-3">
           <div>
             <h2 className="font-headline text-xl text-ink font-semibold">
-              Hybrid Deployment Split (Compute Physics + DPDP Zero Egress)
+              Where each part runs
             </h2>
             <p className="text-xs text-ink-muted mt-0.5">
-              Active Mode: <strong className="text-peacock">{runtimeTarget === 'local' ? 'Local Desktop Engine (127.0.0.1:8742)' : 'AWS Free Tier Showcase (13.201.224.53)'}</strong>
+              Connected to: <strong className="text-peacock">{localMode ? 'Local agent (127.0.0.1:8742)' : 'Public showcase (fictional sample)'}</strong>
             </p>
           </div>
           <span className="px-2.5 py-1 text-[11px] font-mono bg-forest/10 text-forest border border-forest/25 rounded-full font-semibold">
-            0 Bytes Customer Secrets on EC2
+            No customer data on the portal
           </span>
         </div>
 
@@ -164,18 +166,18 @@ export const ArchitecturePage: React.FC = () => {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-semibold text-sm text-ink">
                 <Globe className="w-4 h-4 text-peacock" />
-                <span>1. Public Web Portal (AWS Free Tier)</span>
+                <span>1. Public portal</span>
               </div>
               <span className="text-[10px] font-mono bg-paper px-2 py-0.5 rounded border border-ink-border">
                 13.201.224.53
               </span>
             </div>
             <p className="text-[11.5px] text-ink-muted">
-              EC2 <code className="font-mono">t3.micro</code> (<code className="font-mono">ap-south-1</code> Mumbai, 1 GB RAM) hosts React SPA, SwasthyaPay Judge Sandbox, animated 6-stage pipeline, Empirical Benchmarks, Documentation, and Desktop Releases.
+              One EC2 <code className="font-mono">t3.micro</code> in <code className="font-mono">ap-south-1</code> serves the dashboard with a fictional sample workspace (SwasthyaPay), a sample pipeline run, research results, documentation and downloads.
             </p>
             <ul className="text-[11px] text-ink space-y-1">
-              <li>• Strictly zero customer AWS keys or PII stored</li>
-              <li>• Blocks <code className="font-mono">/api/scan/*</code> with 403 Zero-Egress guard</li>
+              <li>• Stores no customer AWS credentials or personal data</li>
+              <li>• Refuses <code className="font-mono">/api/scan/*</code> (403): scans only run in the local agent</li>
             </ul>
           </div>
 
@@ -191,41 +193,41 @@ export const ArchitecturePage: React.FC = () => {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-semibold text-sm text-ink">
                 <Monitor className="w-4 h-4 text-forest" />
-                <span>2. Local Customer / VPC Engine</span>
+                <span>2. Local agent</span>
               </div>
               <span className="text-[10px] font-mono bg-paper text-forest px-2 py-0.5 rounded border border-forest/30">
                 127.0.0.1:8742
               </span>
             </div>
             <p className="text-[11.5px] text-ink-muted">
-              Runs inside startup workstation or private VPC: Terraform + AWS boto3 (<code className="font-mono">iam_guard</code> enforced), In-Memory Cartography + MILP, Fernet Airlock Vault, Ollama <code className="font-mono">argus-m1-sft</code>, bundled <code className="font-mono">opa.exe</code>, <code className="font-mono">.patch</code> exporter.
+              Runs on a workstation you control: Terraform and read-only AWS scanners (identity checked by <code className="font-mono">iam_guard</code>), attack graph and MILP planner, privacy airlock, optional Ollama <code className="font-mono">argus-m1-sft</code>, bundled <code className="font-mono">opa.exe</code> and the patch exporter.
             </p>
             <ul className="text-[11px] text-ink space-y-1">
-              <li>• Persistent SQLite (<code className="font-mono">argus_state.db</code> + <code className="font-mono">vault.db</code>)</li>
-              <li>• Autonomy OFF until M2 <code className="font-mono">tau_star.json</code> certified</li>
+              <li>• State kept in local SQLite (<code className="font-mono">argus_state.db</code>, <code className="font-mono">vault.db</code>)</li>
+              <li>• Nothing is applied automatically: every fix needs your approval and a re-scan</li>
             </ul>
           </div>
         </div>
       </section>
 
-      {/* 2. Startup Case Study: SwasthyaPay Technologies */}
+      {/* 2. The fictional sample workspace */}
       <section className="bg-paper border border-ink-border rounded-xl p-6 shadow-sm space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-ink-border/60 pb-4">
           <div>
             <div className="flex items-center gap-2">
-              <span className="font-semibold text-ink text-base">Case Study: SwasthyaPay Technologies</span>
+              <span className="font-semibold text-ink text-base">The sample workspace: SwasthyaPay</span>
               <span className="px-2 py-0.5 text-[11px] font-mono bg-mist text-ink-muted rounded">
-                Series A FinTech / HealthTech
+                Fictional company
               </span>
             </div>
             <p className="text-xs text-ink-muted mt-0.5">
-              Handling 4.2M Indian citizen health cards, Aadhaar KYC documents, and UPI transaction ledgers.
+              An invented health-payments startup used to populate the showcase. None of its data is real.
             </p>
           </div>
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-terracotta/10 text-terracotta rounded">
               <ShieldAlert className="w-3.5 h-3.5" />
-              <span>DPDP Penalty Exposure: ₹250 Crores</span>
+              <span>Sample data only</span>
             </span>
           </div>
         </div>
@@ -235,25 +237,25 @@ export const ArchitecturePage: React.FC = () => {
           {/* Before */}
           <div className="p-4 bg-terracotta/5 border border-terracotta/20 rounded-lg space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-terracotta uppercase tracking-wider">Before ARGUS</span>
-              <span className="text-xs font-mono text-terracotta bg-terracotta/10 px-2 py-0.5 rounded">Critical Risk</span>
+              <span className="text-xs font-bold text-terracotta uppercase tracking-wider">What the sample contains</span>
+              <span className="text-xs font-mono text-terracotta bg-terracotta/10 px-2 py-0.5 rounded">Misconfigured</span>
             </div>
             <ul className="text-xs space-y-2 text-ink">
               <li className="flex items-start gap-2">
                 <span className="text-terracotta font-bold">•</span>
-                <span><strong>12 Active DPDP / CIS Violations:</strong> Public S3 buckets, unencrypted databases, wildcard IAM policies.</span>
+                <span><strong>Common misconfigurations:</strong> public or unencrypted S3 buckets, missing access logging, open security groups and a wildcard IAM policy.</span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="text-terracotta font-bold">•</span>
-                <span><strong>90.6% Attack Path Likelihood:</strong> Leaked developer key can escalate to full cloud admin and steal customer KYC.</span>
+                <span><strong>Attack paths:</strong> routes from internet-facing entry points and access keys to buckets tagged as holding personal data.</span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="text-terracotta font-bold">•</span>
-                <span><strong>Statutory Exposure:</strong> ₹250 Cr statutory penalties under DPDP Act 2023 Section 33.</span>
+                <span><strong>DPDP technical checks:</strong> encryption, public access, logging, retention and region rules, mapped to the DPDP Rules.</span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="text-terracotta font-bold">•</span>
-                <span><strong>The AI Cloud Dilemma:</strong> Cannot send proprietary configs or customer data to commercial cloud LLMs (OpenAI/Anthropic).</span>
+                <span><strong>Why local:</strong> teams handling personal data often cannot send infrastructure details to a hosted AI service.</span>
               </li>
             </ul>
           </div>
@@ -261,25 +263,25 @@ export const ArchitecturePage: React.FC = () => {
           {/* After */}
           <div className="p-4 bg-forest/5 border border-forest/20 rounded-lg space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-forest uppercase tracking-wider">After ARGUS In-VPC</span>
-              <span className="text-xs font-mono text-forest bg-forest/10 px-2 py-0.5 rounded">100% Certified</span>
+              <span className="text-xs font-bold text-forest uppercase tracking-wider">What ARGUS produces</span>
+              <span className="text-xs font-mono text-forest bg-forest/10 px-2 py-0.5 rounded">For your review</span>
             </div>
             <ul className="text-xs space-y-2 text-ink">
               <li className="flex items-start gap-2">
                 <span className="text-forest font-bold">•</span>
-                <span><strong>0 Critical Violations:</strong> Autonomous generation of Terraform HCL security configurations.</span>
+                <span><strong>Fix drafts:</strong> Terraform changes drafted by templates or the local model and checked by the OPA gate. You approve each one; a re-scan confirms the fix.</span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="text-forest font-bold">•</span>
-                <span><strong>58.6% Residual Exposure (K=3):</strong> Cutting just 3 bottleneck edges severs attacker reach to Crown Jewels.</span>
+                <span><strong>A fix plan:</strong> up to K changes chosen to cut the most modeled exposure from entry points to sensitive resources.</span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="text-forest font-bold">•</span>
-                <span><strong>Zero-Data-Egress Proof:</strong> 0.00 bytes transmitted outside AWS ap-south-1. HMAC-SHA256 cryptographic receipt.</span>
+                <span><strong>Privacy receipts:</strong> a record of which attributes were projected and masked before any fix was drafted.</span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="text-forest font-bold">•</span>
-                <span><strong>Sub-3.5s Autonomous Synthesis:</strong> Local Ollama 4B model (argus-m1-sft) + OPA Rego verification gate.</span>
+                <span><strong>Compliance evidence:</strong> technical check results mapped to DPDP Rules, for your auditor. Not a certification.</span>
               </li>
             </ul>
           </div>
@@ -290,9 +292,9 @@ export const ArchitecturePage: React.FC = () => {
       <section className="space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="font-headline text-xl text-ink font-semibold">
-            End-to-End Pipeline Architecture
+            The pipeline
           </h2>
-          <span className="text-xs text-ink-muted">6 Autonomous Stages</span>
+          <span className="text-xs text-ink-muted">6 stages</span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -331,18 +333,31 @@ export const ArchitecturePage: React.FC = () => {
         </div>
       </section>
 
-      {/* 4. Interactive Live Demonstration Sandbox */}
+      {/* 4. Sample pipeline run (showcase only: the local agent refuses sample scenarios) */}
+      {localMode ? (
+        <section className="bg-paper border border-ink-border rounded-xl p-6 shadow-sm space-y-2">
+          <div className="flex items-center gap-2">
+            <Terminal className="w-5 h-5 text-peacock" />
+            <h2 className="font-headline text-xl text-ink font-semibold">Sample pipeline run</h2>
+          </div>
+          <p className="text-xs text-ink-muted">
+            Sample scenarios run only on the public showcase, so they never mix fictional findings into your workspace. To
+            see the pipeline on your own infrastructure, run a scan from <Link to="/setup" className="text-peacock hover:underline">Setup</Link>.
+          </p>
+        </section>
+      ) : (
       <section className="bg-paper border border-ink-border rounded-xl p-6 shadow-sm space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-ink-border/60 pb-4">
           <div>
             <div className="flex items-center gap-2">
               <Terminal className="w-5 h-5 text-peacock" />
               <h2 className="font-headline text-xl text-ink font-semibold">
-                Live Remediation Demonstration Sandbox
+                Sample pipeline run
               </h2>
             </div>
             <p className="text-xs text-ink-muted mt-1">
-              Test ARGUS live on your machine: invokes local Ollama (argus-m1-sft) + HMAC Airlock + OPA Rego Verification Gate.
+              Runs one fictional scenario through the pipeline on the showcase server. Each stage reports whether its component
+              actually ran there.
             </p>
           </div>
 
@@ -352,7 +367,7 @@ export const ArchitecturePage: React.FC = () => {
               className="px-3 py-1.5 text-xs text-ink-muted hover:text-ink border border-ink-border rounded-control hover:bg-mist transition-colors flex items-center gap-1.5"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset State</span>
+              <span>Reset sample</span>
             </button>
             <button
               onClick={handleRunScenario}
@@ -362,12 +377,12 @@ export const ArchitecturePage: React.FC = () => {
               {isRunning ? (
                 <>
                   <Zap className="w-3.5 h-3.5 animate-spin" />
-                  <span>Synthesizing (Ollama)...</span>
+                  <span>Running…</span>
                 </>
               ) : (
                 <>
                   <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>Execute Live Pipeline</span>
+                  <span>Run sample</span>
                 </>
               )}
             </button>
@@ -418,9 +433,9 @@ export const ArchitecturePage: React.FC = () => {
         {isRunning && (
           <div className="p-8 text-center space-y-3 bg-mist/30 border border-dashed border-ink-border rounded-xl">
             <Zap className="w-8 h-8 text-peacock animate-bounce mx-auto" />
-            <p className="text-sm font-semibold text-ink">Running Real ARGUS Pipeline in Real-Time...</p>
+            <p className="text-sm font-semibold text-ink">Running the sample through the pipeline…</p>
             <p className="text-xs text-ink-muted font-mono">
-              [1] Ingestion &rarr; [2] HMAC Airlock &rarr; [3] PageRank &rarr; [4] Local Ollama Model (argus-m1-sft) &rarr; [5] Rego Policy Gate
+              [1] Load &rarr; [2] Airlock &rarr; [3] Attack path &rarr; [4] Fix drafting &rarr; [5] OPA gate &rarr; [6] Diff
             </p>
           </div>
         )}
@@ -432,16 +447,16 @@ export const ArchitecturePage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-forest" />
                 <span className="text-xs font-semibold text-ink">
-                  Pipeline Execution Complete for {pipelineResult.title}
+                  Sample run finished: {pipelineResult.title}
                 </span>
               </div>
               <div className="flex items-center gap-3 text-xs font-mono">
                 <span className="text-ink-muted flex items-center gap-1">
                   <Clock className="w-3.5 h-3.5" />
-                  <span>Total Latency: <strong>{pipelineResult.total_latency_ms} ms</strong></span>
+                  <span>Total time: <strong>{pipelineResult.total_latency_ms} ms</strong></span>
                 </span>
                 <span className="text-forest bg-forest/20 px-2 py-0.5 rounded font-bold">
-                  0 Bytes Leaked
+                  Gate: {(pipelineResult as any).gate_status === 'NOT_RUN' ? 'not run' : ((pipelineResult as any).gate_status || 'unknown').toLowerCase()}
                 </span>
               </div>
             </div>
@@ -466,10 +481,10 @@ export const ArchitecturePage: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-ink flex items-center gap-1.5">
                     <FileCode2 className="w-3.5 h-3.5 text-peacock" />
-                    <span>Synthesized Patch-IR (Ollama argus-m1-sft)</span>
+                    <span>Drafted Patch-IR</span>
                   </span>
                   <span className="text-[10px] font-mono text-peacock bg-peacock/10 px-2 py-0.5 rounded">
-                    GBNF Grammar Validated
+                    {(pipelineResult as any).generator === 'argus-m1-sft' ? 'Local model' : 'Template'}
                   </span>
                 </div>
                 <pre className="p-3 bg-mist/70 border border-ink-border/60 rounded text-[11px] font-mono text-ink overflow-x-auto max-h-48 leading-relaxed">
@@ -482,10 +497,10 @@ export const ArchitecturePage: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-ink flex items-center gap-1.5">
                     <FileCode2 className="w-3.5 h-3.5 text-forest" />
-                    <span>Autonomous Terraform HCL Diff</span>
+                    <span>Terraform change (illustrative)</span>
                   </span>
                   <span className="text-[10px] font-mono text-forest bg-forest/10 px-2 py-0.5 rounded">
-                    Atomic Git Commit Ready
+                    Not applied
                   </span>
                 </div>
                 <pre className="p-3 bg-mist/70 border border-ink-border/60 rounded text-[11px] font-mono text-ink overflow-x-auto max-h-48 leading-relaxed">
@@ -496,17 +511,18 @@ export const ArchitecturePage: React.FC = () => {
           </div>
         )}
       </section>
+      )}
 
-      {/* 5. Small Startup Deployment Topology */}
+      {/* 5. Deployment options */}
       <section className="bg-paper border border-ink-border rounded-xl p-6 shadow-sm space-y-4">
         <div className="flex items-center justify-between border-b border-ink-border/60 pb-3">
           <div className="flex items-center gap-2">
             <Server className="w-5 h-5 text-peacock" />
             <h2 className="font-headline text-xl text-ink font-semibold">
-              Deployment Topologies for Seed / Growth Startups
+              Deployment options
             </h2>
           </div>
-          <span className="text-xs text-ink-muted">AWS ap-south-1 Mumbai</span>
+          <span className="text-xs text-ink-muted">Available today and planned</span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -522,24 +538,27 @@ export const ArchitecturePage: React.FC = () => {
         </div>
 
         <div className="p-4 bg-mist/60 border border-ink-border rounded-lg text-xs text-ink space-y-2">
-          <p className="font-semibold text-ink">How Engineers Access & Use ARGUS in Production:</p>
+          <p className="font-semibold text-ink">Ways to use ARGUS:</p>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
             <div className="p-2.5 bg-paper rounded border border-ink-border/60">
-              <span className="font-mono font-bold text-peacock block mb-1">1. Developer CLI</span>
+              <span className="font-mono font-bold text-peacock block mb-1">1. Desktop agent (available)</span>
               <p className="text-ink-muted">
-                Run <code>python demo.py --scenario public</code> directly from terminal or local workstation to remediate IaC misconfigurations before push.
+                Install the agent, open the dashboard it serves and scan a Terraform folder, a Git repository or an AWS account
+                with a read-only role.
               </p>
             </div>
             <div className="p-2.5 bg-paper rounded border border-ink-border/60">
-              <span className="font-mono font-bold text-peacock block mb-1">2. CI/CD GitHub Action</span>
+              <span className="font-mono font-bold text-peacock block mb-1">2. Pull-request check (planned)</span>
               <p className="text-ink-muted">
-                Automatically scans every Pull Request. Certified fixes generate an automated branch and commit diff with zero human editing.
+                Not available yet. The plan is a CI step that scans each pull request and comments with findings and suggested
+                patches. It would not commit fixes on its own.
               </p>
             </div>
             <div className="p-2.5 bg-paper rounded border border-ink-border/60">
-              <span className="font-mono font-bold text-peacock block mb-1">3. Executive Web Dashboard</span>
+              <span className="font-mono font-bold text-peacock block mb-1">3. Dashboard (available)</span>
               <p className="text-ink-muted">
-                View DPDP Act readiness, attack graph blast radius, Pareto interdiction curves, and approve flagged high-impact infrastructure changes.
+                Review findings, attack paths and the fix plan, approve or export patches, and download compliance evidence for
+                your auditor.
               </p>
             </div>
           </div>
@@ -548,10 +567,10 @@ export const ArchitecturePage: React.FC = () => {
 
       {/* Footer System Block */}
       <FooterTitleBlock
-        scanId={runtimeTarget === 'local' ? 'local-architecture' : 'scan-swasthya-mumbai-042'}
-        region={tenant.region || 'ap-south-1 (Mumbai, India)'}
-        scannedTime={new Date().toISOString()}
-        isOnDevice={runtimeTarget === 'local'}
+        scanId={localMode ? lastScan?.scan_id || 'no scan yet' : tenant.tenantId || 'sample'}
+        region={localMode ? (lastScan?.regions || []).join(', ') : tenant.region || 'ap-south-1'}
+        scannedTime={localMode ? lastScan?.scanned_at || '' : tenant.connectedAt || ''}
+        isOnDevice={localMode}
       />
     </div>
   );

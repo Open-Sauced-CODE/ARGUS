@@ -19,14 +19,17 @@ import {
   FolderSearch,
   ShieldCheck,
   RefreshCw,
+  FileJson,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { useWorkspaceStore } from '../../store/workspaceStore';
+import { useWorkspaceStore, switchToLocalEngine } from '../../store/workspaceStore';
 import {
   connectTenantApi,
-  scanTerraformApi,
-  scanGithubRepoApi,
-  scanAwsApi,
+  startScanJob,
+  getScannerRoleApi,
+  copyText,
   getLocalStatus,
   getAwsProfilesApi,
   getDiscoveredModelsApi,
@@ -37,7 +40,24 @@ import {
   getPullStatusApi,
   startOllamaApi,
 } from '../../api';
-import { DiscoveredGguf, OllamaPullStatus } from '../../types';
+import { DiscoveredGguf, OllamaPullStatus, ScannerRolePayload, ScanResultPayload } from '../../types';
+import { ScanProgress } from '../scan/ScanProgress';
+import { useScanJob } from '../scan/useScanJob';
+
+const AWS_REGION_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: 'ap-south-1', label: 'ap-south-1 (Mumbai)' },
+  { id: 'ap-south-2', label: 'ap-south-2 (Hyderabad)' },
+  { id: 'ap-southeast-1', label: 'ap-southeast-1 (Singapore)' },
+  { id: 'us-east-1', label: 'us-east-1 (N. Virginia)' },
+  { id: 'us-west-2', label: 'us-west-2 (Oregon)' },
+  { id: 'eu-west-1', label: 'eu-west-1 (Ireland)' },
+];
+
+interface ExtraAwsTarget {
+  roleArn: string;
+  externalId: string;
+  label: string;
+}
 
 interface StartupConnectModalProps {
   isOpen: boolean;
@@ -49,6 +69,16 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
   onClose,
 }) => {
   const navigate = useNavigate();
+
+  // Escape closes the dialog, as with any modal.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
   const {
     tenant,
     connectTenant,
@@ -57,7 +87,6 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
     localEngineDetected,
     localStatus,
     setLocalEngineDetected,
-    setRuntimeTarget,
   } = useWorkspaceStore();
 
   // Cloud Showcase tabs
@@ -99,11 +128,25 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
   const [pullTag, setPullTag] = useState('');
   const [pullStatus, setPullStatus] = useState<OllamaPullStatus | null>(null);
 
-  // Shared scan progress/result
-  const [localScanLoading, setLocalScanLoading] = useState(false);
-  const [scanStageText, setScanStageText] = useState('');
+  // Terraform plan (terraform show -json) source
+  const [planPath, setPlanPath] = useState('');
+  const [planJson, setPlanJson] = useState<any | null>(null);
+  const [planFileName, setPlanFileName] = useState('');
+
+  // Live AWS: multi-region + extra role targets + scanner-role helper
+  const [awsRegions, setAwsRegions] = useState<string[]>(['ap-south-1']);
+  const [extraTargets, setExtraTargets] = useState<ExtraAwsTarget[]>([]);
+  const [scannerRole, setScannerRole] = useState<ScannerRolePayload | null>(null);
+  const [scannerRoleError, setScannerRoleError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showTemplate, setShowTemplate] = useState(false);
+
+  // Shared scan progress/result: driven only by the engine's real job status
+  const scanJob = useScanJob();
+  const localScanLoading = scanJob.running;
   const [localScanError, setLocalScanError] = useState<string | null>(null);
   const [localScanResult, setLocalScanResult] = useState<string | null>(null);
+  const [scanSource, setScanSource] = useState<string | undefined>(undefined);
 
   // Cloud showcase discovery simulation states
   const [isDiscovering, setIsDiscovering] = useState(false);
@@ -148,11 +191,31 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
     }
     if (!didAutoTabRef.current && runtimeTarget === 'local' && localStatus) {
       didAutoTabRef.current = true;
-      if (!localStatus.ollama?.running || (!localStatus.ollama?.argus_sft_ready && !localStatus.ollama?.argus_rft_ready)) {
+      if (!localStatus.ollama?.running || (!localStatus.ollama?.argus_sft_ready && !localStatus.ollama?.argus_rft_ready && !localStatus.ollama?.base_model_ready)) {
         setLocalTab('readiness');
       }
     }
   }, [isOpen, runtimeTarget, localStatus]);
+
+  useEffect(() => {
+    if (!isOpen || runtimeTarget !== 'local' || localTab !== 'aws' || scannerRole) return;
+    let cancelled = false;
+    getScannerRoleApi()
+      .then((role) => {
+        if (cancelled) return;
+        setScannerRole(role);
+        setScannerRoleError(null);
+        if (role?.external_id) {
+          setExternalId((prev) => (!prev || prev === 'argus-tnt-9021-mumbai' ? role.external_id : prev));
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) setScannerRoleError(err?.message || 'Scanner role helper unavailable.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, runtimeTarget, localTab, scannerRole]);
 
   useEffect(() => {
     if (!pullStatus?.active) return;
@@ -261,35 +324,61 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
     }
   };
 
-  const handleRealTerraformScan = async () => {
-    setLocalScanLoading(true);
-    setScanStageText('Parsing HCL & .tfvars -> Attack Graph -> MILP -> Airlock -> T0/T1 -> OPA Rego...');
+  const describeResult = (res: ScanResultPayload | null | undefined, source: string): string => {
+    if (!res) return 'Scan finished.';
+    const findings = res.findings_count ?? 0;
+    const nodes = res.nodes_count ?? 0;
+    const edges = res.edges_count ?? 0;
+    if (source === 'aws') {
+      const accounts = res.account_ids && res.account_ids.length > 0 ? res.account_ids.join(', ') : res.account_id || 'AWS';
+      const regions = res.regions && res.regions.length > 0 ? ` in ${res.regions.join(', ')}` : '';
+      return `AWS ${accounts}${regions} scanned read-only (iam_guard passed): ${findings} findings, ${nodes} graph nodes, ${edges} edges.`;
+    }
+    if (source === 'github') {
+      return `Cloned ${res.repo_url || res.target || 'repository'}${res.commit ? ` (${res.commit})` : ''} locally: ${res.files_scanned?.length ?? 0} .tf files, ${findings} findings, ${nodes} graph nodes.`;
+    }
+    if (source === 'tfplan') {
+      return `Terraform plan scanned: ${findings} findings, ${nodes} graph nodes, ${edges} edges.`;
+    }
+    return `Scanned ${res.files_scanned?.length ?? 0} Terraform files: ${findings} findings, ${nodes} graph nodes, OPA Rego ${res.opa_used ? 'active' : 'not available (gate skipped)'}.`;
+  };
+
+  const runLocalScan = async (
+    source: 'terraform' | 'tfplan' | 'github' | 'aws',
+    payload: any,
+    tenantPatch: (res: ScanResultPayload | null | undefined) => Record<string, any>
+  ) => {
     setLocalScanError(null);
     setLocalScanResult(null);
-    try {
-      const res = await scanTerraformApi(tfDirectory, region, orgName);
-      setLocalScanResult(
-        `Scanned ${res.files_scanned?.length || 0} Terraform files: ${res.findings_count} findings, ${res.nodes_count} graph nodes, OPA Rego ${res.opa_used ? 'active' : 'fallback'}.`
-      );
+    setScanSource(source);
+    const final = await scanJob.run(() => startScanJob(source, payload), source);
+    if (final?.state === 'done') {
+      const res = final.result || null;
+      setLocalScanResult(describeResult(res, source));
       connectTenant(
         {
-          orgName: orgName || 'Local Terraform Workspace',
-          awsAccountId: 'local-tf',
           region,
           iamRoleArn,
           externalId,
           ollamaEndpoint,
-          nodesDiscovered: res.nodes_count,
-          edgesDiscovered: res.edges_count,
+          nodesDiscovered: res?.nodes_count ?? final.counts?.nodes,
+          edgesDiscovered: res?.edges_count ?? final.counts?.edges,
+          ...tenantPatch(res),
         },
         true
       );
-    } catch (err: any) {
-      setLocalScanError(err?.message || 'Terraform scan failed');
-    } finally {
-      setLocalScanLoading(false);
-      setScanStageText('');
     }
+  };
+
+  const handleRealTerraformScan = async () => {
+    if (!tfDirectory.trim()) {
+      setLocalScanError('Choose a Terraform folder first.');
+      return;
+    }
+    await runLocalScan('terraform', { directory: tfDirectory.trim(), region, orgName }, () => ({
+      orgName: orgName || 'Local Terraform Workspace',
+      awsAccountId: 'local-tf',
+    }));
   };
 
   const handleGithubTerraformScan = async () => {
@@ -297,97 +386,131 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
       setLocalScanError('Enter a GitHub or Git repository URL first.');
       return;
     }
-    setLocalScanLoading(true);
-    setScanStageText('Cloning shallow repo locally -> Parsing HCL & .tfvars -> Attack Graph -> OPA Rego...');
-    setLocalScanError(null);
-    setLocalScanResult(null);
-    try {
-      const res = await scanGithubRepoApi({
+    await runLocalScan(
+      'github',
+      {
         repoUrl: repoUrl.trim(),
         branch: repoBranch.trim() || undefined,
         subpath: repoSubpath.trim() || undefined,
         region,
         orgName: orgName || undefined,
-      });
-      setLocalScanResult(
-        `Cloned ${res.repo_url}${res.commit ? ` (${res.commit})` : ''} locally: ${res.files_scanned?.length || 0} .tf files, ${res.findings_count} findings, ${res.nodes_count} graph nodes.`
-      );
-      connectTenant(
-        {
-          orgName: orgName || 'GitHub Terraform Repo',
-          awsAccountId: 'local-tf',
-          region,
-          iamRoleArn,
-          externalId,
-          ollamaEndpoint,
-          nodesDiscovered: res.nodes_count,
-          edgesDiscovered: res.edges_count,
-        },
-        true
-      );
-    } catch (err: any) {
-      setLocalScanError(err?.message || 'GitHub Terraform clone & scan failed');
-    } finally {
-      setLocalScanLoading(false);
-      setScanStageText('');
+      },
+      () => ({ orgName: orgName || 'GitHub Terraform Repo', awsAccountId: 'local-tf' })
+    );
+  };
+
+  const handlePlanFile = (file: File | undefined) => {
+    if (!file) return;
+    setLocalScanError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || ''));
+        setPlanJson(parsed);
+        setPlanFileName(file.name);
+        setPlanPath('');
+      } catch {
+        setPlanJson(null);
+        setPlanFileName('');
+        setLocalScanError(`${file.name} is not valid JSON. Generate it with: terraform show -json tfplan > plan.json`);
+      }
+    };
+    reader.onerror = () => setLocalScanError(`Could not read ${file.name}.`);
+    reader.readAsText(file);
+  };
+
+  const handleTerraformPlanScan = async () => {
+    if (!planJson && !planPath.trim()) {
+      setLocalScanError('Enter the path to plan.json or load the file first.');
+      return;
     }
+    const payload = planJson
+      ? { planJson, region, orgName: orgName || undefined }
+      : { planPath: planPath.trim(), region, orgName: orgName || undefined };
+    await runLocalScan('tfplan', payload, () => ({
+      orgName: orgName || 'Terraform Plan',
+      awsAccountId: 'local-tf',
+    }));
   };
 
   const handleRealAwsScan = async () => {
-    setLocalScanLoading(true);
-    setScanStageText('Running Step Zero privacy.iam_guard check -> Read-only AWS control-plane scan...');
-    setLocalScanError(null);
-    setLocalScanResult(null);
-    try {
-      const res = await scanAwsApi({
-        profile: awsProfile.trim() || undefined,
-        roleArn: iamRoleArn.trim() || undefined,
-        externalId: externalId.trim() || undefined,
-        region,
-        orgName: orgName || undefined,
-      });
-      setLocalScanResult(
-        `AWS ${res.account_id} (${res.identity}) verified via iam_guard: ${res.findings_count} findings, ${res.nodes_count} graph nodes.`
-      );
-      connectTenant(
-        {
-          orgName: orgName || `AWS ${res.account_id}`,
-          awsAccountId: res.account_id || awsAccountId,
-          region,
-          iamRoleArn,
-          externalId,
-          ollamaEndpoint,
-          nodesDiscovered: res.nodes_count,
-          edgesDiscovered: res.edges_count,
-        },
-        true
-      );
-    } catch (err: any) {
-      setLocalScanError(err?.message || 'AWS scan failed');
-    } finally {
-      setLocalScanLoading(false);
-      setScanStageText('');
+    if (awsRegions.length === 0) {
+      setLocalScanError('Select at least one AWS region to scan.');
+      return;
+    }
+    const extras = extraTargets.filter((t) => t.roleArn.trim());
+    const primary = {
+      profile: awsProfile.trim() || undefined,
+      roleArn: iamRoleArn.trim() || undefined,
+      externalId: iamRoleArn.trim() ? externalId.trim() || undefined : undefined,
+      label: 'primary',
+    };
+    const payload: any = {
+      profile: primary.profile,
+      roleArn: primary.roleArn,
+      externalId: primary.externalId,
+      region: awsRegions[0],
+      regions: awsRegions,
+      orgName: orgName || undefined,
+    };
+    if (extras.length > 0) {
+      if (!primary.profile && !primary.roleArn) {
+        setLocalScanError(
+          'To scan several accounts, choose an AWS CLI profile (or a role ARN) for the first account; extra accounts are assumed from it.'
+        );
+        return;
+      }
+      payload.targets = [
+        primary,
+        ...extras.map((t, i) => ({
+          profile: awsProfile.trim() || undefined,
+          roleArn: t.roleArn.trim(),
+          externalId: t.externalId.trim() || undefined,
+          label: t.label.trim() || `account-${i + 2}`,
+        })),
+      ];
+    }
+    await runLocalScan('aws', payload, (res) => ({
+      orgName: orgName || (res?.account_id ? `AWS ${res.account_id}` : 'AWS Account'),
+      awsAccountId: res?.account_id || res?.account_ids?.[0] || awsAccountId,
+      region: awsRegions[0],
+    }));
+  };
+
+  const handleCopy = async (key: string, text: string) => {
+    const ok = await copyText(text);
+    if (ok) {
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 2000);
     }
   };
 
-  const terraformSnippet = `# ARGUS Least-Privilege Read-Only Cross-Account Role
-resource "aws_iam_role" "argus_audit_role" {
-  name = "argus-audit-role"
+  const toggleAwsRegion = (id: string) => {
+    setAwsRegions((prev) => (prev.includes(id) ? prev.filter((r) => r !== id) : [...prev, id]));
+  };
+
+  const terraformSnippet = `# ARGUS read-only scanner role. Same allowlist as deploy/aws/argus-scanner-policy.json
+resource "aws_iam_role" "argus_scanner" {
+  name                 = "ArgusScannerRole"
+  max_session_duration = 3600
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Action = "sts:AssumeRole"
-      Effect = "Allow"
-      Principal = { AWS = "arn:aws:iam::1320122453:root" }
-      Condition = { StringEquals = { "sts:ExternalId" = "${externalId}" } }
+      Action    = "sts:AssumeRole"
+      Effect    = "Allow"
+      Principal = { AWS = "arn:aws:iam::<YOUR_ACCOUNT_ID>:root" }
+      Condition = {
+        StringEquals = { "sts:ExternalId" = "${externalId}" }
+        ArnLike      = { "aws:PrincipalArn" = "<ROLE_ARN_OR_PATTERN_THAT_RUNS_ARGUS>" }
+      }
     }]
   })
 }
 
-# Attach AWS SecurityAudit (Control-plane metadata only; zero S3 GetObject / secret access)
-resource "aws_iam_role_policy_attachment" "argus_read" {
-  role       = aws_iam_role.argus_audit_role.name
-  policy_arn = "arn:aws:iam::aws:policy/SecurityAudit"
+# Metadata reads ARGUS makes, plus an explicit Deny on data-plane reads (no managed policies)
+resource "aws_iam_role_policy" "argus_scanner" {
+  role   = aws_iam_role.argus_scanner.name
+  policy = file("argus-scanner-policy.json")
 }`;
 
   const handleCopyTerraform = () => {
@@ -409,14 +532,10 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
     setDiscoveryComplete(true);
     setIsDiscovering(false);
     try {
+      // The hosted preview is shared by every visitor: send only the label, never account IDs or role ARNs.
       await connectTenantApi({
         orgName,
-        awsAccountId,
         region,
-        iamRoleArn: iamRoleArn || 'arn:aws:iam::987654321098:role/argus-audit-role',
-        externalId,
-        ollamaEndpoint,
-        dpdpScope: ['rule6', 'rule6a', 'rule7', 'rule8', 'rule15'],
       });
     } catch {}
   };
@@ -426,13 +545,9 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
       orgName,
       awsAccountId,
       region,
-      iamRoleArn: iamRoleArn || 'arn:aws:iam::987654321098:role/argus-audit-role',
+      iamRoleArn,
       externalId,
       ollamaEndpoint,
-      nodesDiscovered: 48,
-      edgesDiscovered: 112,
-      rulesEvaluated: 12,
-      dpdpScore: 54,
     });
     onClose();
   };
@@ -445,10 +560,11 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
     const ollamaRunning = Boolean(localStatus?.ollama?.running);
     const sftReady = Boolean(localStatus?.ollama?.argus_sft_ready);
     const rftReady = Boolean(localStatus?.ollama?.argus_rft_ready);
+    const baseModel = localStatus?.ollama?.base_model_ready ? localStatus?.ollama?.base_model || null : null;
 
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/60 backdrop-blur-sm animate-fade-in select-none">
-        <div className="relative w-full max-w-3xl bg-paper border border-ink-border shadow-2xl rounded-2xl overflow-hidden flex flex-col max-h-[92vh]">
+        <div role="dialog" aria-modal="true" aria-labelledby="argus-connect-title" className="relative w-full max-w-3xl bg-paper border border-ink-border shadow-2xl rounded-2xl overflow-hidden flex flex-col max-h-[92vh]">
           {/* Header */}
           <div className="flex items-center justify-between px-6 py-4 border-b border-ink-border/60 bg-paper">
             <div className="flex items-center gap-3">
@@ -457,8 +573,8 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <h2 className="font-headline text-lg font-bold text-ink">
-                    ARGUS Local Zero-Egress Control Center
+                  <h2 id="argus-connect-title" className="font-headline text-lg font-bold text-ink">
+                    ARGUS Local Control Center
                   </h2>
                   <span className="px-2 py-0.5 text-[10px] font-mono font-semibold bg-forest/15 text-forest rounded-full">
                     {localEngineUrl.replace(/^https?:\/\//, '')} • On-Device
@@ -492,7 +608,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
               <span>1. Readiness & Ollama M1</span>
               <span
                 className={`ml-1 w-2 h-2 rounded-full ${
-                  opaReady && (sftReady || rftReady) ? 'bg-forest' : 'bg-saffron'
+                  opaReady && (sftReady || rftReady || baseModel) ? 'bg-forest' : 'bg-saffron'
                 }`}
               />
             </button>
@@ -581,19 +697,25 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                       <p className="font-semibold text-ink">Ollama Local Engine (:11434)</p>
                       <p className="text-[11px] text-ink-muted">
                         {ollamaRunning
-                          ? `v${localStatus?.ollama?.version || '?'} • SFT: ${sftReady ? 'Ready' : 'Missing'} • RFT: ${rftReady ? 'Ready' : 'Missing'}`
+                          ? sftReady || rftReady
+                            ? `v${localStatus?.ollama?.version || '?'} • SFT: ${sftReady ? 'Ready' : 'Missing'} • RFT: ${rftReady ? 'Ready' : 'Missing'}`
+                            : baseModel
+                            ? `v${localStatus?.ollama?.version || '?'} • Base model ${baseModel} (not fine-tuned) drives Tier 1`
+                            : `v${localStatus?.ollama?.version || '?'} • No model installed`
                           : 'Not running (T0 still works)'}
                       </p>
                     </div>
                     <span
                       className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${
-                        ollamaRunning && (sftReady || rftReady)
+                        ollamaRunning && (sftReady || rftReady || baseModel)
                           ? 'bg-forest/15 text-forest'
                           : 'bg-saffron/20 text-saffron-dark'
                       }`}
                     >
                       {ollamaRunning && (sftReady || rftReady)
                         ? 'ARGUS-M1 READY'
+                        : ollamaRunning && baseModel
+                        ? 'BASE MODEL READY'
                         : ollamaRunning
                         ? 'NEEDS GGUF'
                         : 'OFFLINE'}
@@ -606,7 +728,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                   <Lock className="w-4 h-4 text-saffron-dark flex-shrink-0 mt-0.5" />
                   <div>
                     <p className="font-semibold text-ink">
-                      M2 Conformal Autonomy Gate: {localStatus?.m2_status?.certified ? 'CERTIFIED' : 'HUMAN_REVIEW_ONLY'}
+                      Automatic apply: {localStatus?.m2_status?.certified ? 'threshold calibrated' : 'off (every fix needs your approval)'}
                     </p>
                     <p className="text-[11px] text-ink-muted">{localStatus?.m2_status?.message}</p>
                   </div>
@@ -882,7 +1004,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                       onClick={handleGithubTerraformScan}
                       className="w-full py-2 px-3 bg-peacock text-paper rounded-control font-semibold hover:bg-peacock-hover disabled:opacity-50"
                     >
-                      {localScanLoading ? 'Scanning Repository...' : 'Clone & Scan GitHub Repo'}
+                      {localScanLoading && scanSource === 'github' ? 'Scanning Repository...' : 'Clone & Scan GitHub Repo'}
                     </button>
                   </div>
 
@@ -932,8 +1054,59 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                       onClick={handleRealTerraformScan}
                       className="w-full py-2 px-3 bg-forest text-paper rounded-control font-semibold hover:bg-forest/90 disabled:opacity-50"
                     >
-                      {localScanLoading ? 'Scanning Folder...' : 'Scan Local Terraform Folder'}
+                      {localScanLoading && scanSource === 'terraform' ? 'Scanning Folder...' : 'Scan Local Terraform Folder'}
                     </button>
+                  </div>
+
+                  {/* Card C: Terraform plan JSON */}
+                  <div className="md:col-span-2 p-4 bg-mist/40 border border-ink-border rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-ink flex items-center gap-1.5">
+                        <FileJson className="w-4 h-4 text-lapis" />
+                        <span>Scan Terraform Plan (plan.json)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-ink-muted bg-paper px-1.5 py-0.5 rounded border border-ink-border">
+                        terraform show -json
+                      </span>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-1.5">
+                      <input
+                        type="text"
+                        value={planJson ? `Loaded: ${planFileName}` : planPath}
+                        onChange={(e) => {
+                          setPlanJson(null);
+                          setPlanFileName('');
+                          setPlanPath(e.target.value);
+                        }}
+                        placeholder="C:\path\to\plan.json"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 bg-paper border border-ink-border rounded-control font-mono text-xs"
+                      />
+                      <label className="px-2.5 py-1.5 bg-paper border border-ink-border hover:bg-mist rounded-control font-semibold flex items-center justify-center gap-1 flex-shrink-0 cursor-pointer">
+                        <FolderSearch className="w-3.5 h-3.5 text-peacock" />
+                        <span>Load plan.json...</span>
+                        <input
+                          type="file"
+                          accept=".json,application/json"
+                          className="hidden"
+                          onChange={(e) => {
+                            handlePlanFile(e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={localScanLoading}
+                        onClick={handleTerraformPlanScan}
+                        className="py-1.5 px-3 bg-peacock text-paper rounded-control font-semibold hover:bg-peacock-hover disabled:opacity-50 flex-shrink-0"
+                      >
+                        {localScanLoading && scanSource === 'tfplan' ? 'Scanning Plan...' : 'Scan Plan'}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-ink-muted">
+                      Run <code className="font-mono">terraform plan -out tfplan</code> then{' '}
+                      <code className="font-mono">terraform show -json tfplan &gt; plan.json</code>. Resolved values (modules, variables) are scanned exactly as Terraform will apply them. The file is read in this browser and sent only to the local engine.
+                    </p>
                   </div>
                 </div>
               </div>
@@ -982,17 +1155,14 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                   </div>
 
                   <div className="space-y-1">
-                    <label className="font-semibold text-ink">Target AWS Region</label>
-                    <select
-                      value={region}
-                      onChange={(e) => setRegion(e.target.value)}
+                    <label className="font-semibold text-ink">Workspace / Startup Name</label>
+                    <input
+                      type="text"
+                      value={orgName}
+                      onChange={(e) => setOrgName(e.target.value)}
                       className="w-full px-2.5 py-1.5 bg-paper border border-ink-border rounded-control"
-                    >
-                      <option value="ap-south-1">ap-south-1 (Mumbai, India)</option>
-                      <option value="ap-south-2">ap-south-2 (Hyderabad, India)</option>
-                      <option value="ap-southeast-1">ap-southeast-1 (Singapore)</option>
-                      <option value="us-east-1">us-east-1 (N. Virginia)</option>
-                    </select>
+                      placeholder="Acme FinTech Pvt Ltd"
+                    />
                   </div>
 
                   <div className="space-y-1">
@@ -1018,21 +1188,182 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                   </div>
                 </div>
 
-                <div className="space-y-1">
+                <div className="space-y-1.5">
+                  <label className="font-semibold text-ink">Regions to scan (IAM and S3 are global, scanned once per account)</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {AWS_REGION_OPTIONS.map((r) => {
+                      const on = awsRegions.includes(r.id);
+                      return (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => toggleAwsRegion(r.id)}
+                          aria-pressed={on}
+                          className={`px-2 py-1 rounded-control font-mono text-[10.5px] border transition-colors ${
+                            on
+                              ? 'bg-forest/15 text-forest border-forest/40 font-semibold'
+                              : 'bg-paper text-ink-muted border-ink-border hover:bg-mist'
+                          }`}
+                        >
+                          {on ? '✓ ' : ''}
+                          {r.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="p-3 bg-mist/40 border border-ink-border rounded-xl space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-ink">Least-Privilege Read-Only Role Terraform</span>
+                    <span className="font-semibold text-ink">Additional accounts (optional role ARNs)</span>
                     <button
                       type="button"
-                      onClick={handleCopyTerraform}
-                      className="text-[11px] text-peacock hover:underline flex items-center gap-1"
+                      onClick={() =>
+                        setExtraTargets((prev) => [
+                          ...prev,
+                          { roleArn: '', externalId: scannerRole?.external_id || externalId || '', label: '' },
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-peacock hover:underline"
                     >
-                      <Copy className="w-3 h-3" />
-                      <span>{copiedHcl ? 'Copied' : 'Copy HCL'}</span>
+                      <Plus className="w-3 h-3" />
+                      <span>Add account</span>
                     </button>
                   </div>
-                  <pre className="p-2.5 bg-ink text-paper rounded-control text-[10.5px] font-mono overflow-x-auto max-h-36">
-                    {terraformSnippet}
-                  </pre>
+                  {extraTargets.length === 0 ? (
+                    <p className="text-[11px] text-ink-muted">
+                      Each extra account is assumed from the profile above with its own iam_guard check, then merged into one graph.
+                    </p>
+                  ) : (
+                    extraTargets.map((t, idx) => (
+                      <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                        <input
+                          type="text"
+                          value={t.roleArn}
+                          onChange={(e) =>
+                            setExtraTargets((prev) => prev.map((x, i) => (i === idx ? { ...x, roleArn: e.target.value } : x)))
+                          }
+                          placeholder="arn:aws:iam::210987654321:role/ArgusScannerRole"
+                          className="sm:col-span-6 px-2.5 py-1.5 bg-paper border border-ink-border rounded-control font-mono text-xs"
+                        />
+                        <input
+                          type="text"
+                          value={t.externalId}
+                          onChange={(e) =>
+                            setExtraTargets((prev) => prev.map((x, i) => (i === idx ? { ...x, externalId: e.target.value } : x)))
+                          }
+                          placeholder="External ID"
+                          className="sm:col-span-3 px-2.5 py-1.5 bg-paper border border-ink-border rounded-control font-mono text-xs"
+                        />
+                        <input
+                          type="text"
+                          value={t.label}
+                          onChange={(e) =>
+                            setExtraTargets((prev) => prev.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))
+                          }
+                          placeholder="Label"
+                          className="sm:col-span-2 px-2.5 py-1.5 bg-paper border border-ink-border rounded-control text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setExtraTargets((prev) => prev.filter((_, i) => i !== idx))}
+                          className="sm:col-span-1 px-2 py-1.5 bg-paper border border-ink-border hover:bg-mist rounded-control flex items-center justify-center text-garnet"
+                          aria-label="Remove account"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Scanner role helper (external id + CloudFormation deploy commands from the local engine) */}
+                <div className="p-3 bg-forest/5 border border-forest/25 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-ink flex items-center gap-1.5">
+                      <Key className="w-3.5 h-3.5 text-forest" />
+                      <span>Scanner role helper (read-only, per account)</span>
+                    </span>
+                    {scannerRole && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTemplate((v) => !v)}
+                        className="text-[11px] text-peacock hover:underline"
+                      >
+                        {showTemplate ? 'Hide template' : 'View CloudFormation template'}
+                      </button>
+                    )}
+                  </div>
+                  {scannerRoleError && !scannerRole && (
+                    <p className="text-[11px] text-saffron-dark">{scannerRoleError}</p>
+                  )}
+                  {!scannerRole && !scannerRoleError && (
+                    <p className="text-[11px] text-ink-muted">Loading scanner role helper...</p>
+                  )}
+                  {scannerRole && (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] text-ink-muted">External ID for this ARGUS install:</span>
+                        <code className="px-1.5 py-0.5 bg-paper border border-ink-border rounded font-mono text-[11px] text-ink">
+                          {scannerRole.external_id}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => handleCopy('extid', scannerRole.external_id)}
+                          className="text-[11px] text-peacock hover:underline flex items-center gap-1"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{copiedKey === 'extid' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                      {[
+                        { key: 'deploy', label: 'Deploy in one account (AWS CLI)', value: scannerRole.deploy_command },
+                        { key: 'stackset', label: 'Deploy across an AWS Organization (StackSet)', value: scannerRole.stackset_command },
+                      ]
+                        .filter((c) => Boolean(c.value))
+                        .map((c) => (
+                          <div key={c.key} className="space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-medium text-ink">{c.label}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopy(c.key, c.value)}
+                                className="text-[11px] text-peacock hover:underline flex items-center gap-1"
+                              >
+                                <Copy className="w-3 h-3" />
+                                <span>{copiedKey === c.key ? 'Copied' : 'Copy'}</span>
+                              </button>
+                            </div>
+                            <pre className="p-2.5 bg-ink text-paper rounded-control text-[10.5px] font-mono overflow-x-auto whitespace-pre-wrap break-all">
+                              {c.value}
+                            </pre>
+                          </div>
+                        ))}
+                      {scannerRole.role_arn_hint && (
+                        <p className="text-[11px] text-ink-muted">
+                          Then paste the role ARN above (e.g. <code className="font-mono">{scannerRole.role_arn_hint}</code>) with this external ID.
+                        </p>
+                      )}
+                      {showTemplate && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-medium text-ink">argus-scanner-role.yaml</span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy('yaml', scannerRole.template_yaml)}
+                              className="text-[11px] text-peacock hover:underline flex items-center gap-1"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>{copiedKey === 'yaml' ? 'Copied' : 'Copy YAML'}</span>
+                            </button>
+                          </div>
+                          <pre className="p-2.5 bg-ink text-paper rounded-control text-[10.5px] font-mono overflow-auto max-h-48">
+                            {scannerRole.template_yaml}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <button
@@ -1041,17 +1372,20 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                   onClick={handleRealAwsScan}
                   className="w-full py-2.5 px-4 bg-forest text-paper rounded-control font-semibold hover:bg-forest/90 disabled:opacity-50"
                 >
-                  {localScanLoading ? 'Verifying iam_guard & Scanning AWS...' : 'Verify iam_guard & Scan Live AWS Account'}
+                  {localScanLoading && scanSource === 'aws'
+                    ? 'Verifying iam_guard & Scanning AWS...'
+                    : `Verify iam_guard & Scan Live AWS (${awsRegions.length} region${awsRegions.length === 1 ? '' : 's'}${
+                        extraTargets.filter((t) => t.roleArn.trim()).length > 0
+                          ? `, ${1 + extraTargets.filter((t) => t.roleArn.trim()).length} accounts`
+                          : ''
+                      })`}
                 </button>
               </div>
             )}
 
-            {/* Shared Scan Progress / Error / Success Banner */}
-            {scanStageText && (
-              <div className="p-3 bg-peacock/10 border border-peacock/30 rounded-xl text-peacock font-mono flex items-center gap-2">
-                <Zap className="w-4 h-4 animate-spin flex-shrink-0" />
-                <span>{scanStageText}</span>
-              </div>
+            {/* Shared Scan Progress (real job status from the local engine) / Error / Success Banner */}
+            {scanJob.status && (localTab !== 'readiness' || localScanLoading) && (
+              <ScanProgress status={scanJob.status} sourceType={scanSource} />
             )}
             {localScanError && (
               <div className="p-3 bg-garnet/10 border border-garnet/30 rounded-xl text-garnet flex items-start gap-2">
@@ -1097,7 +1431,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
   // ===========================================================================
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/60 backdrop-blur-sm animate-fade-in select-none">
-      <div className="relative w-full max-w-3xl bg-paper border border-ink-border shadow-2xl rounded-2xl overflow-hidden flex flex-col max-h-[92vh]">
+      <div role="dialog" aria-modal="true" aria-labelledby="argus-connect-title" className="relative w-full max-w-3xl bg-paper border border-ink-border shadow-2xl rounded-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-ink-border/60 bg-paper">
           <div className="flex items-center gap-3">
@@ -1106,7 +1440,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="font-headline text-lg font-bold text-ink">
+                <h2 id="argus-connect-title" className="font-headline text-lg font-bold text-ink">
                   Connect Startup AWS Infrastructure
                 </h2>
                 <span className="px-2 py-0.5 text-[10px] font-mono font-semibold bg-peacock/10 text-peacock rounded-full">
@@ -1170,7 +1504,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
             }`}
           >
             <CheckCircle2 className="w-3.5 h-3.5" />
-            <span>4. Cartography Discovery</span>
+            <span>4. Discovery (Sample)</span>
           </button>
         </div>
 
@@ -1188,7 +1522,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
             {localEngineDetected ? (
               <button
                 type="button"
-                onClick={() => setRuntimeTarget('local')}
+                onClick={switchToLocalEngine}
                 className="px-3 py-1.5 bg-forest text-paper rounded-control font-semibold flex-shrink-0"
               >
                 Switch to Local Engine
@@ -1259,7 +1593,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                   <option value="eu-west-1">eu-west-1 (Europe - Ireland)</option>
                 </select>
                 <span className="text-[10px] text-forest font-medium">
-                  ✓ ap-south-1 ensures 100% Indian Data Sovereignty under DPDP Section 15
+                  ap-south-1 keeps data in India. Region choice is one input to a DPDP cross-border review, not the whole answer.
                 </span>
               </div>
 
@@ -1285,8 +1619,8 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                   <span>Cross-Account Role Delegation with External ID</span>
                 </div>
                 <p className="text-ink-muted text-[11px] leading-relaxed">
-                  Your AWS administrator provisions an IAM role with the standard AWS-managed <code>SecurityAudit</code> policy.
-                  ARGUS uses AWS Security Token Service (STS) with a cryptographically unique External ID to prevent confused-deputy attacks.
+                  Your AWS administrator creates a read-only role that allows only the metadata calls ARGUS makes and denies data reads.
+                  ARGUS assumes it through AWS STS with a per-install External ID, which prevents confused-deputy use of the role.
                 </p>
               </div>
 
@@ -1396,6 +1730,10 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
           {/* TAB 4: DISCOVERY VERIFY */}
           {activeTab === 'verify' && (
             <div className="space-y-4 animate-fade-in">
+              <p className="text-[11px] text-ink-muted">
+                <span className="px-1.5 py-0.5 mr-1.5 text-[10px] font-mono font-semibold bg-saffron/20 text-ink rounded">Sample walkthrough</span>
+                These steps and numbers are the pre-seeded SwasthyaPay sample. No AWS call is made from this portal; real discovery runs only in the ARGUS local engine.
+              </p>
               <div className="space-y-2.5 p-4 bg-paper border border-ink-border rounded-control">
                 {[
                   { step: 1, label: '1. STS Handshake & ExternalId Verification', tag: 'Verified (200 OK)' },
@@ -1439,12 +1777,12 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                     {isDiscovering ? (
                       <>
                         <Zap className="w-4 h-4 animate-spin text-paper" />
-                        <span>Running Cartography Discovery...</span>
+                        <span>Playing sample walkthrough...</span>
                       </>
                     ) : (
                       <>
                         <Sparkles className="w-4 h-4" />
-                        <span>Verify & Run Live Cartography Discovery</span>
+                        <span>Run Sample Walkthrough</span>
                       </>
                     )}
                   </button>
@@ -1455,7 +1793,7 @@ resource "aws_iam_role_policy_attachment" "argus_read" {
                     className="px-5 py-2 text-xs font-semibold bg-forest text-paper rounded-control hover:bg-forest/90 transition-colors flex items-center gap-2 shadow-sm"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>Activate Startup Tenant Workspace</span>
+                    <span>Open Sample Tenant Workspace</span>
                   </button>
                 )}
               </div>

@@ -1,12 +1,14 @@
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useMemo, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { getInterdiction, getInitialInterdiction } from '../api';
+import { getInterdiction, getInitialInterdiction, isLocalBackend } from '../api';
+import { useLiveData } from '../hooks/useLiveData';
+import { LocalDataNotice } from '../components/common/LocalDataNotice';
 import { iamRem, SelectedFix } from '../types';
 import { useBudgetStore, clampK } from '../store/budgetStore';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { FrontierChart } from '../components/plan/FrontierChart';
 import { FooterTitleBlock } from '../components/layout/FooterTitleBlock';
-import { ArrowRight, MapPin, AlertCircle, RefreshCw } from 'lucide-react';
+import { ArrowRight, MapPin } from 'lucide-react';
 
 const NUMBER_WORDS: Record<number, string> = {
   1: 'One',
@@ -25,7 +27,7 @@ export const PlanPage: React.FC = () => {
   // URL param sync with fallback to store k (default 3)
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { runtimeTarget, workspaceRevision, tenant } = useWorkspaceStore();
+  const { runtimeTarget, workspaceRevision, tenant, lastScan } = useWorkspaceStore();
 
   const urlParam = searchParams.get('k');
   const { k, setK } = useBudgetStore();
@@ -51,43 +53,46 @@ export const PlanPage: React.FC = () => {
     setSearchParams({ k: String(clamped) }, { replace: true });
   }, [setK, setSearchParams]);
 
-  // Data state initialized with activeK
-  const [data, setData] = useState<iamRem>(() => getInitialInterdiction(activeK));
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Empty against the local engine until it answers; the fictional sample on the showcase.
+  const live = useLiveData<iamRem>(() => getInterdiction(activeK), [activeK, runtimeTarget, workspaceRevision], () =>
+    getInitialInterdiction(activeK)
+  );
+  const data = live.data;
+  const loading = live.loading && !live.loaded;
 
-  // Fetch when activeK changes
-  const loadData = useCallback(async (budgetValue: number) => {
-    try {
-      setLoading(true);
-      setError(null);
-      const res = await getInterdiction(budgetValue);
-      setData(res);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load interdiction plan.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  // "Modeled exposure" = exp(-shortest attack-path length) over the scanned graph. It ranks fixes;
+  // it is not a measured breach probability. The joint improvement of the whole plan comes first;
+  // per-fix numbers are leave-one-out contributions and do not add up to it.
+  const baselinePct = Math.round((data.baseline_likelihood ?? 0) * 100);
+  const residualPct = Math.round((data.residual_likelihood ?? 0) * 100);
+  const jointReduction = data.joint_reduction ?? Math.max(0, (data.baseline_likelihood ?? 0) - (data.residual_likelihood ?? 0));
+  const jointPts = Math.round(jointReduction * 100);
+  const noReduction = jointReduction <= 1e-6;
+  const managedPath = data.non_actionable?.[0];
+  const emptyWorkspace = isLocalBackend() && (data.pareto_curve?.length ?? 0) === 0 && baselinePct === 0;
 
-  useEffect(() => {
-    loadData(activeK);
-  }, [activeK, loadData, runtimeTarget, workspaceRevision]);
-
-  // Headline & subline derived from data
   const headline = useMemo(() => {
-    const word = NUMBER_WORDS[activeK] || String(activeK);
-    if (activeK === 1) return 'One fix removes most of your exposure.';
+    if (emptyWorkspace) return live.loaded ? 'No fix plan yet.' : 'Loading the fix plan…';
+    if (noReduction && baselinePct > 0) return 'No fix in the plan lowers this exposure yet.';
+    if (noReduction && (data.pareto_curve?.length ?? 0) > 0) return 'No modelled attack path reaches a crown jewel.';
+    const nSel = data.selected_fixes?.length ?? 0;
+    const n = nSel > 0 && nSel < activeK ? nSel : activeK;
+    const word = NUMBER_WORDS[n] || String(n);
+    if (n === 1) return 'One fix removes most of your exposure.';
     return `${word} fixes remove most of your exposure.`;
-  }, [activeK]);
+  }, [activeK, noReduction, baselinePct, data.pareto_curve, data.selected_fixes, emptyWorkspace, live.loaded]);
 
-  const baselinePct = Math.round((data.baseline_likelihood ?? 0.906) * 100);
-  const residualPct = Math.round((data.residual_likelihood ?? 0.586) * 100);
-  const subline = `Modelled attack likelihood drops from ${baselinePct}% to ${residualPct}%.`;
+  const subline = emptyWorkspace
+    ? 'Run a scan to see which fixes cut the attack paths to your sensitive data.'
+    : noReduction && baselinePct > 0
+    ? managedPath
+      ? `Modeled exposure stays at ${baselinePct}%: a path runs through the AWS-managed ${managedPath.policy} policy on ${managedPath.principals.join(', ')}. Detach it by hand.`
+      : `Modeled exposure stays at ${baselinePct}% at this budget.`
+    : `Together, these fixes lower modeled exposure from ${baselinePct}% to ${residualPct}% (${jointPts} points).`;
 
   // Attacker path cost formatting
-  const baselineCost = data.baseline_path_cost ?? 1.2;
-  const currentCost = data.attacker_shortest_path_cost ?? 5.8;
+  const baselineCost = data.baseline_path_cost ?? 0;
+  const currentCost = data.attacker_shortest_path_cost ?? 0;
   const pathCostDisplay = `${baselineCost.toFixed(1)} → ${currentCost.toFixed(1)}`;
 
   // Display exactly activeK fixes
@@ -132,7 +137,7 @@ export const PlanPage: React.FC = () => {
               Fixes you can apply today
             </label>
             <p className="text-[12.5px] text-ink-muted">
-              Choose the interdiction budget K. The algorithm selects the mathematically optimal subset.
+              Choose the budget K. The planner picks the K fixes that lengthen the attacker's shortest path the most in the scanned graph.
             </p>
           </div>
 
@@ -186,11 +191,16 @@ export const PlanPage: React.FC = () => {
         aria-label="Impact metrics"
       >
         <div className="px-4 py-1.5 sm:py-0">
-          <p className="text-[12px] text-ink-muted">Residual likelihood</p>
+          <p className="text-[12px] text-ink-muted">Joint improvement</p>
           <p className="font-headline text-2xl font-medium text-ink tabular-nums pt-0.5">
-            {residualPct}%
+            {baselinePct}% → {residualPct}%
           </p>
-          <p className="text-[11px] text-ink-faint">Modelled attack likelihood</p>
+          <p
+            className="text-[11px] text-ink-faint"
+            title={data.metric_note || 'Modeled exposure = exp(-shortest attack-path length) over the scanned graph. It ranks fixes; it is not a measured breach probability.'}
+          >
+            Modeled exposure, all {fixes.length} fixes together
+          </p>
         </div>
 
         <div className="px-4 py-1.5 sm:py-0">
@@ -209,26 +219,19 @@ export const PlanPage: React.FC = () => {
               (budget K={activeK})
             </span>
           </p>
-          <p className="text-[11px] text-ink-faint">MILP globally optimal frontier</p>
+          <p className="text-[11px] text-ink-faint">Optimal for the modeled graph (MILP)</p>
         </div>
       </section>
 
-      {/* 4. Error or Loading State */}
-      {error ? (
-        <div className="p-6 bg-paper rounded-panel border border-garnet/40 text-garnet flex items-center justify-between">
-          <div className="flex items-center gap-2 text-[14px]">
-            <AlertCircle className="w-4 h-4 flex-shrink-0" />
-            <span>Could not load the interdiction plan.</span>
-          </div>
-          <button
-            onClick={() => loadData(k)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control bg-peacock text-paper text-[12px] font-medium"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Try again</span>
-          </button>
-        </div>
-      ) : loading ? (
+      {/* 4. Local-engine state: loading, no scan yet, or a failed refresh (results kept and labelled) */}
+      <LocalDataNotice
+        loading={live.loading}
+        loaded={live.loaded}
+        error={live.error}
+        onRetry={live.reload}
+        subject="the fix plan"
+      />
+      {loading ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-10 pt-2 animate-pulse">
           <div className="h-64 bg-ink-border/30 rounded-panel" />
           <div className="h-64 bg-ink-border/30 rounded-panel" />
@@ -250,13 +253,19 @@ export const PlanPage: React.FC = () => {
               <div className="flex items-center justify-between text-[12px] text-ink-faint py-2 border-b border-ink-border/60">
                 <span className="w-8">Rank</span>
                 <span className="flex-1 px-2">Remediation action</span>
-                <span className="text-right">Marginal gain</span>
+                <span
+                  className="text-right"
+                  title="Leave-one-out: how much modeled exposure returns if only this fix is dropped from the plan. It depends on the other fixes, so the values do not add up to the joint improvement."
+                >
+                  If dropped
+                </span>
               </div>
 
               {/* Ruled List of Fixes */}
               <div className="divide-y divide-ink-border/50">
                 {fixes.map((fix) => {
-                  const gainPct = Math.round(fix.marginal_reduction * 100);
+                  const loo = fix.marginal_reduction;
+                  const gainPts = loo == null ? null : Math.round(loo * 1000) / 10;
                   return (
                     <div
                       key={`${fix.finding_id}-${fix.rank}`}
@@ -281,13 +290,23 @@ export const PlanPage: React.FC = () => {
 
                       {/* Marginal Likelihood Reduction */}
                       <div className="text-right flex-shrink-0 pt-0.5">
-                        {gainPct > 0 ? (
-                          <span className="text-[13px] font-medium text-verdigris font-tabular">
-                            -{gainPct}%
+                        {gainPts == null ? (
+                          <span className="text-[12px] font-mono text-ink-faint" title="Could not be computed for this fix.">
+                            n/a
+                          </span>
+                        ) : gainPts > 0 ? (
+                          <span
+                            className="text-[13px] font-medium text-verdigris font-tabular"
+                            title="Modeled exposure that returns if only this fix is left out of the plan."
+                          >
+                            +{gainPts} pts
                           </span>
                         ) : (
-                          <span className="text-[12px] font-mono text-ink-faint">
-                            cut
+                          <span
+                            className="text-[12px] font-mono text-ink-faint"
+                            title="Dropping only this fix leaves modeled exposure unchanged: other selected fixes already cut the same paths."
+                          >
+                            0 pts
                           </span>
                         )}
                       </div>
@@ -299,7 +318,7 @@ export const PlanPage: React.FC = () => {
 
             {/* Bottom summary text */}
             <div className="pt-2.5 mt-2 border-t border-ink-border/60 text-[12px] text-ink-muted flex items-center justify-between">
-              <span>Optimal cut set covers critical paths</span>
+              <span>Per-fix values are leave-one-out; the joint improvement is above</span>
               <span className="font-mono text-[11px] text-ink-faint">
                 {fixes.length} selected
               </span>
@@ -337,9 +356,9 @@ export const PlanPage: React.FC = () => {
 
       {/* 7. Footer Title Block */}
       <FooterTitleBlock
-        scanId={tenant.tenantId || 'scan-swasthya-mumbai-042'}
-        region={tenant.region || 'ap-south-1'}
-        scannedTime={tenant.connectedAt || 'Verified MILP Solve'}
+        scanId={isLocalBackend() ? lastScan?.scan_id || '' : tenant.tenantId || 'sample'}
+        region={isLocalBackend() ? (lastScan?.regions || []).join(', ') : tenant.region || 'ap-south-1'}
+        scannedTime={isLocalBackend() ? lastScan?.scanned_at || '' : tenant.connectedAt || ''}
         isOnDevice={true}
       />
     </div>

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { useLiveData } from '../hooks/useLiveData';
+import { LocalDataNotice } from '../components/common/LocalDataNotice';
 import { useSearchParams } from 'react-router-dom';
-import { getInitialGraph, getInitialInterdiction, getInterdiction, getGraph } from '../api';
+import { getInitialGraph, getInitialInterdiction, getInterdiction, getGraph, isLocalBackend } from '../api';
 import { iamNodes, iamEdges, iamRem, NodeKind, EdgeType, GraphPayload } from '../types';
 import { useBudgetStore } from '../store/budgetStore';
 import { useWorkspaceStore } from '../store/workspaceStore';
@@ -114,43 +116,25 @@ const StatsBar: React.FC<StatsBarProps> = ({ nodes, edges, interdiction, shortes
 export const MapPage: React.FC = () => {
   // Shared budget K & workspace state
   const { k } = useBudgetStore();
-  const { runtimeTarget, workspaceRevision } = useWorkspaceStore();
+  const { runtimeTarget, workspaceRevision, serverHealth } = useWorkspaceStore();
+  const canMarkNodes = runtimeTarget === 'local' && serverHealth?.runtime_mode === 'local_agent';
 
-  // Data: initialized with fallback, synced with live backend graph
-  const [graphData, setGraphData] = useState<GraphPayload>(() => getInitialGraph());
-  const [interdiction, setInterdiction] = useState<iamRem>(() => getInitialInterdiction(k));
-
-  // Sync live attack graph from backend on mount or runtime/scan updates
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const liveGraph = await getGraph();
-        if (mounted && liveGraph && Array.isArray(liveGraph.nodes)) {
-          setGraphData(liveGraph);
-        }
-      } catch (err) {
-        console.warn('Failed to load live graph from backend:', err);
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, [runtimeTarget, workspaceRevision]);
-
-  // Sync interdiction data when shared budget K or runtime/scan updates
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const res = await getInterdiction(k);
-        if (mounted) setInterdiction(res);
-      } catch (err) {
-        console.warn('Failed to refresh interdiction for budget K in map:', err);
-      }
-    })();
-    return () => { mounted = false; };
-  }, [k, runtimeTarget, workspaceRevision]);
+  // Data: empty against the local engine until it answers (the fictional sample on the showcase).
+  // A failed refresh keeps the last loaded graph; the notice says which scan it came from.
+  const graphLive = useLiveData<GraphPayload>(
+    async () => {
+      const g = await getGraph();
+      return g && Array.isArray(g.nodes) ? g : getInitialGraph();
+    },
+    [runtimeTarget, workspaceRevision],
+    () => getInitialGraph()
+  );
+  const interLive = useLiveData<iamRem>(() => getInterdiction(k), [k, runtimeTarget, workspaceRevision], () =>
+    getInitialInterdiction(k)
+  );
+  const graphData = graphLive.data;
+  const interdiction = interLive.data;
+  const loadError = graphLive.error || interLive.error;
 
   const allNodes: iamNodes[] = graphData.nodes as iamNodes[];
 
@@ -260,6 +244,20 @@ export const MapPage: React.FC = () => {
 
   return (
     <div className="flex flex-col h-full min-h-0">
+      {isLocalBackend() && (loadError || (graphLive.loaded && allNodes.length === 0) || !graphLive.loaded) && (
+        <div className="px-4 py-2 bg-mist border-b border-ink-border/40 flex-shrink-0">
+          <LocalDataNotice
+            loading={graphLive.loading || interLive.loading}
+            loaded={graphLive.loaded}
+            error={loadError}
+            onRetry={() => {
+              graphLive.reload();
+              interLive.reload();
+            }}
+            subject="attack paths"
+          />
+        </div>
+      )}
       {/* Stats bar */}
       <StatsBar
         nodes={allNodes}
@@ -285,6 +283,7 @@ export const MapPage: React.FC = () => {
           showAttackPath={showAttackPath}
           showResidual={showResidual}
           highlightNodeIds={highlightNodeIds}
+          insetLeft={256}
         />
 
         {/* Filter sidebar — floating left */}
@@ -310,6 +309,7 @@ export const MapPage: React.FC = () => {
             allNodes={allNodes}
             onClose={() => setSelectedId(null)}
             onSelectNode={handleSelect}
+            localMode={canMarkNodes}
           />
         )}
 

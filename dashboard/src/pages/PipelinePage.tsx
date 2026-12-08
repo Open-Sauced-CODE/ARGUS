@@ -15,7 +15,7 @@ import {
   ArrowRight,
   Sparkles,
 } from 'lucide-react';
-import { runLivePipeline } from '../api';
+import { runLivePipeline, isLocalBackend } from '../api';
 import { PipelineExecutionResult } from '../types';
 
 interface ScenarioDef {
@@ -180,26 +180,26 @@ const SCENARIOS: Record<string, ScenarioDef> = {
 
 const SCRUB_MAP: Record<string, Array<{ label: string; raw: string; scrubbed: string; type: string }>> = {
   encryption: [
-    { label: 'AWS Account ID', raw: '987654321098', scrubbed: '[SCRUBBED_ACCOUNT_9021]', type: 'HMAC-SHA256 Token' },
+    { label: 'AWS Account ID', raw: '987654321098', scrubbed: '[SCRUBBED_ACCOUNT_9021]', type: 'Vault token' },
     { label: 'S3 Bucket ARN', raw: 'arn:aws:s3:::production-finance-ledger-2026', scrubbed: 'VIRTUAL_BUCKET_1', type: 'Virtual Token Vault' },
-    { label: 'Developer Secret Key', raw: 'AKIAIOSFODNN7EXAMPLE', scrubbed: '[HMAC-REDACTED-KEY-7F8A]', type: 'Presidio Stripped' },
-    { label: 'Owner Email', raw: 'finance-admin@enterprise.in', scrubbed: '[SCRUBBED_EMAIL_PII]', type: 'Zero-Egress Vault' },
+    { label: 'Developer Secret Key', raw: 'AKIAIOSFODNN7EXAMPLE', scrubbed: '[REDACTED_SECRET_1]', type: 'Presidio Stripped' },
+    { label: 'Owner Email', raw: 'finance-admin@enterprise.in', scrubbed: '[SCRUBBED_EMAIL_PII]', type: 'Token vault' },
   ],
   public: [
-    { label: 'AWS Account ID', raw: '123456789012', scrubbed: '[SCRUBBED_ACCOUNT_1234]', type: 'HMAC-SHA256 Token' },
+    { label: 'AWS Account ID', raw: '123456789012', scrubbed: '[SCRUBBED_ACCOUNT_1234]', type: 'Vault token' },
     { label: 'S3 Bucket ARN', raw: 'arn:aws:s3:::indian-citizen-medical-records-store', scrubbed: 'VIRTUAL_BUCKET_1', type: 'Virtual Token Vault' },
     { label: 'Citizen Aadhaar PII', raw: 'aadhaar 4532 8912 0019', scrubbed: '[REDACTED_AADHAAR_TOKEN]', type: 'DPDP Presidio Scrub' },
-    { label: 'Backup Access Key', raw: 'AKIAIOSFODNN7EXAMPLE', scrubbed: '[HMAC-REDACTED-KEY-7F8A]', type: 'Zero-Egress Vault' },
+    { label: 'Backup Access Key', raw: 'AKIAIOSFODNN7EXAMPLE', scrubbed: '[REDACTED_SECRET_1]', type: 'Token vault' },
   ],
   admin: [
-    { label: 'AWS Account ID', raw: '123456789012', scrubbed: '[SCRUBBED_ACCOUNT_1234]', type: 'HMAC-SHA256 Token' },
+    { label: 'AWS Account ID', raw: '123456789012', scrubbed: '[SCRUBBED_ACCOUNT_1234]', type: 'Vault token' },
     { label: 'IAM Policy ARN', raw: 'arn:aws:iam::123456789012:policy/DevAdminAccess', scrubbed: 'VIRTUAL_POLICY_1', type: 'Virtual Token Vault' },
-    { label: 'Policy Name', raw: 'DevAdminAccess', scrubbed: '[SCRUBBED_POLICY_NAME]', type: 'HMAC Tokenized' },
+    { label: 'Policy Name', raw: 'DevAdminAccess', scrubbed: '[SCRUBBED_POLICY_NAME]', type: 'Vault token' },
   ],
   logging: [
-    { label: 'AWS Account ID', raw: '123456789012', scrubbed: '[SCRUBBED_ACCOUNT_1234]', type: 'HMAC-SHA256 Token' },
+    { label: 'AWS Account ID', raw: '123456789012', scrubbed: '[SCRUBBED_ACCOUNT_1234]', type: 'Vault token' },
     { label: 'S3 Bucket ARN', raw: 'arn:aws:s3:::customer-pii-audit-storage', scrubbed: 'VIRTUAL_BUCKET_1', type: 'Virtual Token Vault' },
-    { label: 'Developer Token', raw: 'SECRET_TOKEN_XYZ987', scrubbed: '[HMAC-REDACTED-SECRET]', type: 'Presidio Stripped' },
+    { label: 'Developer Token', raw: 'SECRET_TOKEN_XYZ987', scrubbed: '[REDACTED_SECRET_2]', type: 'Presidio Stripped' },
   ],
 };
 
@@ -359,16 +359,20 @@ export const PipelinePage: React.FC = () => {
     scrollToStage(1);
   };
 
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const localMode = isLocalBackend();
+
   const handleRunBackendLive = async () => {
     setIsLiveRunning(true);
     setIsPlaying(false);
+    setLiveError(null);
     try {
       const res = await runLivePipeline(selectedScenarioKey);
       setLiveResult(res);
       setCurrentStage(6);
       scrollToStage(6);
-    } catch (err) {
-      console.warn('Backend live pipeline invocation fallback:', err);
+    } catch (err: any) {
+      setLiveError(err?.message || 'The sample run failed.');
     } finally {
       setIsLiveRunning(false);
     }
@@ -388,13 +392,13 @@ export const PipelinePage: React.FC = () => {
 
   const handleCopyReceipt = () => {
     const rcpt = JSON.stringify({
-      receipt_id: `rcpt-airlock-${selectedScenarioKey}-2026`,
+      example: true,
+      note: 'Illustrative receipt for a fictional scenario. Real receipts are on the Privacy proof page.',
+      receipt_id: `rcpt-airlock-${selectedScenarioKey}-example`,
       rule_id: scenario.rule_id,
-      hmac_sha256: '7f8a91c2e409b3d182faec091244e8bc19d44321',
-      bytes_leaked_to_network: 0,
-      timestamp: new Date().toISOString(),
-      vault: 'AES-256 Fernet (In-Memory VPC)',
-      dpdp_compliance: 'Section 8 Zero-Egress Certified',
+      record_sha256: '7f8a91c2e409b3d182faec091244e8bc19d44321',
+      leaked_to_network: false,
+      vault: 'Fernet token vault (local SQLite)',
     }, null, 2);
     navigator.clipboard.writeText(rcpt);
     setCopiedReceipt(true);
@@ -409,28 +413,28 @@ export const PipelinePage: React.FC = () => {
           <div className="flex items-center gap-2 mb-1">
             <span className="px-2 py-0.5 text-[11px] font-mono font-semibold bg-peacock/10 text-peacock rounded-full flex items-center gap-1">
               <Zap className="w-3 h-3" />
-              <span>demo.py GUI Engine</span>
+              <span>Walkthrough</span>
             </span>
-            <span className="text-xs text-ink-muted font-mono">Real-Time Autonomous IaC Remediation</span>
+            <span className="text-xs text-ink-muted font-mono">Fictional scenarios</span>
           </div>
           <h1 className="font-headline text-2xl sm:text-3xl font-bold text-ink tracking-tight">
-            Live Autonomous Remediation Pipeline
+            How the pipeline handles a finding
           </h1>
           <p className="text-xs sm:text-sm text-ink-muted mt-1 max-w-3xl">
-            Interactive visual simulation of ARGUS’s 6-stage on-device pipeline. Demonstrates secret stripping, 
-            Personalized PageRank blast radius, Ollama model synthesis, OPA Rego verification, and Terraform diff generation.
+            A step-by-step illustration of the six stages using fictional scenarios: secret stripping, attack-path ranking,
+            fix drafting, the OPA gate and the Terraform diff. The values shown are examples, not results from your infrastructure.
           </p>
         </div>
 
         {/* Engine Badges */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="px-3 py-1.5 bg-paper border border-ink-border/80 rounded-control text-xs font-mono flex items-center gap-2 shadow-xs">
-            <span className="w-2 h-2 rounded-full bg-forest animate-pulse" />
-            <span>Ollama: argus-m1-sft</span>
+            <span className="w-2 h-2 rounded-full bg-forest" />
+            <span>Model: argus-m1-sft (optional)</span>
           </div>
           <div className="px-3 py-1.5 bg-paper border border-ink-border/80 rounded-control text-xs font-mono flex items-center gap-2 shadow-xs">
             <ShieldCheck className="w-3.5 h-3.5 text-peacock" />
-            <span>OPA Rego Gate</span>
+            <span>OPA gate</span>
           </div>
         </div>
       </div>
@@ -438,7 +442,7 @@ export const PipelinePage: React.FC = () => {
       {/* Scenario Selector Cards */}
       <div className="space-y-2">
         <label className="text-xs font-semibold text-ink uppercase tracking-wider">
-          Select Cloud Misconfiguration Scenario:
+          Choose a fictional scenario:
         </label>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {Object.entries(SCENARIOS).map(([key, sc]) => {
@@ -584,29 +588,42 @@ export const PipelinePage: React.FC = () => {
           ))}
         </div>
 
-        {/* Right: Live Backend Trigger */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleRunBackendLive}
-            disabled={isLiveRunning}
-            className="px-3.5 py-1.5 text-xs font-semibold bg-forest text-paper rounded-control hover:bg-forest/90 transition-colors flex items-center gap-1.5 shadow-xs disabled:opacity-60"
-            title="Invoke live Python backend on localhost / EC2"
-          >
-            {isLiveRunning ? (
-              <>
-                <Zap className="w-3.5 h-3.5 animate-spin" />
-                <span>Invoking On-Device Ollama...</span>
-              </>
-            ) : (
-              <>
-                <Terminal className="w-3.5 h-3.5" />
-                <span>Run Live on Backend</span>
-              </>
-            )}
-          </button>
-        </div>
+        {/* Right: run the sample on the showcase server (the local agent refuses sample scenarios) */}
+        {!localMode && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRunBackendLive}
+              disabled={isLiveRunning}
+              className="px-3.5 py-1.5 text-xs font-semibold bg-forest text-paper rounded-control hover:bg-forest/90 transition-colors flex items-center gap-1.5 shadow-xs disabled:opacity-60"
+              title="Run this fictional scenario through the showcase server's pipeline"
+            >
+              {isLiveRunning ? (
+                <>
+                  <Zap className="w-3.5 h-3.5 animate-spin" />
+                  <span>Running…</span>
+                </>
+              ) : (
+                <>
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span>Run sample on server</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
+      {liveError && (
+        <div role="alert" className="p-3 bg-terracotta/10 border border-terracotta/30 text-terracotta text-xs rounded-lg">
+          {liveError}
+        </div>
+      )}
+      {localMode && (
+        <p className="text-xs text-ink-muted">
+          You are connected to your local agent. This page stays an illustration; to run the pipeline on your own
+          infrastructure, start a scan from Setup.
+        </p>
+      )}
 
       {/* ========================================================================= */}
       {/* 6 COORDINATED STAGES VISUALIZER */}
@@ -704,15 +721,15 @@ export const PipelinePage: React.FC = () => {
               </span>
               <div>
                 <h3 className="text-sm font-bold text-ink">
-                  [STEP 2 / 6] Zero-Egress Privacy Airlock & HMAC Pseudonymization
+                  [STEP 2 / 6] Privacy airlock: projection and tokenisation
                 </h3>
                 <p className="text-[11px] text-ink-muted">
-                  Deterministic tokenization & secret stripping. Emits cryptographic zero-egress receipts.
+                  Keeps only the attributes the rule needs, replaces identifiers with tokens and strips secrets. Writes a receipt.
                 </p>
               </div>
             </div>
             <span className="px-2 py-0.5 text-[10px] font-mono font-semibold bg-forest/15 text-forest rounded">
-              0 Bytes Leaked
+              Example
             </span>
           </div>
 
@@ -747,7 +764,7 @@ export const PipelinePage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Lock className="w-4 h-4 text-forest" />
-                  <span className="text-xs font-bold text-forest">Signed Privacy Receipt Badge</span>
+                  <span className="text-xs font-bold text-forest">Example privacy receipt</span>
                 </div>
                 <button
                   type="button"
@@ -769,18 +786,18 @@ export const PipelinePage: React.FC = () => {
                   <span className="text-peacock">7f8a91c2e409b3d1...</span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-forest/10">
-                  <span className="text-ink-muted">Network Leaked:</span>
-                  <span className="text-forest font-bold">0.00 Bytes (Certified)</span>
+                  <span className="text-ink-muted">Outbound event recorded:</span>
+                  <span className="text-forest font-bold">No</span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-forest/10">
                   <span className="text-ink-muted">Token Vault:</span>
-                  <span>AES-256 Fernet (In-Memory VPC)</span>
+                  <span>Fernet (local SQLite)</span>
                 </div>
               </div>
 
               <p className="text-[11px] text-ink-muted leading-relaxed">
-                Irrefutable technical evidence guaranteeing to Indian regulatory auditors (DPBI & CERT-In) 
-                that zero sensitive cloud parameters left the local VPC perimeter.
+                A receipt records what the airlock projected and masked for one finding. It is supporting evidence for
+                a review, not proof on its own that no data left the machine.
               </p>
             </div>
           </div>
@@ -905,10 +922,10 @@ export const PipelinePage: React.FC = () => {
               <span className="font-semibold text-ink">Model Architecture Details:</span>
               <ul className="space-y-1.5 text-[11px] text-ink-muted">
                 <li>• <strong>Base:</strong> <code className="font-mono">unsloth/Qwen3.5-4B</code> (Quantized Q4_K_M GGUF)</li>
-                <li>• <strong>Fine-Tuning:</strong> SFT + RFT QLoRA (3,309 synthetic; 94.48% OOF Pass@1)</li>
-                <li>• <strong>Grammar:</strong> Schema-constrained Patch-IR JSON (100% OOF valid)</li>
-                <li>• <strong>Host:</strong> Local Ollama Daemon (<code className="font-mono">127.0.0.1:11434</code>)</li>
-                <li>• <strong>Latency:</strong> Tier 0 0.4ms • Ollama M1 1.6s–3.5s</li>
+                <li>• <strong>Fine-tuning:</strong> SFT QLoRA on synthetic data; 95.21% gate pass@1 out-of-fold (research evaluation)</li>
+                <li>• <strong>Output:</strong> Patch-IR JSON; schema-valid on 230 of 230 out-of-fold inputs</li>
+                <li>• <strong>Host:</strong> Ollama on <code className="font-mono">127.0.0.1:11434</code>, when installed</li>
+                <li>• <strong>Without a model:</strong> deterministic templates draft fixes for common rules</li>
               </ul>
             </div>
 
@@ -916,9 +933,9 @@ export const PipelinePage: React.FC = () => {
               <div className="flex items-center justify-between text-[11px] font-mono text-ink-muted px-1 mb-1">
                 <span className="flex items-center gap-1.5">
                   <span className={`w-2 h-2 rounded-full ${isStreaming ? 'bg-peacock animate-pulse' : 'bg-forest'}`} />
-                  <span>patch_ir.json {isStreaming ? '(Token Streaming Live...)' : '(100% Schema Valid)'}</span>
+                  <span>patch_ir.json {isStreaming ? '(drafting…)' : '(example)'}</span>
                 </span>
-                <span>Grammar: AST-GBNF</span>
+                <span>Schema: Patch-IR</span>
               </div>
               <pre className="p-3.5 bg-ink text-paper rounded-xl text-xs font-mono overflow-x-auto leading-relaxed border border-ink/40 max-h-56">
                 {streamedText || fullPatchIrString}
@@ -946,10 +963,10 @@ export const PipelinePage: React.FC = () => {
               </span>
               <div>
                 <h3 className="text-sm font-bold text-ink">
-                  [STEP 5 / 6] Automated Formal Verification Gate (OPA Rego)
+                  [STEP 5 / 6] Verification gate (OPA)
                 </h3>
                 <p className="text-[11px] text-ink-muted">
-                  Open Policy Agent verifies syntactic validity, intent preservation, and statutory DPDP compliance
+                  Open Policy Agent checks the draft's schema, that it fixes the rule, and that it deletes nothing and adds no principal
                 </p>
               </div>
             </div>
@@ -958,7 +975,7 @@ export const PipelinePage: React.FC = () => {
                 ? 'bg-copper/20 text-copper'
                 : 'bg-forest/15 text-forest'
             }`}>
-              {selectedScenarioKey === 'admin' ? 'ESCALATED TO ARCHITECT' : 'VERIFIED PASSED'}
+              {selectedScenarioKey === 'admin' ? 'SENT TO EXPERT REVIEW' : 'PASSED (EXAMPLE)'}
             </span>
           </div>
 
@@ -968,7 +985,7 @@ export const PipelinePage: React.FC = () => {
                 <CheckCircle2 className="w-4 h-4 text-forest" />
                 <span>1. Schema Check</span>
               </div>
-              <p className="text-[11px] text-ink-muted">100% Valid JSON AST against Patch-IR schema</p>
+              <p className="text-[11px] text-ink-muted">The draft is valid Patch-IR JSON</p>
             </div>
 
             <div className="p-3 bg-paper border border-forest/30 rounded-xl space-y-1">
@@ -976,7 +993,7 @@ export const PipelinePage: React.FC = () => {
                 <CheckCircle2 className="w-4 h-4 text-forest" />
                 <span>2. Intent Preservation</span>
               </div>
-              <p className="text-[11px] text-ink-muted">0 unauthorized resource deletions detected</p>
+              <p className="text-[11px] text-ink-muted">No resource is deleted and no principal is added</p>
             </div>
 
             <div className="p-3 bg-paper border border-forest/30 rounded-xl space-y-1">
@@ -984,7 +1001,7 @@ export const PipelinePage: React.FC = () => {
                 <CheckCircle2 className="w-4 h-4 text-forest" />
                 <span>3. Regulatory Policy</span>
               </div>
-              <p className="text-[11px] text-ink-muted">Validated against CIS AWS v3.0 & India DPDP Act</p>
+              <p className="text-[11px] text-ink-muted">The rule that raised the finding no longer fires</p>
             </div>
 
             <div className={`p-3 bg-paper border rounded-xl space-y-1 ${
@@ -999,14 +1016,14 @@ export const PipelinePage: React.FC = () => {
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4 text-forest" />
-                    <span className="text-forest">4. Adversarial Safety</span>
+                    <span className="text-forest">4. Human approval</span>
                   </>
                 )}
               </div>
               <p className="text-[11px] text-ink-muted">
                 {selectedScenarioKey === 'admin'
-                  ? 'Escalated to Tier 3 human architect queue (wildcard admin policy)'
-                  : 'Certified Tier 1 fix: Pre-approved for auto-commit'}
+                  ? 'Sent to expert review (a wildcard admin policy needs a person to scope it)'
+                  : 'Waits for your approval; nothing is applied automatically'}
               </p>
             </div>
           </div>
@@ -1030,10 +1047,10 @@ export const PipelinePage: React.FC = () => {
               </span>
               <div>
                 <h3 className="text-sm font-bold text-ink">
-                  [STEP 6 / 6] Autonomous Remediation Diff (Ready for Git Commit)
+                  [STEP 6 / 6] Terraform diff for review
                 </h3>
                 <p className="text-[11px] text-ink-muted">
-                  Color-coded unified Terraform HCL diff ready for review or auto-dispatch
+                  The proposed change as a Terraform diff. You export it as a patch or open a pull request.
                 </p>
               </div>
             </div>
@@ -1050,7 +1067,7 @@ export const PipelinePage: React.FC = () => {
           <div className="space-y-3">
             <div className="flex items-center gap-2 text-xs font-mono text-ink-muted">
               <span>--- a/main.tf (Original Misconfigured)</span>
-              <span>+++ b/main.tf (ARGUS Remediated)</span>
+              <span>+++ b/main.tf (proposed)</span>
             </div>
 
             <div className="p-4 bg-ink text-paper rounded-xl text-xs font-mono overflow-x-auto leading-relaxed border border-ink/50 space-y-0.5">
@@ -1081,9 +1098,11 @@ export const PipelinePage: React.FC = () => {
             <div className="p-3 bg-forest/10 border border-forest/20 rounded-xl flex items-center justify-between text-xs">
               <div className="flex items-center gap-2 text-forest font-semibold">
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Zero Cloud Egress • 100% DPDP Act Compliant • Verified Autonomous Remediation</span>
+                <span>Runs locally • Every fix checked by the OPA gate • Every fix needs human approval</span>
               </div>
-              <span className="font-mono text-[10px] text-ink-muted">Pipeline Complete in ~84ms</span>
+              <span className="font-mono text-[10px] text-ink-muted">
+                {liveResult ? `Sample run: ${liveResult.total_latency_ms} ms` : 'Illustration'}
+              </span>
             </div>
           </div>
         </div>

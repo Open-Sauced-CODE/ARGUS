@@ -1,22 +1,11 @@
-"""ARGUS Hackathon Production Web Server & Unified Backend
-Serves the production React dashboard build and live REST API backend.
-Runs on any machine (Local Windows / AWS EC2 Free Tier ap-south-1 Mumbai)
-with zero mandatory pip dependencies.
+"""Run the ARGUS server from source: the built dashboard (dashboard/dist) plus the REST API.
 
-Endpoints:
-  GET /                  -> React Dashboard SPA (Overview, Map, Plan, Approvals, Compliance, Proof, Architecture)
-  GET /api/health        -> Real-time health & telemetry JSON
-  GET /api/overview      -> Overview headline, risk metrics, compliance status
-  GET /api/graph         -> Cartographic attack graph topology
-  GET /api/findings      -> Security & DPDP compliance findings
-  GET /api/compliance    -> Digital Personal Data Protection (DPDP) Act 2023 audit rules
-  GET /api/interdiction  -> MILP network interdiction Pareto frontier
-  GET /api/approvals     -> Findings awaiting human architect approval
-  POST /api/approvals/:id/approve -> Live approval & verification dispatcher
-  GET /api/receipts      -> Cryptographic zero-leakage privacy receipts
-  GET /api/architecture  -> Comprehensive architecture, deployment guide & startup case study
-  POST /api/pipeline/run -> Live autonomous pipeline executor (Ollama + Airlock + Rego)
-  POST /api/pipeline/reset -> Reset pipeline state
+    python deploy_dashboard.py --local     # local agent: real scans, SQLite state, 127.0.0.1:8742
+    python deploy_dashboard.py 8000        # hosted preview: fictional sample data, no scanning
+
+The local agent needs the Python dependencies in requirements-ci.txt (and OPA for the gate); the
+desktop build (local_engine/desktop_main.py) wraps the same server in a tray app. The full route
+list and request shapes are in docs/api/API_REFERENCE.md.
 """
 
 from __future__ import annotations

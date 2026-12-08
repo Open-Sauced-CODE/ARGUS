@@ -227,8 +227,10 @@ def _make_mock_aws_session(policy_doc: dict):
     s3 = MagicMock()
     s3.list_buckets.return_value = {"Buckets": [{"Name": "demo-pii-bucket"}]}
     s3.get_bucket_location.return_value = {"LocationConstraint": "ap-south-1"}
-    s3.get_bucket_encryption.side_effect = Exception("NoEncryption")
-    s3.get_public_access_block.side_effect = Exception("NoPAB")
+    # Real boto3 reports "not configured" as a ClientError with a specific code; ARGUS treats that
+    # as a known state (control absent). Any other failure means the control is unknown.
+    s3.get_bucket_encryption.side_effect = _client_error("ServerSideEncryptionConfigurationNotFoundError")
+    s3.get_public_access_block.side_effect = _client_error("NoSuchPublicAccessBlockConfiguration")
     s3.get_bucket_versioning.return_value = {"Status": "Suspended"}
     s3.get_bucket_logging.return_value = {}
     s3.get_bucket_lifecycle_configuration.return_value = {"Rules": []}
@@ -245,6 +247,32 @@ def _make_mock_aws_session(policy_doc: dict):
     session = MagicMock()
     session.client.side_effect = lambda name, **kwargs: clients[name]
     return session, clients
+
+
+def _client_error(code: str, op: str = "Op"):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": code}}, op)
+
+
+def test_aws_scanner_unreadable_s3_control_is_unknown_not_a_finding():
+    """AccessDenied on GetPublicAccessBlock must not produce a public-exposure finding (a guess) and
+    must be recorded as a coverage gap, so a later re-scan cannot use it to confirm a fix."""
+    clean_policy = {
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Action": ["s3:ListAllMyBuckets", "s3:GetBucket*"], "Resource": "*"}],
+    }
+    session, clients = _make_mock_aws_session(clean_policy)
+    clients["s3"].get_public_access_block.side_effect = _client_error("AccessDenied", "GetPublicAccessBlock")
+    res = scan_aws_account(session=session, region="ap-south-1")
+    rule_ids = {f["rule_id"] for f in res["raw_findings"]}
+    assert "dpdp.rule6_public_exposure" not in rule_ids
+    assert "dpdp.rule6a" in rule_ids  # encryption was readable (absent) and still fails
+    gaps = res["coverage"]["gaps"]
+    assert any(g["operation"] == "GetPublicAccessBlock" and "public_access" in g["controls"] for g in gaps)
+    s3_cov = next(c for c in res["coverage"]["collectors"] if c["collector"] == "s3")
+    assert s3_cov["state"] == "partial"
+    assert any("could not be read" in w for w in res["scan_warnings"])
 
 
 def test_aws_scanner_blocks_forbidden_data_plane_permissions():
@@ -543,6 +571,14 @@ def test_cloud_showcase_works_with_zero_optional_deps(monkeypatch):
         assert code == 200
         assert pipe["success"] is True
         assert pipe["receipt"]["leaked_to_network"] is False
+        # Stages whose component is missing say so instead of claiming success.
+        by_stage = {st["stage"]: st for st in pipe["stages"]}
+        assert by_stage[2]["status"] == "NOT_RUN" and pipe["receipt"]["airlock_ran"] is False
+        assert by_stage[5]["status"] == "NOT_RUN" and pipe["gate_status"] == "NOT_RUN"
+        assert pipe["generator"] == "template" and "template" in by_stage[4]["details"]
+        assert "100%" not in json.dumps(pipe["stages"])
+        code, _, findings = _request_json(f"{base}/api/findings")
+        assert "not checked" in findings[0]["reason"]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -645,17 +681,26 @@ def test_interdiction_budget_query_param_slices_both_modes(cloud_server, local_s
     assert len(b4["selected_fixes"]) >= len(b1["selected_fixes"])
 
 
-def test_local_agent_pipeline_run_enforces_m2_uncertified_guardrail(local_server):
+def test_local_agent_refuses_sample_scenarios(local_server):
+    """Sample scenarios would mix fictional findings into (or wipe) a real local workspace."""
     local_url, _ = local_server
+    for path, body in (("/api/pipeline/run", {"scenario": "public"}), ("/api/pipeline/reset", {}),
+                       ("/api/tenant/connect", {"orgName": "x"})):
+        code, _, out = _request_json(f"{local_url}{path}", method="POST", data=body)
+        assert code == 403 and out["code"] == "SAMPLE_ONLY", path
+    code_f, _, findings = _request_json(f"{local_url}/api/findings")
+    assert code_f == 200 and findings == []
+
+
+def test_showcase_pipeline_run_enforces_m2_uncertified_guardrail(cloud_server):
     code, _, pipe = _request_json(
-        f"{local_url}/api/pipeline/run",
+        f"{cloud_server}/api/pipeline/run",
         method="POST",
         data={"scenario": "public"},
     )
     assert code == 200
     assert pipe["success"] is True
-    assert pipe["runtime_mode"] == "local_agent"
-    code_f, _, findings = _request_json(f"{local_url}/api/findings")
+    code_f, _, findings = _request_json(f"{cloud_server}/api/findings")
     assert code_f == 200 and len(findings) >= 1
     latest = findings[0]
     assert latest["certified"] is False
@@ -952,6 +997,9 @@ def test_downloads_files_streaming_and_traversal_protection(cloud_server, tmp_pa
 
 
 def test_desktop_main_smoke_test_function(tmp_path):
+    if not (REPO_ROOT / "dashboard" / "dist" / "index.html").is_file():
+        pytest.skip("the packaging smoke test checks the built dashboard; build it first "
+                    "(CI runs this test in the e2e job, which builds it)")
     from local_engine.desktop_main import run_smoke_test
 
     smoke_log = tmp_path / "smoke.log"

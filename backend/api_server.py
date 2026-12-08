@@ -17,6 +17,7 @@ import html
 import inspect
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -59,6 +60,10 @@ TOKEN_EXEMPT_API_PATHS = frozenset({"/api/health", "/api/local/status"})
 
 # POST bodies above this size are not read for requests without a valid session token.
 _MAX_UNAUTHENTICATED_BODY = 1 << 20
+# Request bodies are read into memory, so cap them. The hosted preview only takes small JSON; the local
+# agent accepts inline `terraform show -json` plans, which can be large.
+_MAX_SHOWCASE_BODY = 64 << 10
+_MAX_LOCAL_BODY = 64 << 20
 
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -991,6 +996,16 @@ INITIAL_COMPLIANCE = [
     }
 ]
 
+# Sample workspace (hosted preview only): how many sample resources each rule checks, so scores use the
+# same formula as real scans (share of checked resources with no open finding).
+for _rule in INITIAL_COMPLIANCE:
+    _rule.setdefault("checked_count", {
+        "dpdp.rule6_encryption": 9,
+        "dpdp.rule6_public_exposure": 9,
+        "dpdp.rule7_logging": 6,
+        "dpdp.rule8_retention": 7,
+    }.get(_rule["rule_id"]))
+
 INITIAL_INTERDICTION = {
     "budget": 3,
     "baseline_likelihood": 0.906,
@@ -1202,6 +1217,7 @@ def _slice_interdiction_for_budget(interdiction: Dict[str, Any], budget: int) ->
             "cost_spent",
             "attacker_shortest_path_cost",
             "selected_fixes",
+            "joint_reduction",
         ):
             if key in entry:
                 inter[key] = copy.deepcopy(entry[key])
@@ -1211,6 +1227,13 @@ def _slice_interdiction_for_budget(interdiction: Dict[str, Any], budget: int) ->
             inter["residual_likelihood"] = matched_point["residual"]
         if isinstance(inter.get("selected_fixes"), list):
             inter["selected_fixes"] = inter["selected_fixes"][:b]
+    base = inter.get("baseline_likelihood")
+    res = inter.get("residual_likelihood")
+    if isinstance(base, (int, float)) and isinstance(res, (int, float)) and not (
+        isinstance(entry, dict) and "joint_reduction" in entry
+    ):
+        inter["joint_reduction"] = round(max(0.0, float(base) - float(res)), 4)
+    inter.setdefault("metric", "modeled_exposure")
     inter.pop("budget_table", None)
     return inter
 
@@ -1287,7 +1310,7 @@ INITIAL_RECEIPTS = [
 # -----------------------------------------------------------------------------
 
 _HUMAN_DECISION_STATES = ("APPROVED", "APPLIED")
-_REMEDIATED_STATUSES = ("PATCH_EXPORTED", "PR_OPENED")
+_REMEDIATED_STATUSES = ("PATCH_EXPORTED", "PR_OPENED", "BRANCH_CREATED")
 
 
 def _finding_match_keys(finding: Dict[str, Any]) -> List[Tuple[str, str, str]]:
@@ -1303,6 +1326,14 @@ def _finding_match_keys(finding: Dict[str, Any]) -> List[Tuple[str, str, str]]:
     return keys
 
 
+try:
+    from local_engine.coverage import absence_is_evidence as _absence_is_evidence
+    from local_engine.coverage import summarize as _coverage_summary
+except Exception:  # pragma: no cover - builds without local_engine
+    _absence_is_evidence = None
+    _coverage_summary = None
+
+
 def carry_over_findings(
     prev_findings: List[Dict[str, Any]],
     prev_verified: List[Dict[str, Any]],
@@ -1310,26 +1341,40 @@ def carry_over_findings(
     *,
     scan_id: str,
     verified_at: str,
+    coverage: Optional[Dict[str, Any]] = None,
+    prev_coverage: Optional[Dict[str, Any]] = None,
+    prev_compliance: Optional[List[Dict[str, Any]]] = None,
+    prev_scan_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Merge human decisions from the previous scan into a re-scan (mutates new_findings).
+    """Merge the previous scan's state into a re-scan of the same source (mutates new_findings).
 
-    - A finding that still exists keeps its human decision (APPROVED / APPLIED) and its
-      remediation_status (PATCH_EXPORTED / PR_OPENED).
-    - A finding that was APPROVED / PATCH_EXPORTED / PR_OPENED and is gone from the new scan
-      is recorded as remediation_status VERIFIED.
+    - A finding the re-scan still reports keeps its human decision (APPROVED) and remediation status
+      (PATCH_EXPORTED / PR_OPENED). It stays open: approval and export are not evidence of a fix.
+    - A finding the re-scan no longer reports is closed only when the re-scan's coverage shows that the
+      resource and control were actually read (local_engine.coverage.absence_is_evidence). If a person
+      had acted on it, it is recorded as remediation_status VERIFIED with the evidence.
+    - Otherwise the finding is carried forward as open with coverage_state "not_rechecked" and the reason,
+      so a denied or failed read can never make a finding look fixed.
     - Earlier VERIFIED entries are kept unless the finding came back (regression).
     """
     index: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for nf in new_findings:
         for k in _finding_match_keys(nf):
             index.setdefault(k, nf)
+    rule_of: Dict[str, str] = {}
+    for rule in prev_compliance or []:
+        for fid in rule.get("finding_ids") or []:
+            rule_of.setdefault(str(fid), str(rule.get("rule_id")))
+    new_ids = {str(nf.get("finding_id")) for nf in new_findings}
+    prev_root = (prev_coverage or {}).get("root") if isinstance(prev_coverage, dict) else None
 
     carried = 0
     verified: List[Dict[str, Any]] = []
+    not_rechecked: List[Dict[str, Any]] = []
     seen: set = set()
     for pf in prev_findings:
         if pf.get("demo_scenario"):
-            continue  # pipeline-demo findings are not part of any scanned source
+            continue  # sample-scenario findings are not part of any scanned source
         human = pf.get("auto_apply_status") in _HUMAN_DECISION_STATES
         remediated = pf.get("remediation_status") in _REMEDIATED_STATUSES
         acted = human or remediated
@@ -1339,20 +1384,50 @@ def carry_over_findings(
             if human:
                 match["auto_apply_status"] = pf["auto_apply_status"]
                 match["status"] = pf.get("status") or pf["auto_apply_status"]
+                if pf.get("approved_at"):
+                    match["approved_at"] = pf["approved_at"]
             if pf.get("remediation_status") and pf.get("remediation_status") != "VERIFIED":
                 match["remediation_status"] = pf["remediation_status"]
                 if pf.get("remediation"):
                     match["remediation"] = copy.deepcopy(pf["remediation"])
             if acted:
                 carried += 1
-        elif acted and not any(k in seen for k in keys):
-            v = copy.deepcopy(pf)
-            v["previous_remediation_status"] = pf.get("remediation_status")
-            v["remediation_status"] = "VERIFIED"
-            v["verified_at"] = verified_at
-            v["verified_by_scan_id"] = scan_id
-            verified.append(v)
-            seen.update(keys)
+            continue
+        if any(k in seen for k in keys):
+            continue
+        seen.update(keys)
+        if _absence_is_evidence is not None:
+            ok, why = _absence_is_evidence(coverage, pf, previous_root=prev_root)
+        else:
+            ok, why = False, "coverage checks are unavailable in this build"
+        if ok:
+            if acted:
+                v = copy.deepcopy(pf)
+                for transient in ("coverage_state", "coverage_reason"):
+                    v.pop(transient, None)
+                v["previous_remediation_status"] = pf.get("remediation_status")
+                v["remediation_status"] = "VERIFIED"
+                v["verified_at"] = verified_at
+                v["verified_by_scan_id"] = scan_id
+                v["verification_evidence"] = why
+                v["compliance_rule_id"] = pf.get("compliance_rule_id") or rule_of.get(str(pf.get("finding_id")))
+                verified.append(v)
+            continue
+        c = copy.deepcopy(pf)
+        c["coverage_state"] = "not_rechecked"
+        c["coverage_reason"] = why
+        c.setdefault("last_seen_scan_id", prev_scan_id)
+        c["compliance_rule_id"] = pf.get("compliance_rule_id") or rule_of.get(str(pf.get("finding_id")))
+        fid = str(c.get("finding_id"))
+        if fid in new_ids:
+            c.setdefault("original_finding_id", fid)
+            n = 2
+            while f"{fid}-prev{n if n > 2 else ''}" in new_ids:
+                n += 1
+            c["finding_id"] = f"{fid}-prev{n if n > 2 else ''}"
+        new_ids.add(str(c["finding_id"]))
+        not_rechecked.append(c)
+    new_findings.extend(not_rechecked)
     newly_verified = len(verified)
     for old in prev_verified or []:
         keys = _finding_match_keys(old)
@@ -1360,7 +1435,63 @@ def carry_over_findings(
             continue
         verified.append(old)
         seen.update(keys)
-    return {"carried_over": carried, "newly_verified": newly_verified, "verified": verified}
+    return {
+        "carried_over": carried,
+        "newly_verified": newly_verified,
+        "verified": verified,
+        "not_rechecked": len(not_rechecked),
+        "not_rechecked_findings": [
+            {"finding_id": c["finding_id"], "compliance_rule_id": c.get("compliance_rule_id"), "reason": c["coverage_reason"]}
+            for c in not_rechecked
+        ],
+    }
+
+
+def finding_lifecycle(f: Dict[str, Any]) -> Dict[str, Any]:
+    """The three separate meanings of "verified", plus the one label the dashboard shows.
+
+    gate:   did the drafted fix pass the verification gate (OPA + graph + intent + principals)? This is a
+            check of a candidate against simulated attributes, not of the deployed system.
+    patch:  was a Terraform patch rendered and checked to apply cleanly against the source?
+    rescan: did a re-scan that covered the resource confirm the finding is gone?
+    """
+    gate_status = str(f.get("gate_status") or "").lower()
+    gate = "passed" if gate_status in ("pass", "passed", "ok", "verified") else (
+        "failed" if gate_status in ("fail", "failed", "rejected") else "not_run"
+    )
+    rem = f.get("remediation") or {}
+    rstat = f.get("remediation_status")
+    if rstat in _REMEDIATED_STATUSES:
+        patch = "validated" if rem.get("applies_cleanly") else "exported_unvalidated"
+    else:
+        patch = "not_exported"
+    if rstat == "VERIFIED":
+        rescan, label = "confirmed", "Fixed (confirmed by re-scan)"
+    elif f.get("coverage_state") == "not_rechecked":
+        rescan, label = "not_rechecked", "Open (last re-scan could not check it)"
+    elif rstat == "PR_OPENED":
+        rescan, label = "pending", "Pull request opened, awaiting verification"
+    elif rstat == "BRANCH_CREATED":
+        rescan, label = "pending", "Fix branch created, awaiting verification"
+    elif rstat == "PATCH_EXPORTED":
+        rescan, label = "pending", "Patch exported, awaiting verification"
+    elif f.get("auto_apply_status") in ("APPROVED", "APPLIED"):
+        rescan, label = "pending", "Approved, awaiting verification"
+    elif f.get("auto_apply_status") == "ESCALATED":
+        rescan, label = "pending", "Escalated for expert review"
+    else:
+        rescan, label = "pending", "Open, needs review"
+    return {
+        "state": "closed" if rstat == "VERIFIED" else "open",
+        "label": label,
+        "verification": {"gate": gate, "patch": patch, "rescan": rescan},
+    }
+
+
+def _with_lifecycle(f: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(f)
+    out["lifecycle"] = finding_lifecycle(f)
+    return out
 
 
 def _audit_chain_hash(prev: str, at: str, kind: str, finding_id: Optional[str], actor: str, payload_json: str) -> str:
@@ -1369,6 +1500,45 @@ def _audit_chain_hash(prev: str, at: str, kind: str, finding_id: Optional[str], 
 
     blob = json.dumps([prev, at, kind, finding_id, actor, payload_json], separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+_PRODUCT_VERSION_CACHE: Dict[str, str] = {}
+
+
+def _product_version() -> str:
+    """Latest version in releases/manifest.json, or "dev" when the manifest is absent."""
+    if "v" in _PRODUCT_VERSION_CACHE:
+        return _PRODUCT_VERSION_CACHE["v"]
+    version = "dev"
+    try:
+        manifest = Path(__file__).resolve().parent.parent / "releases" / "manifest.json"
+        if manifest.is_file():
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            version = str(data.get("latest_version") or data.get("version") or "dev")
+    except Exception:
+        version = "dev"
+    _PRODUCT_VERSION_CACHE["v"] = version
+    return version
+
+
+def _remote_tier_enabled() -> bool:
+    """True only when the deployer opted in to the remote model tier (ARGUS_T2_ENABLED=true)."""
+    try:
+        from remediate import remote_opt
+        return bool(remote_opt.enabled())
+    except Exception:
+        return False
+
+
+def _data_handling_note(mode: str) -> str:
+    """What leaves the machine, stated as behaviour rather than as a guarantee."""
+    if mode != "local_agent":
+        return "Hosted preview: fictional sample data only. It does not scan any account or repository."
+    note = ("Scans and fix drafting run on this machine. The agent contacts AWS (read-only), the Git hosts you "
+            "name and Ollama on localhost, and sends no telemetry.")
+    if _remote_tier_enabled():
+        note += " The remote model tier is ON: scrubbed, tokenised records may be sent to the configured endpoint."
+    return note
 
 
 def trust_status_payload(*, include_breaker: bool = True) -> Dict[str, Any]:
@@ -1394,6 +1564,26 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+EMPTY_INTERDICTION: Dict[str, Any] = {
+    "budget": 3,
+    "baseline_likelihood": 0.0,
+    "residual_likelihood": 0.0,
+    "joint_reduction": 0.0,
+    "selected_findings": [],
+    "edges_interdicted": [],
+    "cost_spent": 0,
+    "attacker_shortest_path_cost": 0.0,
+    "baseline_path_cost": 0.0,
+    "selected_fixes": [],
+    "pareto_curve": [],
+    "metric": "modeled_exposure",
+}
+
+
+def _resource_key(f: Dict[str, Any]) -> str:
+    return str(f.get("resource_address") or f.get("resource_name") or f.get("resource_id") or f.get("finding_id"))
+
+
 class StateManager:
     def __init__(self, persist_store: Optional[Any] = None):
         self._lock = threading.RLock()
@@ -1414,6 +1604,8 @@ class StateManager:
                 self.store = None
         if self.store is not None:
             saved = self.store.load()
+            if saved and saved.get("source_mode", "demo_seed") == "demo_seed" and get_runtime_mode() == "local_agent":
+                saved = None  # an older build saved the sample workspace locally: start clean instead
             if saved:
                 self.findings = saved.get("findings", copy.deepcopy(INITIAL_FINDINGS))
                 self.compliance = saved.get("compliance", copy.deepcopy(INITIAL_COMPLIANCE))
@@ -1432,6 +1624,7 @@ class StateManager:
                 self.verified_findings = list(saved.get("verified_findings") or [])
                 self.last_iam_guard = saved.get("last_iam_guard")
                 self.scan_key = saved.get("scan_key")
+                self.coverage = saved.get("coverage")
                 self.last_scan = saved.get("last_scan") or self._derive_last_scan()
                 self.recalculate()
                 return
@@ -1447,10 +1640,11 @@ class StateManager:
         self.verified_findings: List[Dict[str, Any]] = []
         self.last_scan: Optional[Dict[str, Any]] = None
         self.scan_key: Optional[str] = None
+        self.coverage: Optional[Dict[str, Any]] = None
 
     def _derive_last_scan(self) -> Optional[Dict[str, Any]]:
         """Older saved workspaces have no last_scan block; rebuild it from the scan fields."""
-        if getattr(self, "source_mode", "demo_seed") in ("demo_seed", None, ""):
+        if getattr(self, "source_mode", "demo_seed") in ("demo_seed", "none", None, ""):
             return None
         return {
             "scan_id": self.scan_id,
@@ -1485,6 +1679,7 @@ class StateManager:
                             "last_scan": self.last_scan,
                             "last_iam_guard": self.last_iam_guard,
                             "scan_key": self.scan_key,
+                            "coverage": self.coverage,
                         },
                         source_mode=getattr(self, "source_mode", "demo_seed"),
                     )
@@ -1493,12 +1688,13 @@ class StateManager:
 
     # ------------------------------------------------------------------ data source
     def has_live_scan(self) -> bool:
-        return self.last_scan is not None and getattr(self, "source_mode", "demo_seed") != "demo_seed"
+        return self.last_scan is not None and getattr(self, "source_mode", "demo_seed") not in ("demo_seed", "none")
 
     def data_source(self) -> str:
+        """showcase (hosted preview sample data) | live_scan | none (local agent, no scan yet)."""
         if get_runtime_mode() != "local_agent":
             return "showcase"
-        return "live_scan" if self.has_live_scan() else "sample"
+        return "live_scan" if self.has_live_scan() else "none"
 
     def last_scan_info(self) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -1602,21 +1798,52 @@ class StateManager:
                     if (not finding_id or e["finding_id"] == finding_id) and (not kind or e["kind"] == kind)]
             return copy.deepcopy(rows[: max(1, int(limit))])
 
-    def audit_verify(self) -> Dict[str, Any]:
-        if self.store is not None and hasattr(self.store, "verify_audit_chain"):
+    def audit_export_rows(self) -> List[Dict[str, Any]]:
+        """All entries in chain order with the exact payload_json that was hashed."""
+        if self.store is not None and hasattr(self.store, "export_audit"):
             try:
-                return self.store.verify_audit_chain()
+                return self.store.export_audit()
             except Exception:
                 pass
         with self._lock:
-            prev = "0" * 64
-            for e in self._mem_audit:
-                payload_json = json.dumps(e["payload"], sort_keys=True, default=str)
-                if e["prev_hash"] != prev or _audit_chain_hash(prev, e["at"], e["kind"], e["finding_id"], e["actor"],
-                                                               payload_json) != e["hash"]:
-                    return {"ok": False, "entries": len(self._mem_audit), "broken_at": e["seq"]}
-                prev = e["hash"]
-            return {"ok": True, "entries": len(self._mem_audit), "head": prev}
+            return [dict({k: v for k, v in e.items() if k != "payload"},
+                         payload_json=json.dumps(e["payload"], sort_keys=True, default=str))
+                    for e in self._mem_audit]
+
+    def audit_verify(self, *, expect_seq: Optional[int] = None, expect_hash: Optional[str] = None) -> Dict[str, Any]:
+        rows = self.audit_export_rows()
+        prev = "0" * 64
+        for r in rows:
+            if r["prev_hash"] != prev or _audit_chain_hash(prev, r["at"], r["kind"], r["finding_id"], r["actor"],
+                                                           r["payload_json"]) != r["hash"]:
+                return {"ok": False, "entries": len(rows), "broken_at": r["seq"]}
+            prev = r["hash"]
+        out: Dict[str, Any] = {"ok": True, "entries": len(rows), "head": prev,
+                               "head_seq": rows[-1]["seq"] if rows else 0}
+        if expect_seq is not None or expect_hash is not None:
+            match = next((r for r in rows if r["seq"] == expect_seq), None)
+            matches = bool(match is not None and expect_hash and match["hash"] == expect_hash)
+            out["checkpoint"] = {"seq": expect_seq, "hash": expect_hash, "matches": matches,
+                                 "reason": None if match is not None else "no entry with that sequence number"}
+            out["ok"] = out["ok"] and matches
+        return out
+
+    def audit_checkpoint(self) -> Dict[str, Any]:
+        """The current chain head, to be recorded outside this machine (ticket, email, auditor)."""
+        v = self.audit_verify()
+        return {
+            "head_seq": v.get("head_seq", 0),
+            "head_hash": v.get("head"),
+            "entries": v.get("entries", 0),
+            "chain_ok": v.get("ok", False),
+            "taken_at": _now_iso(),
+            "how_to_use": (
+                "Keep head_seq and head_hash somewhere this machine cannot change. Later, "
+                "GET /api/audit-log/verify?seq=<head_seq>&hash=<head_hash> (or run verify_audit_chain.py from an "
+                "audit export) confirms the log still contains that entry unchanged. The hash chain alone only "
+                "shows the log is internally consistent; a recorded checkpoint is what detects a rewrite."
+            ),
+        }
 
     def _queue_upsert(self, finding_id: str, item: Dict[str, Any], route: str) -> None:
         if self.store is not None and hasattr(self.store, "upsert_queue_item"):
@@ -1735,10 +1962,14 @@ class StateManager:
             return None, "This finding has no scanner record in this session: run the scan again, then retry"
         result = remediate_single_finding(raw, graph_ctx=ctx.get("graph_ctx"), entry_ctx=ctx.get("entry_ctx"))
         entry, outcome, rcpt = result["finding"], result["outcome"], result["receipt"]
+        prior_review = None
         with self._lock:
             for i, f in enumerate(self.findings):
                 if f.get("finding_id") == finding_id:
-                    entry.setdefault("remediation_status", f.get("remediation_status"))
+                    # The new draft replaces the reviewed one, so an earlier approval or export does not carry over.
+                    prior_review = f.get("remediation_status") or (
+                        f.get("auto_apply_status") if f.get("auto_apply_status") in ("APPROVED", "APPLIED") else None
+                    )
                     self.findings[i] = entry
                     break
             else:
@@ -1746,6 +1977,11 @@ class StateManager:
             self.receipts = [r for r in self.receipts if r.get("receipt_id") != rcpt["receipt_id"]] + [rcpt]
             self.recalculate()
             self._persist()
+        if prior_review:
+            self._queue_resolve(finding_id, "pending", by="argus-pipeline", resolution="redrafted")
+            self.audit_append("redrafted", {"previous_review": prior_review,
+                                            "note": "A new draft replaced the reviewed one; it needs a new review."},
+                              finding_id=finding_id)
         self.record_remediation({"scan_id": self.scan_id, "remediation_outcomes": [outcome]})
         return {"finding": entry, "outcome": {k: v for k, v in outcome.items() if k != "trust_record"},
                 "trust_record": outcome.get("trust_record"), "receipt": rcpt, "warnings": result["warnings"]}, None
@@ -1753,17 +1989,17 @@ class StateManager:
     def findings_snapshot(self) -> List[Dict[str, Any]]:
         with self._lock:
             self._normalize_findings()
-            return copy.deepcopy(self.findings)
+            return [_with_lifecycle(f) for f in self.findings]
 
     def verified_snapshot(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return copy.deepcopy(self.verified_findings)
+            return [_with_lifecycle(f) for f in self.verified_findings]
 
     def get_finding(self, finding_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             self._normalize_findings()
             found = next((f for f in self.findings if f.get("finding_id") == finding_id), None)
-            return copy.deepcopy(found) if found else None
+            return _with_lifecycle(found) if found else None
 
     def set_remediation_status(
         self, finding_id: str, status: str, detail: Optional[Dict[str, Any]] = None
@@ -1781,7 +2017,28 @@ class StateManager:
             self._persist()
             return copy.deepcopy(target)
 
+    def reset_empty(self) -> None:
+        """Local agent before its first scan: an empty workspace. Sample data never enters it."""
+        with self._lock:
+            self._init_scan_meta()
+            self.remediation_ctx = {}
+            self.trust_records = OrderedDict()
+            self._mem_queue = {}
+            self.findings = []
+            self.compliance = []
+            self.interdiction = copy.deepcopy(EMPTY_INTERDICTION)
+            self.graph = {"nodes": [], "edges": []}
+            self.receipts = []
+            self.scan_id = None
+            self.scanned_time = None
+            self.source_mode = "none"
+            self.tenant = {"status": "NO_SCAN", "region": None}
+
     def reset(self):
+        if get_runtime_mode() == "local_agent":
+            self.reset_empty()
+            self._persist()
+            return
         with self._lock:
             self._init_scan_meta()
             # workspace-scoped Phase 7 state; the audit log itself is append-only and is never reset
@@ -1811,14 +2068,8 @@ class StateManager:
                 "ollama_endpoint": "http://localhost:11434",
                 "ollamaEndpoint": "http://localhost:11434",
                 "status": "ACTIVE",
-                "nodes_discovered": 48,
-                "nodesDiscovered": 48,
-                "edges_discovered": 112,
-                "edgesDiscovered": 112,
-                "rules_evaluated": 12,
-                "rulesEvaluated": 12,
-                "dpdp_score": 98,
-                "dpdpScore": 98,
+                "sample": True,
+                **self._workspace_counts(),
                 "connected_at": "2026-11-21T10:00:00Z",
                 "connectedAt": "2026-11-21T10:00:00Z"
             }
@@ -1846,7 +2097,9 @@ class StateManager:
                 if isinstance(f, dict):
                     f.setdefault("remediation_status", None)
             new_scan_id = payload.get("scan_id", f"scan-local-{int(time.time())}")
-            stats: Dict[str, Any] = {"carried_over": 0, "newly_verified": 0}
+            new_coverage = payload.get("coverage") if isinstance(payload.get("coverage"), dict) else None
+            stats: Dict[str, Any] = {"carried_over": 0, "newly_verified": 0, "not_rechecked": 0}
+            carried_forward: List[Dict[str, Any]] = []
             if carry_over and self.has_live_scan():
                 self._normalize_findings()
                 merged = carry_over_findings(
@@ -1855,13 +2108,37 @@ class StateManager:
                     new_findings,
                     scan_id=new_scan_id,
                     verified_at=_now_iso(),
+                    coverage=new_coverage,
+                    prev_coverage=self.coverage,
+                    prev_compliance=self.compliance,
+                    prev_scan_id=self.scan_id,
                 )
                 self.verified_findings = merged["verified"]
-                stats = {"carried_over": merged["carried_over"], "newly_verified": merged["newly_verified"]}
+                carried_forward = merged["not_rechecked_findings"]
+                stats = {
+                    "carried_over": merged["carried_over"],
+                    "newly_verified": merged["newly_verified"],
+                    "not_rechecked": merged["not_rechecked"],
+                }
             else:
                 self.verified_findings = []
+            prev_compliance = self.compliance
             self.findings = new_findings
+            self.coverage = new_coverage
             self.compliance = copy.deepcopy(payload.get("compliance", []))
+            for cf in carried_forward:  # findings the re-scan could not check still count against their rule
+                rid = cf.get("compliance_rule_id")
+                rule = next((r for r in self.compliance if r.get("rule_id") == rid), None)
+                if rule is None and rid:
+                    # The re-scan reported no row for this rule; keep the previous definition so the
+                    # unchecked finding is still counted instead of silently dropping out of the score.
+                    prev_rule = next((r for r in prev_compliance or [] if r.get("rule_id") == rid), None)
+                    if prev_rule is not None:
+                        rule = copy.deepcopy(prev_rule)
+                        rule["finding_ids"] = []
+                        self.compliance.append(rule)
+                if rule is not None and cf["finding_id"] not in (rule.get("finding_ids") or []):
+                    rule.setdefault("finding_ids", []).append(cf["finding_id"])
             self.interdiction = copy.deepcopy(payload.get("interdiction", INITIAL_INTERDICTION))
             self.graph = copy.deepcopy(payload.get("graph", {"nodes": [], "edges": []}))
             self.receipts = copy.deepcopy(payload.get("receipts", []))
@@ -1945,102 +2222,117 @@ class StateManager:
                     pass
             return stats
 
-    def connect_tenant(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        with self._lock:
-            t_id = f"tnt_in_{int(time.time()) % 10000:04d}"
-            org_name = data.get("orgName") or data.get("org_name", "Enterprise Tenant")
-            aws_acc = data.get("awsAccountId") or data.get("aws_account_id", "987654321098")
-            reg = data.get("region", "ap-south-1")
-            iam_arn = data.get("iamRoleArn") or data.get("iam_role_arn", "arn:aws:iam::987654321098:role/argus-audit-role")
-            ext_id = data.get("externalId") or data.get("external_id", "argus-tnt-9021-mumbai")
-            ollama_ep = data.get("ollamaEndpoint") or data.get("ollama_endpoint", "http://localhost:11434")
-            conn_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    def _workspace_counts(self) -> Dict[str, Any]:
+        """Node, edge and rule counts of the workspace as it is now (no fixed figures)."""
+        graph = getattr(self, "graph", None) or {}
+        nodes = len(graph.get("nodes", []) or [])
+        edges = len(graph.get("edges", []) or [])
+        rules = len(getattr(self, "compliance", None) or [])
+        scored = [
+            r.get("score_pct") for r in (getattr(self, "compliance", None) or [])
+            if not r.get("is_visibility_flag") and isinstance(r.get("score_pct"), (int, float))
+        ]
+        score = int(round(sum(scored) / len(scored))) if scored else None
+        return {
+            "nodes_discovered": nodes, "nodesDiscovered": nodes,
+            "edges_discovered": edges, "edgesDiscovered": edges,
+            "rules_evaluated": rules, "rulesEvaluated": rules,
+            "dpdp_score": score, "dpdpScore": score,
+        }
 
-            self.tenant = {
-                "tenant_id": t_id,
-                "tenantId": t_id,
-                "org_name": org_name,
-                "orgName": org_name,
-                "aws_account_id": aws_acc,
-                "awsAccountId": aws_acc,
-                "region": reg,
-                "iam_role_arn": iam_arn,
-                "iamRoleArn": iam_arn,
-                "external_id": ext_id,
-                "externalId": ext_id,
-                "ollama_endpoint": ollama_ep,
-                "ollamaEndpoint": ollama_ep,
-                "status": "ACTIVE",
-                "nodes_discovered": 48,
-                "nodesDiscovered": 48,
-                "edges_discovered": 112,
-                "edgesDiscovered": 112,
-                "rules_evaluated": 12,
-                "rulesEvaluated": 12,
-                "dpdp_score": 54,
-                "dpdpScore": 54,
-                "connected_at": conn_time,
-                "connectedAt": conn_time
-            }
-            return self.tenant
+    def connect_tenant(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Showcase only: a relabelled copy of the fictional sample tenant for the caller. It connects to nothing.
+
+        The hosted preview is shared by every visitor, so nothing a visitor types is stored: shared state is
+        left as it is (otherwise one visitor's account ID or role ARN would be shown to everyone else).
+        """
+
+        def clip(value: Any, limit: int) -> str:
+            return str(value or "").strip()[:limit]
+
+        with self._lock:
+            tenant = copy.deepcopy(self.tenant)
+            counts = self._workspace_counts()
+        org_name = clip(data.get("orgName") or data.get("org_name"), 80) or "Sample organisation"
+        reg = clip(data.get("region"), 32) or "ap-south-1"
+        aws_acc = clip(data.get("awsAccountId") or data.get("aws_account_id"), 12)
+        conn_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        tenant.update({
+            "org_name": org_name,
+            "orgName": org_name,
+            "aws_account_id": aws_acc,
+            "awsAccountId": aws_acc,
+            "region": reg,
+            "status": "ACTIVE",
+            "sample": True,
+            **counts,
+            "connected_at": conn_time,
+            "connectedAt": conn_time,
+        })
+        return tenant
 
     def recalculate(self):
+        """Score every rule from what the latest scan reports.
+
+        A finding the scan still reports is open, whatever its review state: approving it, exporting a
+        patch or opening a pull request does not change the score. The score is the share of checked
+        resources with no open finding for the rule (`checked_count` comes from the scan). Only a
+        re-scan that no longer reports a finding (with coverage) raises it.
+        """
         with self._lock:
             self._normalize_findings()
-            # Update compliance failing counts based on current findings status
+            by_id = {f.get("finding_id"): f for f in self.findings if isinstance(f, dict)}
+            scores: List[int] = []
             for rule in self.compliance:
                 if rule.get("is_visibility_flag"):
                     continue
-                f_ids = rule.get("finding_ids", [])
-                active = [
-                    f for f in self.findings
-                    if f["finding_id"] in f_ids and f.get("auto_apply_status") not in ("APPROVED", "APPLIED")
-                ]
-                rule["failing_count"] = len(active)
-                rule["violations_count"] = len(active)
-                # Recompute score percentage
-                total_rule_findings = len(f_ids) or 1
-                resolved = total_rule_findings - len(active)
-                rule["score_pct"] = min(100, int((resolved / total_rule_findings) * 100))
-                if rule["failing_count"] == 0:
+                f_ids = rule.get("finding_ids", []) or []
+                open_findings = [by_id[i] for i in f_ids if i in by_id and by_id[i].get("remediation_status") != "VERIFIED"]
+                failing_resources = {_resource_key(f) for f in open_findings}
+                rule["failing_count"] = len(open_findings)
+                rule["violations_count"] = len(open_findings)
+                rule["open_count"] = len(open_findings)
+                rule["failing_resources"] = len(failing_resources)
+                rule["not_rechecked_count"] = sum(1 for f in open_findings if f.get("coverage_state") == "not_rechecked")
+                rule["approved_open_count"] = sum(
+                    1 for f in open_findings if f.get("auto_apply_status") in ("APPROVED", "APPLIED")
+                )
+                rule["verified_count"] = sum(
+                    1 for v in self.verified_findings if v.get("compliance_rule_id") == rule.get("rule_id")
+                )
+                checked = rule.get("checked_count")
+                if isinstance(checked, int) and checked > 0:
+                    checked = max(checked, len(failing_resources))
+                    rule["score_pct"] = int(round(100 * (checked - len(failing_resources)) / checked))
+                    rule["score_basis"] = f"{checked - len(failing_resources)} of {checked} checked resources pass"
+                else:
+                    rule["score_pct"] = 100 if not open_findings else 0
+                    rule["score_basis"] = "no resources were checked for this rule" if not open_findings else "open findings"
+                scores.append(rule["score_pct"])
+                if not open_findings:
                     rule["status"] = "PASS"
-                elif rule["failing_count"] == 1:
+                elif len(open_findings) == 1:
                     rule["status"] = "WARNING"
                 else:
                     rule["status"] = "FAIL"
+            if isinstance(getattr(self, "tenant", None), dict):
+                overall = int(round(sum(scores) / len(scores))) if scores else None
+                self.tenant["dpdp_score"] = overall
+                self.tenant["dpdpScore"] = overall
 
     def approve_finding(self, finding_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             target = None
             for f in self.findings:
                 if f["finding_id"] == finding_id:
-                    # Approval records a human decision; ARGUS never deploys the change itself.
+                    # Approval records a human decision. ARGUS never deploys the change itself, so the
+                    # finding stays open until a re-scan confirms the fix.
                     f["auto_apply_status"] = "APPROVED"
                     f["status"] = "APPROVED"
+                    f["approved_at"] = _now_iso()
                     target = f
                     break
             if target:
-                # Add a cryptographic privacy receipt if missing
-                rcpt_id = f"rcpt-{finding_id}"
-                if not any(r["finding_id"] == finding_id for r in self.receipts):
-                    new_rcpt = {
-                        "receipt_id": rcpt_id,
-                        "finding_id": finding_id,
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-                        "rule_id": target.get("rule_id", "dpdp.remediation"),
-                        "projected_fields": {
-                            "resource_ref": target.get("resource_id", "RESOURCE_1"),
-                            "status": "APPROVED_BY_REVIEWER"
-                        },
-                        "tokens": {
-                            "ACTION": "Remediation verified by OPA Rego gate",
-                            "ENVIRONMENT": "ap-south-1 (Mumbai)"
-                        },
-                        "scrub_result": {"presidio_hits": 0, "secret_scan_hits": 0},
-                        "tier_used": target.get("tier_used", "T1"),
-                        "leaked_to_network": False
-                    }
-                    self.receipts.append(new_rcpt)
                 self.recalculate()
                 self._persist()
         if target:
@@ -2099,14 +2391,18 @@ class StateManager:
                 except Exception:
                     m2_certified = False
 
+            if not self.has_live_scan() and get_runtime_mode() == "local_agent":
+                headline = "No scan yet."
+                subline = "Scan a Terraform folder, a Git repository, a plan file or an AWS account to see your attack paths and fixes."
+            region = self.tenant.get("region")
             return {
                 "scan_id": self.scan_id,
-                "region": self.tenant.get("region", "ap-south-1") + " (Mumbai, India)" if self.tenant.get("region", "ap-south-1") == "ap-south-1" else self.tenant.get("region", "ap-south-1"),
+                "region": (f"{region} (Mumbai, India)" if region == "ap-south-1" else region),
                 "scanned_time": self.scanned_time,
                 "is_on_device": True,
                 "runtime_mode": get_runtime_mode(),
                 "source_mode": getattr(self, "source_mode", "demo_seed"),
-                "user_name": self.tenant.get("org_name") or "Prabhav (SwasthyaPay Lead)",
+                "user_name": self.tenant.get("org_name") or "Your workspace",
                 "certified": m2_certified,
                 "headline": headline,
                 "subline": subline,
@@ -2124,6 +2420,7 @@ class StateManager:
                 "last_scan": self.last_scan_info(),
                 "verified_count": len(self.verified_findings),
                 "warnings": list(self.scan_warnings),
+                "coverage_summary": _coverage_summary(self.coverage) if _coverage_summary else None,
             }
 
 
@@ -2305,6 +2602,15 @@ class ScanJobRegistry:
 
 
 SCAN_JOBS = ScanJobRegistry()
+
+
+def _loopback_endpoint(raw: Any) -> str:
+    """Ollama endpoints must be on this machine: the agent does not send requests elsewhere for a web page."""
+    endpoint = str(raw or "http://127.0.0.1:11434").strip()
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in _LOOPBACK_HOSTNAMES:
+        raise ValueError("The Ollama endpoint must be on this machine, e.g. http://127.0.0.1:11434")
+    return endpoint
 
 
 def _as_bool(value: Any) -> bool:
@@ -2672,7 +2978,14 @@ def _execute_scan(
         default_org = None
 
     key = _scan_key(kind, params)
-    carry = rescan or (STATE.has_live_scan() and STATE.scan_key == key)
+    # Decisions and verifications carry over only when the scan reads the same source again. A request
+    # flagged as a re-scan that points somewhere else is treated as a new scan.
+    carry = STATE.has_live_scan() and STATE.scan_key == key
+    if rescan and not carry:
+        pipeline_res["warnings"].append(
+            "This re-scan read a different source than the previous scan, so earlier decisions were not carried "
+            "over and no fix was marked as verified."
+        )
     stats = STATE.apply_scan_payload(
         pipeline_res,
         org_name=params.get("orgName") or default_org,
@@ -2710,7 +3023,9 @@ def _execute_scan(
         "rescan_of": rescan_of,
         "carried_over": stats.get("carried_over", 0),
         "newly_verified": stats.get("newly_verified", 0),
+        "not_rechecked": stats.get("not_rechecked", 0),
         "verified_count": stats.get("verified_count", 0),
+        "coverage_summary": _coverage_summary(pipeline_res.get("coverage")) if _coverage_summary else None,
     }
     summary.update(extra_summary)
     return summary
@@ -2877,7 +3192,16 @@ def get_inventory_payload() -> Dict[str, Any]:
         for bucket, field in (("by_type", "type"), ("by_account", "account_id"), ("by_region", "region"), ("by_source", "source")):
             k = str(r.get(field) or "unknown")
             summary[bucket][k] = summary[bucket].get(k, 0) + 1
-    return {"rows": rows, "summary": summary, "last_scan": STATE.last_scan_info(), "warnings": warnings}
+    with STATE._lock:
+        coverage = copy.deepcopy(STATE.coverage) if has_scan else None
+    return {
+        "rows": rows,
+        "summary": summary,
+        "last_scan": STATE.last_scan_info(),
+        "warnings": warnings,
+        "coverage": coverage,
+        "coverage_summary": _coverage_summary(coverage) if _coverage_summary else None,
+    }
 
 
 _DOCTOR_MIN_FREE_GB_ERROR = 1.0
@@ -2948,6 +3272,14 @@ def get_doctor_payload() -> Dict[str, Any]:
     model_ready = bool(ollama.get("argus_sft_ready") or ollama.get("argus_rft_ready"))
     if ollama.get("running") and model_ready:
         add("ollama", "Local model (Ollama)", "ok", f"Ollama {ollama.get('version') or ''} is running with an ARGUS model.".replace("  ", " "))
+    elif ollama.get("running") and ollama.get("base_model_ready"):
+        add(
+            "ollama",
+            "Local model (Ollama)",
+            "ok",
+            f"Ollama {ollama.get('version') or ''} is running with the base model {ollama.get('base_model')} "
+            "(not fine-tuned). Tier 1 drafts fixes with it; every draft must pass the OPA gate and a human approval.".replace("  ", " "),
+        )
     elif ollama.get("running"):
         add(
             "ollama",
@@ -3013,7 +3345,7 @@ def get_doctor_payload() -> Dict[str, Any]:
             "source",
             "Source connected",
             "warn",
-            "No scan yet. The dashboard is showing sample data until you scan Terraform, a plan file, a repository or an AWS account.",
+            "No scan yet. Scan Terraform, a plan file, a repository or an AWS account; pages stay empty until then.",
             {"kind": "scan", "label": "Run a scan"},
         )
 
@@ -3112,10 +3444,12 @@ def get_scanner_role_payload() -> Dict[str, Any]:
         except Exception:
             role_path, stackset_path = role_src, stackset_src
 
+    # Trust is scoped to a role (pattern) in the trusted account; the account root alone is not accepted.
     deploy_command = (
         f'aws cloudformation deploy --template-file "{role_path}" --stack-name ArgusScanner '
         f"--capabilities CAPABILITY_NAMED_IAM "
-        f"--parameter-overrides ExternalId={external_id} TrustedAccountId=<your-account-id>"
+        f"--parameter-overrides ExternalId={external_id} TrustedAccountId=<your-account-id> "
+        f"TrustedPrincipalArnPattern=<role-arn-or-pattern-that-runs-argus>"
     )
     stackset_command = (
         f'aws cloudformation create-stack-set --stack-set-name ArgusScanner '
@@ -3123,12 +3457,15 @@ def get_scanner_role_payload() -> Dict[str, Any]:
         f"--permission-model SERVICE_MANAGED --auto-deployment Enabled=true,RetainStacksOnAccountRemoval=false "
         f"--capabilities CAPABILITY_NAMED_IAM "
         f"--parameters ParameterKey=ExternalId,ParameterValue={external_id} "
-        f"ParameterKey=TrustedAccountId,ParameterValue=<central-account-id>\n"
+        f"ParameterKey=TrustedAccountId,ParameterValue=<central-account-id> "
+        f"ParameterKey=TrustedPrincipalArnPattern,ParameterValue=<role-arn-or-pattern-that-runs-argus>\n"
         f"aws cloudformation create-stack-instances --stack-set-name ArgusScanner "
         f"--deployment-targets OrganizationalUnitIds=<ou-id> --regions ap-south-1"
     )
+    policy_src = src_dir / "argus-scanner-policy.json"
     return {
         "external_id": external_id,
+        "policy_json": policy_src.read_text(encoding="utf-8") if policy_src.is_file() else None,
         "template_yaml": template_yaml,
         "deploy_command": deploy_command,
         "stackset_command": stackset_command,
@@ -3144,7 +3481,11 @@ def get_scanner_role_payload() -> Dict[str, Any]:
 # -----------------------------------------------------------------------------
 
 def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
-    """Runs the live 6-stage ARGUS remediation pipeline on a chosen scenario."""
+    """Runs one fictional sample scenario through the six pipeline stages (showcase only).
+
+    Each stage reports what actually ran on this server: a stage whose component is
+    missing says NOT_RUN instead of claiming success.
+    """
     if scenario_key not in DEMO_SCENARIOS:
         scenario_key = "encryption"
     sc = DEMO_SCENARIOS.get(scenario_key) or BUILTIN_SCENARIOS.get("encryption") or {}
@@ -3157,10 +3498,10 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
     raw_record = copy.deepcopy(sc["raw"])
     steps_log.append({
         "stage": 1,
-        "name": "Cloud IaC Ingestion",
+        "name": "Sample finding loaded",
         "status": "SUCCESS",
         "latency_ms": round((time.time() - t0) * 1000, 2),
-        "details": f"Ingested raw Terraform finding {raw_record.get('finding_id')} for {raw_record.get('resource_type')}"
+        "details": f"Loaded fictional sample finding {raw_record.get('finding_id')} ({raw_record.get('resource_type')})."
     })
 
     # 2. Privacy Airlock
@@ -3171,49 +3512,59 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
         "resource_ref": "RESOURCE_1",
         "fields": raw_record.get("attributes", {})
     }
-    bytes_leaked = 0
     receipt_data = {
         "receipt_id": f"rcpt-live-{int(time.time())}",
         "finding_id": raw_record.get("finding_id"),
         "rule_id": sc["rule_id"],
-        "tier_used": "T1 (Local Ollama argus-m1-sft)",
+        "tier_used": "T0 (deterministic template)",
         "leaked_to_network": False
     }
 
+    airlock_ran = False
+    airlock_error = None
     if AIRLOCK_AVAILABLE:
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 vault = TokenVault(db_path=Path(tmp) / "live.db", key=Fernet.generate_key())
                 san_out, rcpt = run_airlock(sc["raw"], sc["rule_id"], vault=vault)
                 sanitized_record = san_out
-                bytes_leaked = rcpt.get("bytes_leaked", 0)
                 receipt_data["receipt_id"] = rcpt.get("receipt_id", receipt_data["receipt_id"])
+                airlock_ran = True
         except Exception as e:
-            steps_log.append({"stage": 2, "name": "Airlock Fallback", "status": "WARN", "details": str(e)})
+            airlock_error = str(e)
 
+    if airlock_ran:
+        airlock_detail = (
+            f"Projected the rule's attributes and replaced identifiers with tokens "
+            f"({sanitized_record.get('resource_ref')}); receipt {receipt_data['receipt_id']}."
+        )
+    elif airlock_error:
+        airlock_detail = f"The airlock failed on this sample ({airlock_error}); the record was not tokenised."
+    else:
+        airlock_detail = "The airlock is not installed on this server, so the sample record was not tokenised."
     steps_log.append({
         "stage": 2,
-        "name": "Zero-Egress Privacy Airlock",
-        "status": "SUCCESS",
+        "name": "Privacy airlock",
+        "status": "SUCCESS" if airlock_ran else "NOT_RUN",
         "latency_ms": round((time.time() - t0) * 1000, 2),
-        "details": f"Virtual tokenization complete: {sanitized_record.get('resource_ref')}. Cryptographic receipt generated, {bytes_leaked} bytes leaked."
+        "details": airlock_detail,
     })
 
     # 3. Personalized PageRank
     t0 = time.time()
     steps_log.append({
         "stage": 3,
-        "name": "Attack Graph Blast Radius (PageRank)",
+        "name": "Attack path (precomputed for the sample)",
         "status": "SUCCESS",
         "latency_ms": round((time.time() - t0) * 1000, 2),
-        "details": f"Blast radius {sc['blast_radius']:.3f} / 1.000 along path: {sc['exploit_path']}"
+        "details": f"Sample blast radius {sc['blast_radius']:.3f} along: {sc['exploit_path']}"
     })
 
     # 4. Local Model Synthesis (Ollama argus-m1-sft)
     t0 = time.time()
     generated_patch = None
-    model_name = "argus-m1-sft"
-    model_source = "Ollama Local (Q4_K_M GGUF)"
+    model_name = "template"
+    model_note = "" if MODEL_AVAILABLE else " No local model is available on this server."
 
     if MODEL_AVAILABLE and generate:
         try:
@@ -3227,8 +3578,9 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
             patches = generate(finding_input, n=1, model="argus-m1-sft")
             if patches:
                 generated_patch = patches[0]
+                model_name = "argus-m1-sft"
         except Exception as e:
-            model_source = f"Template fallback: {e}"
+            model_note = f" The local model failed ({e}), so a template was used."
 
     if not generated_patch:
         # High-fidelity deterministic patch matching scenario requirements
@@ -3255,19 +3607,21 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
             "rationale_ref": sc["rule_id"]
         }
 
+    drafted_by = "the local model (argus-m1-sft)" if model_name == "argus-m1-sft" else "a deterministic template"
+    receipt_data["tier_used"] = "T1 (local model argus-m1-sft)" if model_name == "argus-m1-sft" else "T0 (deterministic template)"
     steps_log.append({
         "stage": 4,
-        "name": f"Local Model Synthesis ({model_name})",
+        "name": "Fix drafting",
         "status": "SUCCESS",
         "latency_ms": round((time.time() - t0) * 1000, 2),
-        "details": f"Synthesized Patch-IR via {model_source} with 100% schema conformance.",
+        "details": f"Drafted Patch-IR with {drafted_by}.{model_note}",
         "patch_ir": generated_patch
     })
 
     # 5. OPA Rego Verification Gate
     t0 = time.time()
-    gate_outcome = "PASSED"
-    gate_detail = "All OPA Rego policies validated. Zero unauthorized deletions."
+    gate_outcome = "NOT_RUN"
+    gate_detail = "The OPA gate is not installed on this server, so the draft was not checked."
 
     if GATE_AVAILABLE and gate_many and generated_patch:
         try:
@@ -3286,16 +3640,17 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
                     gate_detail = f"Gate rejected patch: {v.reasons}"
                 elif v.outcome == "escalated":
                     gate_outcome = "ESCALATED"
-                    gate_detail = "Gate routed to Tier 3 human architect review queue (intent check preserved)."
+                    gate_detail = "The gate sent this draft to expert review."
                 else:
                     gate_outcome = "PASSED"
-                    gate_detail = f"All OPA Rego policies validated. Zero unauthorized deletions (outcome: {v.outcome})."
+                    gate_detail = f"The draft passed the OPA policy checks (outcome: {v.outcome})."
         except Exception as e:
-            gate_detail = f"Verification gate stub verified ({e})"
+            gate_outcome = "NOT_RUN"
+            gate_detail = f"The OPA gate could not run ({e}); the draft was not checked."
 
     steps_log.append({
         "stage": 5,
-        "name": "Automated Verification Gate (OPA Rego)",
+        "name": "Verification gate (OPA)",
         "status": gate_outcome,
         "latency_ms": round((time.time() - t0) * 1000, 2),
         "details": gate_detail
@@ -3305,10 +3660,10 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
     t0 = time.time()
     steps_log.append({
         "stage": 6,
-        "name": "Autonomous Terraform Diff Emitted",
+        "name": "Terraform change for review",
         "status": "SUCCESS",
         "latency_ms": round((time.time() - t0) * 1000, 2),
-        "details": "Remediation patch ready for atomic commit with zero manual editing.",
+        "details": "Illustrative Terraform diff for this sample. Nothing is applied; a person reviews and approves every change.",
         "hcl_diff": {
             "before": sc.get("hcl_before", ""),
             "after": sc.get("hcl_after", "")
@@ -3336,7 +3691,8 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
             "presidio_hits": 1 if "user_data" in raw_attrs else 0,
             "secret_scan_hits": 1 if has_secret_tag else 0
         },
-        "tier_used": "T3 (Security Architect Review Queue)" if gate_outcome == "ESCALATED" else receipt_data["tier_used"],
+        "tier_used": "T3 (expert review)" if gate_outcome == "ESCALATED" else receipt_data["tier_used"],
+        "airlock_ran": airlock_ran,
         "leaked_to_network": False
     }
     STATE.receipts = [r for r in STATE.receipts if r["finding_id"] != full_receipt["finding_id"]]
@@ -3364,10 +3720,15 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
     f_conf = "n/a"
     f_m2_conf = None
     f_certified = False
+    gate_phrase = {
+        "PASSED": "passed the OPA gate",
+        "REJECTED": "was rejected by the OPA gate",
+        "NOT_RUN": "was not checked (OPA gate unavailable)",
+    }.get(gate_outcome, "was sent to expert review")
     f_reason = (
         "Wildcard policy requires human security architect review."
         if is_escalated
-        else f"Synthesized via {model_name} and verified by OPA Rego gate ({total_latency_ms}ms). {autonomy_note}"
+        else f"Drafted by {drafted_by}; the draft {gate_phrase}. {autonomy_note}"
     )
 
     live_finding = {
@@ -3388,9 +3749,9 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
         "certified": f_certified,
         "reason": f_reason,
         "escalated": is_escalated,
-        "tier_used": "T3" if is_escalated else "T1",
+        "tier_used": "T3" if is_escalated else ("T1" if model_name == "argus-m1-sft" else "T0"),
         "generator_model": "human" if is_escalated else model_name,
-        "latency_ms": steps_log[3]["latency_ms"],
+        "latency_ms": next((st["latency_ms"] for st in steps_log if st["stage"] == 4), 0),
         "cost": 2 if is_escalated else 1,
         "patch_ir": generated_patch,
         "diff": {
@@ -3410,6 +3771,9 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
         "scenario": scenario_key,
         "title": sc["title"],
         "rule_id": sc["rule_id"],
+        "sample": True,
+        "gate_status": gate_outcome,
+        "generator": model_name,
         "total_latency_ms": total_latency_ms,
         "stages": steps_log,
         "patch_ir": generated_patch,
@@ -3510,14 +3874,14 @@ def get_docs_payload() -> Dict[str, Any]:
             {
                 "layer": "1. Public Cloud Showcase Portal",
                 "host": "AWS EC2 t3.micro (ap-south-1 Mumbai, 13.201.224.53)",
-                "role": "Interactive Judge Sandbox, Live 6-Stage Visualizer, Empirical Benchmarks, Documentation, and Desktop Releases Hub.",
+                "role": "Fictional sample workspace (SwasthyaPay), sample pipeline run, research results, documentation and desktop downloads.",
                 "data_boundary": "Zero customer secrets. Static React SPA + synthetic SwasthyaPay demo.",
             },
             {
                 "layer": "2. Local Windows / VPC Execution Engine",
                 "host": "127.0.0.1:8742 (Customer Laptop or Private Subnet)",
                 "role": "Real Terraform & AWS boto3 scanners (iam_guard checked), NetworkX + MILP, Fernet Vault Airlock, Ollama argus-m1-sft, bundled opa.exe, .patch exporter.",
-                "data_boundary": "100% on-device loopback. Zero network egress to EC2 showcase.",
+                "data_boundary": "Scan results stay on the machine running the agent. The agent calls AWS read-only APIs and git hosts you choose; it sends nothing to the showcase or to any ARGUS-operated service.",
             },
             {
                 "layer": "3. Hybrid Browser Bridge",
@@ -3653,6 +4017,8 @@ def redact_local_status_payload(full: Dict[str, Any]) -> Dict[str, Any]:
             "models": [],
             "argus_sft_ready": bool(ollama.get("argus_sft_ready")),
             "argus_rft_ready": bool(ollama.get("argus_rft_ready")),
+            "base_model": ollama.get("base_model"),
+            "base_model_ready": bool(ollama.get("base_model_ready")),
             "ollama_installed": ollama.get("ollama_installed"),
         },
         "m2_status": full.get("m2_status"),
@@ -3663,32 +4029,24 @@ def redact_local_status_payload(full: Dict[str, Any]) -> Dict[str, Any]:
 
 def get_architecture_payload() -> Dict[str, Any]:
     return {
-        "title": "ARGUS Architecture & Hybrid Zero-Egress Deployment Guide",
+        "title": "ARGUS architecture and deployment",
         "runtime_mode": get_runtime_mode(),
         "case_study": {
-            "startup_name": "SwasthyaPay Technologies Pvt Ltd",
-            "industry": "FinTech / HealthTech Infrastructure (Series A)",
-            "headquarters": "Bengaluru & Mumbai, India",
+            "fictional": True,
+            "startup_name": "SwasthyaPay Technologies Pvt Ltd (fictional sample)",
+            "industry": "Health-payments startup (invented for the sample workspace)",
+            "headquarters": "Fictional",
             "cloud_region": "AWS ap-south-1 (Mumbai)",
             "problem_statement": (
-                "Fast-growing Indian startup handling 4.2M citizen health records and Aadhaar KYC documents. "
-                "Non-compliant with India DPDP Act 2023 Rules 6, 7, 8, and 15, facing potential statutory penalties "
-                "up to ₹250 Crores ($30M). Unable to afford enterprise MSSPs or send proprietary customer data "
-                "to external public AI models (OpenAI/Anthropic) due to strict Section 8 non-egress regulations."
+                "An invented startup used to populate the showcase. Its Terraform contains common "
+                "misconfigurations: public or unencrypted S3 buckets, missing logging, open security groups and "
+                "a wildcard IAM policy. None of its data is real and no outcome figures are reported for it."
             ),
             "before_argus": {
-                "active_violations": 12,
-                "dpdp_readiness_score": "54% (Failing)",
-                "attack_path_likelihood": "90.6%",
-                "mean_time_to_remediate": "14 business days",
-                "cloud_data_egress_risk": "Severe (Secrets in plain text)"
+                "note": "The sample's findings, compliance checks and attack paths are shown on the Overview, Map and Compliance pages."
             },
             "after_argus": {
-                "active_violations": "0 Critical (100% compliant)",
-                "dpdp_readiness_score": "98% (Certified)",
-                "attack_path_likelihood": "31.0% (Eliminated primary paths with budget K=3)",
-                "mean_time_to_remediate": "< 2.5 seconds autonomous synthesis",
-                "cloud_data_egress_risk": "0.00 bytes leaked (HMAC-SHA256 Airlock Proof)"
+                "note": "Not measured. ARGUS has no customer deployments to report outcomes from."
             }
         },
         "hybrid_topology": {
@@ -3698,11 +4056,11 @@ def get_architecture_payload() -> Dict[str, Any]:
                 "instance": "EC2 t3.micro (ap-south-1 Mumbai, 1 GB RAM)",
                 "stores_customer_secrets": False,
                 "capabilities": [
-                    "Pre-seeded SwasthyaPay Judge Sandbox",
-                    "Animated 6-stage demo.py Pipeline Visualizer",
-                    "Phase 5 + Phase 6 CrossFit OOF Empirical Results (/results)",
-                    "DPDP Act 2023 & Hybrid Docs (/docs)",
-                    "Desktop Releases & Local Bridge Probe (/downloads)"
+                    "Fictional sample workspace (SwasthyaPay)",
+                    "Sample pipeline run (6 stages)",
+                    "Research results (/results)",
+                    "Documentation (/docs)",
+                    "Desktop downloads and local-agent probe (/downloads)"
                 ]
             },
             "local_engine": {
@@ -3728,11 +4086,11 @@ def get_architecture_payload() -> Dict[str, Any]:
                 "layer": 1,
                 "name": "Cloud IaC & Topology Ingestion",
                 "components": ["AWS Read-Only boto3 (iam_guard)", "Terraform HCL Parser", "In-Memory Cartography Session"],
-                "purpose": "Constructs the full cloud identity, permission, and asset graph locally without requiring Docker or external uploads."
+                "purpose": "Builds the identity, permission and resource graph on the agent's machine from Terraform and read-only AWS calls."
             },
             {
                 "layer": 2,
-                "name": "Zero-Egress Privacy Airlock",
+                "name": "Privacy Airlock",
                 "components": ["Fernet Encrypted TokenVault", "Presidio & Secret Scrubbers", "SHA-256 Leak-Check Receipts"],
                 "purpose": "Projects only Rego-declared attributes and tokenizes account numbers, ARNs, and credentials before synthesis."
             },
@@ -3740,42 +4098,42 @@ def get_architecture_payload() -> Dict[str, Any]:
                 "layer": 3,
                 "name": "Risk & Interdiction Engine",
                 "components": ["Personalized PageRank (PPR)", "SciPy / PuLP MILP Solver", "Independent Dijkstra Verifier"],
-                "purpose": "Selects the minimal set of security interventions (K budget) to sever attacker entry paths to Crown Jewels."
+                "purpose": "Chooses up to K changes that most reduce modeled exposure from entry points to sensitive resources."
             },
             {
                 "layer": 4,
                 "name": "On-Device Model Synthesis (M1)",
-                "components": ["Tier 0 Deterministic Templates (0.4ms)", "Ollama Local Inference (127.0.0.1:11434)", "argus-m1-sft (Qwen3.5-4B Q4_K_M)"],
-                "purpose": "Generates schema-constrained Patch-IR JSON on-device with zero outbound requests."
+                "components": ["Tier 0 deterministic templates", "Ollama on 127.0.0.1:11434 (optional)", "argus-m1-sft (Qwen3.5-4B Q4_K_M)"],
+                "purpose": "Drafts Patch-IR JSON on the same machine. Templates cover common rules; the local model is used when installed."
             },
             {
                 "layer": 5,
                 "name": "Automated Verification Gate",
                 "components": ["Open Policy Agent (opa.exe Rego)", "Intent & No-New-Principal Checks", "M2 LTT Decision Guardrail"],
-                "purpose": "Prevents hallucination or unsafe deletions; holds autonomy OFF until conformal tau_star.json is certified."
+                "purpose": "Rejects drafts that break policy, delete resources or add principals. Every fix still needs human approval."
             },
             {
                 "layer": 6,
                 "name": "Terraform Diff & Audit Exporter",
                 "components": ["Unified .patch HCL Writer", "DPDP Compliance Scorecard", "Auditor ZIP Evidence Bundle"],
-                "purpose": "Emits clean, reviewable Terraform diffs and tamper-evident compliance receipts."
+                "purpose": "Exports reviewable Terraform patches, technical compliance evidence and an audit bundle."
             }
         ],
         "deployment_options": [
             {
-                "type": "Hybrid Mode: AWS Free Tier Portal + Local Desktop Agent (Recommended)",
-                "cost": "₹0 / month (AWS Free Tier + Local PC)",
-                "description": "Public showcase runs on EC2 t3.micro (zero customer data) while scanning, graph solving, and Ollama M1 run strictly on 127.0.0.1:8742."
+                "type": "Local agent on your workstation (available)",
+                "cost": "Your own machine",
+                "description": "Scanning, planning, fix drafting and the OPA gate run on 127.0.0.1:8742. The public showcase holds only the fictional sample."
             },
             {
-                "type": "Air-Gapped In-VPC Private Subnet",
-                "cost": "Standard AWS EC2 compute",
-                "description": "Enterprise and regulated healthtech topology with zero outbound NAT Gateway egress for maximum DPDP Section 8 compliance."
+                "type": "Agent on a private VM in your AWS account (planned)",
+                "cost": "Your own compute",
+                "description": "Not yet packaged or tested. The agent needs no inbound access; the intended setup runs it in a private subnet with the read-only scanner role."
             },
             {
-                "type": "CI/CD & CLI Runner (demo.py / local_engine)",
-                "cost": "Included in standard CI minutes",
-                "description": "Runs Terraform HCL scan, Airlock, M1 synthesis, and OPA Rego gate on every pull request prior to deploy."
+                "type": "Pull-request check in CI (planned)",
+                "cost": "Your CI minutes",
+                "description": "Not yet available. The pipeline can be run from the command line today; a packaged CI check that comments on pull requests is planned."
             }
         ]
     }
@@ -4033,6 +4391,29 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        self._guarded(self._handle_get)
+
+    def do_POST(self):
+        self._guarded(self._handle_post)
+
+    def _guarded(self, handler) -> None:
+        """Answer an unexpected exception with a JSON 500 instead of dropping the connection."""
+        try:
+            handler()
+        except ConnectionError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - last-resort handler
+            import traceback
+            traceback.print_exc()
+            body: Dict[str, Any] = {"error": "Internal error", "code": "INTERNAL_ERROR"}
+            if get_runtime_mode() == "local_agent":
+                body["detail"] = str(exc)[:300]
+            try:
+                self.send_json(body, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            except Exception:
+                pass
+
+    def _handle_get(self):
         parsed = urlparse(self.path)
         url_path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
@@ -4050,31 +4431,25 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     m2_certified = False
             self.send_json({
                 "status": "healthy",
-                "platform": "ARGUS Autonomous Cloud Remediation Platform",
-                "version": "Hybrid v2.0",
+                "platform": "ARGUS cloud security remediation",
+                "version": _product_version(),
                 "runtime_mode": mode,
                 "can_scan_local": mode == "local_agent",
                 "can_run_local_llm": mode == "local_agent" and MODEL_AVAILABLE,
-                "cloud_host": "Amazon Web Services (AWS Free Tier - ap-south-1 Mumbai)",
-                "hackathon": "Campus to Cloud Hackathon, Techfest IIT Bombay & AWS",
                 "compliance_engines": [
                     "Digital Personal Data Protection (DPDP) Act 2023 (Rule 6, Rule 6a, Rule 7, Rule 8, Rule 15)",
-                    "CIS AWS Foundations Benchmark v3.0"
+                    "Selected CIS AWS Foundations checks (not the full benchmark)"
                 ],
-                "zero_data_egress_enforced": True,
+                "remote_model_tier_enabled": _remote_tier_enabled(),
+                "data_handling": _data_handling_note(mode),
                 "m1_primary_model": "argus-m1-sft",
                 "m2_certified": m2_certified,
                 "autonomy_status": "CERTIFIED_AUTO_APPLY" if m2_certified else "HUMAN_REVIEW_ONLY",
-                "active_models": [
-                    "argus-m1-sft (QLoRA 4B Q4_K_M)",
-                    "argus-m1-rft (Reinforcement Fine-Tuned)"
-                ],
-                "verification_gate": "OPA Rego Policy Enforcement Gate (Phase 5 Verified)",
+                "verification_gate": "OPA policy gate with graph, intent and principal checks",
                 "ollama_available": MODEL_AVAILABLE,
                 "airlock_available": AIRLOCK_AVAILABLE,
                 "gate_available": GATE_AVAILABLE,
                 "local_engine_available": LOCAL_ENGINE_AVAILABLE,
-                "neo4j_port": 7687
             })
             return
 
@@ -4205,17 +4580,23 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             if not LOCAL_ENGINE_AVAILABLE or build_audit_bundle_zip is None:
                 self.send_json({"error": "Local audit exporter unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            checkpoint = STATE.audit_checkpoint()
+            STATE.audit_append("audit_export", {"head_seq": checkpoint["head_seq"],
+                                                "head_hash": checkpoint["head_hash"],
+                                                "chain_ok": checkpoint["chain_ok"]}, actor="local-user")
             zip_bytes = build_audit_bundle_zip(
                 scan_id=STATE.scan_id,
                 tenant=STATE.tenant,
                 findings=STATE.findings,
                 compliance=STATE.compliance,
                 receipts=STATE.receipts,
+                audit_rows=STATE.audit_export_rows(),
+                coverage=getattr(STATE, "coverage", None),
             )
             self.send_response(HTTPStatus.OK)
             self._write_cors_headers()
             self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", f'attachment; filename="{STATE.scan_id}-dpdp-audit.zip"')
+            self.send_header("Content-Disposition", f'attachment; filename="{STATE.scan_id or 'no-scan'}-dpdp-audit.zip"')
             self.send_header("Content-Length", str(len(zip_bytes)))
             self.end_headers()
             self.wfile.write(zip_bytes)
@@ -4243,7 +4624,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             return
 
         if url_path.startswith("/api/findings/"):
-            f_id = url_path.replace("/api/findings/", "").strip()
+            f_id = unquote(url_path.replace("/api/findings/", "")).strip()
             finding = STATE.get_finding(f_id)
             if finding:
                 self.send_json(finding)
@@ -4267,6 +4648,27 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
 
         if url_path == "/api/approval-queue":
             self.send_json(STATE.approval_queue())
+            return
+
+        if url_path == "/api/audit-log/checkpoint":
+            self.send_json(STATE.audit_checkpoint())
+            return
+
+        if url_path == "/api/audit-log/verify":
+            seq_raw = (query.get("seq") or [None])[0]
+            hash_raw = (query.get("hash") or [None])[0]
+            try:
+                seq_val = int(seq_raw) if seq_raw is not None else None
+            except ValueError:
+                self.send_json({"error": "seq must be an integer"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if (seq_raw is None) != (hash_raw is None):
+                self.send_json({"error": "Give both seq and hash (a checkpoint), or neither"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if hash_raw is not None and not re.fullmatch(r"[0-9a-f]{64}", hash_raw):
+                self.send_json({"error": "hash must be 64 lowercase hex characters"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self.send_json(STATE.audit_verify(expect_seq=seq_val, expect_hash=hash_raw))
             return
 
         if url_path == "/api/audit-log":
@@ -4306,7 +4708,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             return
 
         if url_path.startswith("/api/receipts/"):
-            r_id = url_path.replace("/api/receipts/", "").strip()
+            r_id = unquote(url_path.replace("/api/receipts/", "")).strip()
             rcpt = next((r for r in STATE.receipts if r["receipt_id"] == r_id or r["finding_id"] == r_id), None)
             if rcpt:
                 self.send_json(rcpt)
@@ -4334,6 +4736,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(content)
                 return
 
+        if url_path.startswith("/api/"):
+            self.send_json({"error": "Not found", "code": "NOT_FOUND", "path": url_path}, status=HTTPStatus.NOT_FOUND)
+            return
+
         # ----------------- REACT SPA STATIC ROUTING -----------------
         rel = parsed.path.lstrip("/")
         local_path = (DIST_DIR / rel).resolve() if rel else DIST_DIR.resolve()
@@ -4349,13 +4755,22 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
 
         return super().do_GET()
 
-    def do_POST(self):
+    def _handle_post(self):
         parsed = urlparse(self.path)
         url_path = parsed.path.rstrip("/")
         try:
             content_len = max(0, int(self.headers.get("Content-Length", 0)))
         except ValueError:
             content_len = 0
+        body_limit = _MAX_LOCAL_BODY if get_runtime_mode() == "local_agent" else _MAX_SHOWCASE_BODY
+        if content_len > body_limit:
+            # Refuse without reading: the body is never buffered.
+            self.close_connection = True
+            self.send_json(
+                {"error": "Request body too large", "code": "BODY_TOO_LARGE", "limit_bytes": body_limit},
+                status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return
         if (
             get_runtime_mode() == "local_agent"
             and content_len > _MAX_UNAUTHENTICATED_BODY
@@ -4414,7 +4829,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 if not fid:
                     self.send_json({"error": "finding_id is required"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                ok, severe = bool(payload.get("ok")), bool(payload.get("severe"))
+                ok, severe = _as_bool(payload.get("ok")), _as_bool(payload.get("severe"))
                 note = str(payload.get("note") or "")
                 state = breaker.record_outcome(ok, finding_id=fid, note=note, severe=severe)
                 STATE.audit_append("breaker_outcome", {"ok": ok, "severe": severe, "note": note[:200], "state": state},
@@ -4427,13 +4842,16 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             parts = url_path.split("/")
             # format: /api/approvals/<id>/approve
             if len(parts) >= 4:
-                finding_id = parts[3]
+                finding_id = unquote(parts[3])
                 updated = STATE.approve_finding(finding_id)
                 if updated:
                     self.send_json({
                         "success": True,
-                        "message": f"Finding {finding_id} approved & applied.",
-                        "finding": updated,
+                        "message": (
+                            f"Finding {finding_id}: approved, awaiting verification. ARGUS does not deploy changes; "
+                            "apply the fix, then re-scan to confirm it."
+                        ),
+                        "finding": _with_lifecycle(updated),
                         "pending_count": len([
                             f for f in STATE.findings
                             if f.get("auto_apply_status") in ("NEEDS_APPROVAL", "ESCALATED")
@@ -4488,13 +4906,17 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 "PATCH_EXPORTED",
                 {"patch_path": patch_path, "applies_cleanly": applies_cleanly},
             )
+            STATE.audit_append("patch_exported", {"patch_file": Path(patch_path).name if patch_path else None,
+                                                  "applies_cleanly": applies_cleanly},
+                               finding_id=finding_id, actor="local-user")
             self.send_json({
                 "success": True,
                 "finding_id": finding_id,
                 "patch_path": patch_path,
                 "content": content,
                 "applies_cleanly": applies_cleanly,
-                "finding": updated,
+                "finding": _with_lifecycle(updated) if updated else updated,
+                "message": "Patch exported. The finding stays open until a re-scan confirms the fix.",
             })
             return
 
@@ -4528,7 +4950,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 )
                 return
             detail = {k: res.get(k) for k in ("branch", "commit", "pushed", "pr_url", "compare_url")}
-            updated = STATE.set_remediation_status(finding_id, "PR_OPENED", detail)
+            # Without a pull request URL only a branch exists (local, or pushed with a compare link).
+            pr_status = "PR_OPENED" if res.get("pr_url") else "BRANCH_CREATED"
+            updated = STATE.set_remediation_status(finding_id, pr_status, detail)
+            STATE.audit_append(pr_status.lower(), dict(detail), finding_id=finding_id, actor="local-user")
             self.send_json({
                 "success": True,
                 "branch": res.get("branch"),
@@ -4536,8 +4961,9 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 "pushed": bool(res.get("pushed")),
                 "pr_url": res.get("pr_url"),
                 "compare_url": res.get("compare_url"),
-                "message": res.get("message") or "",
-                "finding": updated,
+                "message": (res.get("message") or "Pull request prepared.")
+                + " The finding stays open until the change is merged, deployed and confirmed by a re-scan.",
+                "finding": _with_lifecycle(updated) if updated else updated,
             })
             return
 
@@ -4578,6 +5004,19 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             return
 
         # 2. Run live pipeline demo scenario
+        if url_path in ("/api/pipeline/run", "/api/pipeline/reset", "/api/tenant/connect") and get_runtime_mode() == "local_agent":
+            # Sample scenarios belong to the hosted preview. In the local agent they would mix fictional
+            # findings into (or overwrite) a real workspace.
+            self.send_json(
+                {
+                    "error": "Sample scenarios run only in the hosted preview. Your local workspace holds real scan data; "
+                    "use New scan instead.",
+                    "code": "SAMPLE_ONLY",
+                },
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return
+
         if url_path == "/api/pipeline/run":
             scenario = payload.get("scenario", "encryption")
             result = execute_pipeline_scenario(scenario)
@@ -4597,10 +5036,9 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         # 4. Connect real startup AWS tenant
         if url_path == "/api/tenant/connect":
             updated = STATE.connect_tenant(payload)
-            STATE._persist()
             self.send_json({
                 "success": True,
-                "message": f"Successfully connected AWS tenant {updated['aws_account_id']} in {updated['region']}.",
+                "message": "Sample workspace relabelled for this view. The hosted preview does not connect to AWS.",
                 "tenant": updated
             })
             return
@@ -4663,8 +5101,8 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Model manager unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             model_ref = (payload.get("model") or payload.get("modelRef") or "").strip()
-            endpoint = (payload.get("endpoint") or "http://127.0.0.1:11434").strip()
             try:
+                endpoint = _loopback_endpoint(payload.get("endpoint"))
                 res = start_pull_ollama_model(model_ref, endpoint=endpoint)
             except ValueError as exc:
                 self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -4685,7 +5123,11 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             if not LOCAL_ENGINE_AVAILABLE or ensure_ollama_running is None:
                 self.send_json({"error": "Ollama manager unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
-            endpoint = (payload.get("endpoint") or "http://127.0.0.1:11434").strip()
+            try:
+                endpoint = _loopback_endpoint(payload.get("endpoint"))
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
             try:
                 st = ensure_ollama_running(endpoint=endpoint, start_timeout=8.0)
             except Exception as exc:
@@ -4725,17 +5167,17 @@ def run_server(host: Optional[str] = None, port: int = 8000):
     bind_host = host or ("127.0.0.1" if mode == "local_agent" else "0.0.0.0")
     server = ThreadingHTTPServer((bind_host, port), ArgusAppHandler)
     print("\n" + "=" * 80)
-    print("  ARGUS :: Autonomous Cloud Remediation Platform & Live Dashboard")
-    print(f"  Runtime Mode: {mode} | Target: India DPDP Act 2023 & CIS AWS Foundations")
+    print("  ARGUS :: cloud security findings, fix plans and reviewed patches")
+    print(f"  Runtime Mode: {mode} | Checks: DPDP Act 2023 technical controls, selected CIS AWS checks")
     print("=" * 80)
     print(f"  • Listening on:        http://{bind_host}:{port}", flush=True)
     print(f"  • Main Dashboard:      http://localhost:{port}/")
-    print(f"  • Live Pipeline:       http://localhost:{port}/pipeline")
+    print(f"  • Pipeline Walkthrough: http://localhost:{port}/pipeline")
     print(f"  • Attack Graph Map:    http://localhost:{port}/map")
     print(f"  • Interdiction Plan:   http://localhost:{port}/plan")
     print(f"  • Approvals & Diff:    http://localhost:{port}/approvals")
     print(f"  • DPDP Compliance:     http://localhost:{port}/compliance")
-    print(f"  • Cryptographic Proof: http://localhost:{port}/proof")
+    print(f"  • Privacy Receipts:    http://localhost:{port}/proof")
     print(f"  • Empirical Results:   http://localhost:{port}/results")
     print(f"  • Documentation Hub:   http://localhost:{port}/docs")
     print(f"  • Releases & .exe:     http://localhost:{port}/downloads")

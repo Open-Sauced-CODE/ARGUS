@@ -294,6 +294,17 @@ def _compute_graph_and_interdiction(
                 reduction_total = max(
                     0.0, float(det["residual_attack_prob_before"] - det["residual_attack_prob_after"])
                 )
+                residual_after = float(det["residual_attack_prob_after"])
+                if attack_length is not None and residual_prob is not None and sel_items:
+                    try:  # same evaluator for "with" and "without", so each difference is consistent
+                        residual_after = float(residual_prob(attack_length(G, entries, crowns, sel_set, graph_findings)))
+                    except Exception:
+                        pass
+                loo: Dict[str, Optional[float]] = {}
+                for item in sel_items:
+                    loo[item["finding_id"]] = _leave_one_out_contribution(
+                        G, entries, crowns, graph_findings, sel_set, item["finding_id"], residual_after
+                    )
                 for idx, item in enumerate(sel_items, start=1):
                     cov = item.get("covers") or []
                     for c in cov:
@@ -309,11 +320,18 @@ def _compute_graph_and_interdiction(
                             "rule_id": (item.get("rule_ids") or ["cis.iam_no_full_admin"])[0],
                             "resource_id": str(tlabel),
                             "edge_cut": f"{src_lbl} -> {tgt_lbl}" if cov else "graph_cut",
-                            "marginal_reduction": round(reduction_total / max(1, len(sel_items)), 3),
+                            # Leave-one-out: how much modeled exposure returns if only this fix is dropped
+                            # from the selected plan. Depends on the other fixes; contributions need not
+                            # add up to the joint improvement. None when it could not be computed.
+                            "marginal_reduction": (
+                                round(loo[item["finding_id"]], 4) if loo.get(item["finding_id"]) is not None else None
+                            ),
+                            "attribution": "leave_one_out",
                         }
                     )
                 b_entry = {
                     "budget": b,
+                    "joint_reduction": round(reduction_total, 4),
                     "residual_likelihood": round(float(det["residual_attack_prob_after"]), 4),
                     "selected_findings": sel_ids,
                     "edges_interdicted": sel_edges,
@@ -353,8 +371,14 @@ def _compute_graph_and_interdiction(
                 "attacker_shortest_path_cost": k3_entry["attacker_shortest_path_cost"],
                 "baseline_path_cost": round(float(detail_k3["baseline_objective"] or 0.0), 2),
                 "selected_fixes": k3_entry["selected_fixes"],
+                "joint_reduction": k3_entry["joint_reduction"],
                 "pareto_curve": pareto,
                 "budget_table": budget_table,
+                "metric": "modeled_exposure",
+                "metric_note": (
+                    "Modeled exposure = exp(-shortest attack-path length) over the scanned graph, using fixed "
+                    "per-edge likelihoods. It ranks fixes; it is not a measured breach probability."
+                ),
             }
     _emit(on_progress, "plan", 1.0, counts)
     managed = _managed_policy_exposure(G, entries, crowns)
@@ -378,6 +402,26 @@ def _compute_graph_and_interdiction(
         "G": G,
     }
     return graph_payload, interdiction_payload, meta
+
+
+def _leave_one_out_contribution(
+    G: Any,
+    entries: List[str],
+    crowns: List[str],
+    graph_findings: List[Dict[str, Any]],
+    selected: set,
+    finding_id: str,
+    residual_after: float,
+) -> Optional[float]:
+    """Modeled exposure regained if `finding_id` alone is removed from the selected plan."""
+    if attack_length is None or residual_prob is None:
+        return None
+    try:
+        without = set(selected) - {finding_id}
+        res_without = float(residual_prob(attack_length(G, entries, crowns, without, graph_findings)))
+    except Exception:
+        return None
+    return max(0.0, res_without - residual_after)
 
 
 def _managed_policy_exposure(G: Any, entries: List[str], crowns: List[str]) -> List[Dict[str, Any]]:
@@ -551,7 +595,37 @@ def _graph_to_dashboard_payload(
     return {"nodes": nodes, "edges": edges}
 
 
-def _build_compliance_summary(findings: List[Dict[str, Any]], region: str) -> List[Dict[str, Any]]:
+# Resource types each scored rule is evaluated against (Terraform type names; the AWS scanner uses the
+# same names). Used for the denominator of score_pct: the share of checked resources that pass.
+_RULE_CHECKED_TYPES: Dict[str, Tuple[str, ...]] = {
+    "dpdp.rule6_encryption": ("aws_s3_bucket", "aws_db_instance", "aws_rds_cluster", "aws_ebs_volume"),
+    "dpdp.rule6_public_exposure": (
+        "aws_s3_bucket", "aws_security_group", "aws_iam_policy", "aws_iam_role_policy",
+        "aws_iam_user_policy", "aws_iam_group_policy", "aws_iam_role", "aws_iam_user",
+    ),
+    "dpdp.rule7_logging": ("aws_s3_bucket", "aws_cloudtrail"),
+    "dpdp.rule8_retention": ("aws_s3_bucket",),
+}
+# Account-level controls (root MFA, CloudTrail, GuardDuty) add one checked "resource" per live account.
+_RULE_ACCOUNT_LEVEL = ("dpdp.rule6_public_exposure", "dpdp.rule7_logging")
+
+
+def _checked_counts(resources: Optional[List[Dict[str, Any]]]) -> Dict[str, Optional[int]]:
+    if not resources:
+        return {rid: None for rid in _RULE_CHECKED_TYPES}
+    accounts = {r.get("account_id") for r in resources if r.get("source") == "live" and r.get("account_id")}
+    out: Dict[str, Optional[int]] = {}
+    for rid, types in _RULE_CHECKED_TYPES.items():
+        n = sum(1 for r in resources if r.get("type") in types)
+        if rid in _RULE_ACCOUNT_LEVEL:
+            n += len(accounts)
+        out[rid] = n
+    return out
+
+
+def _build_compliance_summary(
+    findings: List[Dict[str, Any]], region: str, resources: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
     buckets = {
         "dpdp.rule6_encryption": [],
         "dpdp.rule6_public_exposure": [],
@@ -578,12 +652,24 @@ def _build_compliance_summary(findings: List[Dict[str, Any]], region: str) -> Li
         ("dpdp.rule7_logging", "Rule 6a/7 Audit Logging & Recovery", "Auditing & Traceability", "CloudTrail, S3 access logging, and versioning enabled."),
         ("dpdp.rule8_retention", "Rule 8 Retention & Erasure", "Lifecycle Governance", "Lifecycle expiration policies enforce data minimization."),
     ]
+    checked = _checked_counts(resources)
     out: List[Dict[str, Any]] = []
     for rid, name, cat, desc in defs:
         items = buckets[rid]
-        active = [f for f in items if f.get("auto_apply_status") not in ("APPROVED", "APPLIED")]
-        total = len(items)
-        pct = 100 if total == 0 else max(0, int(((total - len(active)) / total) * 100))
+        # A finding that is still reported by the scan is open, whether or not someone approved it or
+        # exported a patch: only a re-scan that no longer finds it (with coverage) closes it. The
+        # backend folds re-scan-confirmed fixes into score_pct (StateManager.recalculate).
+        active = list(items)
+        failing_resources = {
+            str(f.get("resource_address") or f.get("resource_name") or f.get("resource_id") or f.get("finding_id"))
+            for f in active
+        }
+        n_checked = checked.get(rid)
+        if n_checked:
+            n_checked = max(n_checked, len(failing_resources))
+            pct = int(round(100 * (n_checked - len(failing_resources)) / n_checked))
+        else:
+            pct = 100 if not active else 0
         status = "PASS" if len(active) == 0 else ("WARNING" if len(active) == 1 else "FAIL")
         out.append(
             {
@@ -598,6 +684,7 @@ def _build_compliance_summary(findings: List[Dict[str, Any]], region: str) -> Li
                 "category": cat,
                 "description": desc,
                 "finding_ids": [f["finding_id"] for f in items],
+                "checked_count": n_checked,
             }
         )
 
@@ -688,6 +775,34 @@ def _airlock_failure_reason(exc: BaseException) -> str:
 ROUTE_STATUS = {"auto_applied": ("APPLIED", "APPLIED"), "queued": ("NEEDS_APPROVAL", "NEEDS_REVIEW"),
                 "escalated": ("ESCALATED", "ESCALATED")}
 
+# Plain-language action for each policy rule, shown as the finding title. Unknown rules keep the raw id.
+RULE_ACTIONS = {
+    "cis.s3_default_encryption": "Turn on default encryption for {name}",
+    "cis.s3_public_access_block": "Block public access to {name}",
+    "cis.sg_open_ingress": "Close internet-wide (0.0.0.0/0) ingress on {name}",
+    "cis.iam_no_full_admin": "Remove full-admin (*:*) permissions from {name}",
+    "dpdp.rule6_encryption": "Encrypt personal data in {name} (DPDP Rule 6)",
+    "dpdp.rule6_public_exposure": "Remove public exposure of {name} (DPDP Rule 6)",
+    "dpdp.rule6_logging": "Turn on access logging for {name} (DPDP Rule 6)",
+    "dpdp.rule6_versioning": "Turn on object versioning for {name} (DPDP Rule 6)",
+    "dpdp.rule6_sg_open_ingress": "Restrict open ingress on {name} (DPDP Rule 6)",
+    "dpdp.rule6_account_mfa": "Require MFA for account users (DPDP Rule 6)",
+    "dpdp.rule6a": "Use a customer-managed KMS key for {name} (DPDP Rule 6a)",
+    "dpdp.rule6a_rds": "Encrypt database {name} with a KMS key (DPDP Rule 6a)",
+    "dpdp.rule7_logging": "Turn on CloudTrail audit logging for {name} (DPDP Rule 7)",
+    "dpdp.rule7_detection": "Turn on GuardDuty threat detection (DPDP Rule 7)",
+    "dpdp.rule8_lifecycle": "Add a retention lifecycle to {name} (DPDP Rule 8)",
+    "dpdp.rule8_retention": "Set a retention period for {name} (DPDP Rule 8)",
+    "dpdp.rule15_region": "Keep {name} in an approved region (DPDP Rule 15)",
+    "dpdp.rule15_residency": "Keep {name} in an approved region (DPDP Rule 15)",
+}
+
+
+def finding_title(rule_id: str, resource_name: Any) -> str:
+    name = str(resource_name) if resource_name not in (None, "") else "the resource"
+    template = RULE_ACTIONS.get(rule_id)
+    return template.format(name=name) if template else f"Remediate {rule_id} on {name}"
+
 
 def build_remediation_hooks(
     *,
@@ -729,8 +844,10 @@ def build_remediation_hooks(
     selected_m1 = (
         "argus-m1-sft"
         if ollama.get("argus_sft_ready")
-        else ("argus-m1-rft" if ollama.get("argus_rft_ready") else None)
+        else ("argus-m1-rft" if ollama.get("argus_rft_ready") else (ollama.get("base_model") or None))
     )
+    if selected_m1 and not selected_m1.startswith("argus-m1"):
+        warn(f"Tier 1 uses the base model {selected_m1} (not fine-tuned): every draft still has to pass the gate.")
     t1_ready = bool(airlock_available and T1_OK and t1_generate is not None and ollama.get("running") and selected_m1)
 
     gate_can_run = bool(GATE_OK and gate_many is not None and opa_bin)
@@ -814,7 +931,7 @@ def finding_entry_from_outcome(
         "finding_id": fid,
         "rule_id": rule_id,
         "rule_title": rule_id,
-        "title": f"Remediate {rule_id} on {raw.get('resource_name', raw.get('resource_id'))}",
+        "title": finding_title(rule_id, raw.get("resource_name", raw.get("resource_id"))),
         "resource_id": out.get("resource_ref") or "RESOURCE_1",
         "resource_name": raw.get("resource_name", raw.get("resource_id")),
         "resource_type": raw.get("resource_type", "AWSS3Bucket"),
@@ -1022,7 +1139,7 @@ def run_local_scan_pipeline(
         context_out.update(raw_findings={r["finding_id"]: r for r in raw_findings}, graph_ctx=graph_ctx,
                            entry_ctx=entry_ctx)
 
-    compliance = _build_compliance_summary(dashboard_findings, region=region)
+    compliance = _build_compliance_summary(dashboard_findings, region=region, resources=resources)
     inventory = _build_inventory(resources, raw_findings, graph_meta)
 
     warnings: List[str] = []
@@ -1059,4 +1176,5 @@ def run_local_scan_pipeline(
         "warnings": warnings,
         "inventory": inventory,
         "crown_jewel_source": graph_meta.get("crown_jewel_source", "fallback_all_buckets"),
+        "coverage": scan_result.get("coverage"),
     }

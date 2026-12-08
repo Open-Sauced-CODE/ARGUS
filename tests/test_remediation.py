@@ -37,8 +37,10 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 
 
 def _git_apply(cwd: Path, patch: str, *extra: str) -> subprocess.CompletedProcess:
-    return subprocess.run([GIT, "-C", str(cwd), "apply", *extra, "-"], input=patch.encode("utf-8"),
-                          capture_output=True, timeout=60)
+    # core.autocrlf=false: the result must depend on the patch, not on the developer's git config (Windows installs
+    # often set autocrlf=true, which makes `git apply` rewrite an LF file with CRLF).
+    return subprocess.run([GIT, "-c", "core.autocrlf=false", "-C", str(cwd), "apply", *extra, "-"],
+                          input=patch.encode("utf-8"), capture_output=True, timeout=60)
 
 
 def _finding(source: Path, rule_id: str, name: str, hcl: str = "", ops=None, **extra):
@@ -71,19 +73,35 @@ def _assert_applies(directory: Path, patch: str) -> None:
     assert cp.returncode == 0, cp.stderr.decode()
 
 
+EOLS = {"lf": "\n", "crlf": "\r\n"}
+
+
+def _copy_sample(dest: Path, eol: str) -> Path:
+    """Copy the sample infra with every .tf file set to one line ending.
+
+    The repository stores LF and Windows checkouts with core.autocrlf get CRLF, so the copy is normalised: the
+    tests then cover both endings on every platform instead of whichever one the checkout produced.
+    """
+    shutil.copytree(SAMPLE_DIR, dest)
+    for tf in dest.rglob("*.tf"):
+        text = tf.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        tf.write_bytes(text.replace("\n", eol).encode("utf-8"))
+    return dest
+
+
 # --------------------------------------------------------------------------------------------------
 # build_unified_patch on the real sample infra (every rule type it produces)
 # --------------------------------------------------------------------------------------------------
 
-@pytest.fixture(scope="module")
-def sample_findings(tmp_path_factory):
+@pytest.fixture(scope="module", params=sorted(EOLS))
+def sample_findings(request, tmp_path_factory):
     from local_engine.pipeline_orchestrator import run_local_scan_pipeline
     from local_engine.scanners.terraform_scanner import scan_terraform_directory
 
-    work = tmp_path_factory.mktemp("sample") / "infra"
-    shutil.copytree(SAMPLE_DIR, work)
+    eol = EOLS[request.param]
+    work = _copy_sample(tmp_path_factory.mktemp(f"sample_{request.param}") / "infra", eol)
     pipe = run_local_scan_pipeline(scan_terraform_directory(str(work), approved_regions=["ap-south-1"]))
-    return work, pipe["findings"]
+    return work, pipe["findings"], eol
 
 
 EXPECTED_SNIPPETS = {
@@ -102,7 +120,7 @@ EXPECTED_SNIPPETS = {
 
 
 def test_sample_patch_for_every_supported_rule(sample_findings):
-    work, findings = sample_findings
+    work, findings, eol = sample_findings
     seen = set()
     for f in findings:
         rule = f["rule_id"]
@@ -120,13 +138,16 @@ def test_sample_patch_for_every_supported_rule(sample_findings):
         _assert_applies(work, patch)
         if GIT is not None:
             assert res["applies_cleanly"] is True
-        assert "\r\n" in patch  # sample main.tf uses CRLF; patch lines keep it
+        if eol == "\r\n":
+            assert "\r\n" in patch  # patch lines keep the file's CRLF
+        else:
+            assert "\r" not in patch
         seen.add(rule)
     assert set(EXPECTED_SNIPPETS) <= seen
 
 
 def test_sample_escalated_findings_are_refused_by_default(sample_findings):
-    _work, findings = sample_findings
+    _work, findings, _eol = sample_findings
     escalated = [f for f in findings if f["escalated"]]
     assert escalated
     for f in escalated:
@@ -137,19 +158,20 @@ def test_sample_escalated_findings_are_refused_by_default(sample_findings):
 
 
 def test_sample_iam_wildcard_is_unsupported(sample_findings):
-    _work, findings = sample_findings
+    _work, findings, _eol = sample_findings
     iam = next(f for f in findings if f["rule_id"] == "cis.iam_no_full_admin")
     res = build_unified_patch(iam, allow_escalated=True)
     assert res["ok"] is False and "least-privilege" in res["error"]
 
 
 @needs_git
-def test_applying_patches_and_rescanning_clears_findings(tmp_path):
+@pytest.mark.parametrize("eol_name", sorted(EOLS))
+def test_applying_patches_and_rescanning_clears_findings(tmp_path, eol_name):
     from local_engine.pipeline_orchestrator import run_local_scan_pipeline
     from local_engine.scanners.terraform_scanner import scan_terraform_directory
 
-    work = tmp_path / "infra"
-    shutil.copytree(SAMPLE_DIR, work)
+    eol = EOLS[eol_name]
+    work = _copy_sample(tmp_path / "infra", eol)
 
     def scan():
         return run_local_scan_pipeline(scan_terraform_directory(str(work), approved_regions=["ap-south-1"]))["findings"]
@@ -169,7 +191,10 @@ def test_applying_patches_and_rescanning_clears_findings(tmp_path):
     assert remaining == {"cis.iam_no_full_admin"}
     text = (work / "main.tf").read_bytes().decode("utf-8")
     assert text.count('variable "argus_access_log_bucket"') == 1
-    assert "\n" not in text.replace("\r\n", "")  # still pure CRLF
+    if eol == "\r\n":
+        assert "\n" not in text.replace("\r\n", "")  # still pure CRLF
+    else:
+        assert "\r" not in text  # still pure LF
 
 
 # --------------------------------------------------------------------------------------------------

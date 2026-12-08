@@ -37,6 +37,7 @@ from backend.api_server import (
     _call_with_supported_kwargs,
     get_session_token,
 )
+from local_engine.coverage import COMPLETE, GLOBAL, UNREADABLE, CoverageRecorder
 from local_engine.state_store import LocalStateStore
 from privacy.iam_guard import FORBIDDEN_ACTIONS
 
@@ -115,9 +116,41 @@ class FakeEngine:
         self.release = threading.Event()
         self.reached = threading.Event()
         self.scan_error: Optional[BaseException] = None
+        # Coverage the fake scanner reports. "complete": every file / collector read in full.
+        # "omit": no coverage at all (an older scanner). A dict: reported as-is.
+        self.coverage: Any = "complete"
+        self.unreadable_files: List[str] = []
+        self.unreadable_collectors: List[str] = []
 
-    def _scan_result(self, source_type: str, target: str) -> Dict[str, Any]:
-        return {
+    def _coverage(self, source_type: str, target: str, regions: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+        if isinstance(self.coverage, dict):
+            return json.loads(json.dumps(self.coverage))
+        if self.coverage == "omit":
+            return None
+        if source_type == "aws":
+            cov = CoverageRecorder("aws")
+            for acct in ("111122223333", "222233334444"):
+                cov.account(acct)
+                for col in ("s3", "iam", "account_summary"):
+                    state = UNREADABLE if col in self.unreadable_collectors else COMPLETE
+                    cov.collector(acct, GLOBAL, col, state, "AccessDenied" if state == UNREADABLE else None)
+                for rgn in regions or ["ap-south-1"]:
+                    for col in ("ec2_security_groups", "ec2_instances", "rds", "lambda", "cloudtrail", "guardduty"):
+                        state = UNREADABLE if col in self.unreadable_collectors else COMPLETE
+                        cov.collector(acct, rgn, col, state, "AccessDenied" if state == UNREADABLE else None)
+            cov.regions(regions or ["ap-south-1"])
+            return cov.to_dict()
+        cov = CoverageRecorder(source_type, root=target if source_type == "terraform" else str(Path(target).parent))
+        if source_type == "terraform":
+            for name in ("main.tf",):
+                bad = name in self.unreadable_files
+                cov.file(f"{target}/{name}", UNREADABLE if bad else COMPLETE, "parse error" if bad else None)
+        else:
+            cov.file(target, COMPLETE)
+        return cov.to_dict()
+
+    def _scan_result(self, source_type: str, target: str, regions: Optional[List[str]] = None) -> Dict[str, Any]:
+        out = {
             "source_type": source_type,
             "target": target,
             "files_scanned": [f"{target}/main.tf"] if source_type == "terraform" else [],
@@ -127,6 +160,10 @@ class FakeEngine:
             "resources": [],
             "scan_warnings": ["scanner warning"],
         }
+        cov = self._coverage(source_type, target, regions)
+        if cov is not None:
+            out["coverage"] = cov
+        return out
 
     def scan_terraform_directory(self, directory, approved_regions=None):
         if self.scan_error is not None:
@@ -151,7 +188,7 @@ class FakeEngine:
         if on_progress:
             on_progress("auth_check", 0.2, {"accounts": 2})
             on_progress("enumerate", 0.8, {"resources": 7, "regions": len(regions or [region])})
-        res = self._scan_result("aws", "aws")
+        res = self._scan_result("aws", "aws", list(regions or [region]))
         res.update(
             {
                 "account_id": "111122223333",
@@ -221,6 +258,7 @@ class FakeEngine:
             "account_ids": scan_result.get("account_ids") or [],
             "regions": scan_result.get("regions") or [region],
             "crown_jewel_source": "fallback_all_buckets",
+            "coverage": scan_result.get("coverage"),
         }
 
 
@@ -310,15 +348,25 @@ def test_async_terraform_scan_runs_real_pipeline_on_sample_infra(local_server):
     assert inv["last_scan"]["scan_id"] == sid
 
 
-def test_overview_reports_sample_data_before_any_scan(local_server):
+def test_local_workspace_is_empty_before_any_scan(local_server):
+    """The local agent never shows sample findings: before the first scan every view is empty."""
     base, _ = local_server
     code, ov = _request(f"{base}/api/overview")
-    assert code == 200 and ov["data_source"] == "sample" and ov["last_scan"] is None
+    assert code == 200 and ov["data_source"] == "none" and ov["last_scan"] is None
+    assert ov["headline"] == "No scan yet."
+    assert ov["waiting_findings"] == [] and ov["compliance"] == [] and ov["pending_approvals_count"] == 0
+    assert ov["graph_summary"] == {"total_nodes": 0, "total_edges": 0}
+    assert "SwasthyaPay" not in json.dumps(ov)
+    for path in ("/api/findings", "/api/compliance"):
+        code, body = _request(f"{base}{path}")
+        assert code == 200 and body == [], path
+    code, graph = _request(f"{base}/api/graph")
+    assert code == 200 and graph["nodes"] == [] and graph["edges"] == []
     code, inv = _request(f"{base}/api/inventory")
-    assert inv == {"rows": [], "summary": {"by_type": {}, "by_account": {}, "by_region": {}, "by_source": {}},
-                   "last_scan": None, "warnings": []}
+    assert inv["rows"] == [] and inv["last_scan"] is None and inv["warnings"] == [] and inv["coverage"] is None
+    assert inv["summary"] == {"by_type": {}, "by_account": {}, "by_region": {}, "by_source": {}}
     code, redacted = _request(f"{base}/api/local/status", with_token=False)
-    assert redacted["data_source"] == "sample" and "last_scan" not in redacted
+    assert redacted["data_source"] == "none" and "last_scan" not in redacted
 
 
 # -----------------------------------------------------------------------------
@@ -386,9 +434,9 @@ def test_failed_jobs_report_errors_iam_guard_and_history(local_server, fake_engi
     code, scans = _request(f"{base}/api/scans")
     failed = [r for r in scans["scans"] if r["state"] == "failed"]
     assert len(failed) >= 3 and all(r["error"] for r in failed)
-    # A failed scan never replaces the workspace.
+    # A failed scan never replaces the workspace (still empty: no sample data in local mode).
     code, ov = _request(f"{base}/api/overview")
-    assert ov["data_source"] == "sample"
+    assert ov["data_source"] == "none" and ov["last_scan"] is None
 
 
 def test_scan_request_validation_and_unknown_status(local_server, fake_engine):
@@ -502,20 +550,47 @@ def test_rescan_carries_over_decisions_and_verifies_fixed_findings(local_server,
     code, comp = _request(f"{base}/api/compliance")
     r6 = next(r for r in comp if r["rule_id"] == rule)
     assert r6["failing_count"] == 3  # recomputed, not the pipeline's stale 99
+    score_before = {r["rule_id"]: r["score_pct"] for r in comp}
+    code, ov = _request(f"{base}/api/overview")
+    dpdp_before = ov["compliance"]
 
     code, res = _request(f"{base}/api/approvals/F-A/approve", "POST", {})
     assert code == 200
+    # Approval is a reviewer decision, not a fix: the finding stays open and says so.
+    assert res["finding"]["auto_apply_status"] == "APPROVED"
+    assert res["finding"]["lifecycle"]["state"] == "open"
+    assert res["finding"]["lifecycle"]["label"] == "Approved, awaiting verification"
+    assert res["finding"]["lifecycle"]["verification"]["rescan"] == "pending"
+    assert "awaiting verification" in res["message"] and "re-scan" in res["message"]
     code, res = _request(f"{base}/api/approvals/F-B/export-patch", "POST", {})
     assert code == 200 and res["success"] is True and res["applies_cleanly"] is True
     assert res["finding"]["remediation_status"] == "PATCH_EXPORTED" and exported == ["F-B"]
+    assert res["finding"]["lifecycle"]["state"] == "open"
+    assert res["finding"]["lifecycle"]["verification"]["patch"] == "validated"
     assert res["content"].startswith("--- a/main.tf")
     code, res = _request(f"{base}/api/approvals/F-C/open-pr", "POST", {"push": False})
     assert code == 200 and res["success"] is True and res["pushed"] is False
     assert res["branch"] == "argus/fix-F-C" and res["compare_url"]
-    assert res["finding"]["remediation_status"] == "PR_OPENED"
+    # push=False: only a local branch exists, so the finding must not claim a pull request.
+    assert res["finding"]["remediation_status"] == "BRANCH_CREATED"
+    assert res["finding"]["lifecycle"]["label"] == "Fix branch created, awaiting verification"
 
+    # Approving, exporting a patch and opening a PR change nothing in compliance.
     code, comp = _request(f"{base}/api/compliance")
-    assert next(r for r in comp if r["rule_id"] == rule)["failing_count"] == 2  # A approved
+    r6 = next(r for r in comp if r["rule_id"] == rule)
+    assert r6["failing_count"] == 3 and r6["approved_open_count"] == 1
+    assert {r["rule_id"]: r["score_pct"] for r in comp} == score_before
+    code, ov = _request(f"{base}/api/overview")
+    assert [(r["rule_id"], r["score_pct"], r["failing_count"]) for r in ov["compliance"]] == [
+        (r["rule_id"], r["score_pct"], r["failing_count"]) for r in dpdp_before
+    ]
+    code, findings = _request(f"{base}/api/findings")
+    assert len(findings) == 4 and all(f["lifecycle"]["state"] == "open" for f in findings)
+
+    # Saved state reloads with the same open counts (no "approved == resolved" on load).
+    reloaded = srv_mod.StateManager(persist_store=LocalStateStore(tmp_path / "local_data" / "argus_state.db"))
+    reloaded.recalculate()
+    assert next(r for r in reloaded.compliance if r["rule_id"] == rule)["failing_count"] == 3
 
     # Second scan: B was fixed in the code; new finding ids (matching is by rule + resource).
     fake_engine.findings = [
@@ -532,7 +607,10 @@ def test_rescan_carries_over_decisions_and_verifies_fixed_findings(local_server,
     code, findings = _request(f"{base}/api/findings")
     by_id = {f["finding_id"]: f for f in findings}
     assert by_id["F-A2"]["auto_apply_status"] == "APPROVED"
-    assert by_id["F-C2"]["remediation_status"] == "PR_OPENED"
+    # Still reported by the re-scan, so still open even though it was approved.
+    assert by_id["F-A2"]["lifecycle"]["state"] == "open"
+    assert by_id["F-A2"]["lifecycle"]["label"] == "Approved, awaiting verification"
+    assert by_id["F-C2"]["remediation_status"] == "BRANCH_CREATED"
     assert by_id["F-C2"]["auto_apply_status"] == "NEEDS_APPROVAL"
     assert by_id["F-E2"]["remediation_status"] is None and by_id["F-D2"]["remediation_status"] is None
 
@@ -541,11 +619,15 @@ def test_rescan_carries_over_decisions_and_verifies_fixed_findings(local_server,
     assert [v["finding_id"] for v in both["verified_findings"]] == ["F-B"]
     assert both["verified_findings"][0]["remediation_status"] == "VERIFIED"
     assert both["verified_findings"][0]["previous_remediation_status"] == "PATCH_EXPORTED"
+    assert "main.tf" in both["verified_findings"][0]["verification_evidence"]
+    assert both["verified_findings"][0]["lifecycle"]["state"] == "closed"
+    assert both["verified_findings"][0]["lifecycle"]["verification"]["rescan"] == "confirmed"
     code, ov = _request(f"{base}/api/overview")
     assert ov["verified_count"] == 1
     code, comp = _request(f"{base}/api/compliance")
     r6 = next(r for r in comp if r["rule_id"] == rule)
-    assert r6["failing_count"] == 2 and r6["status"] == "FAIL"  # E2 + D2 open, A2 approved
+    assert r6["failing_count"] == 3 and r6["status"] == "FAIL"  # A2 (approved, still open) + E2 + D2
+    assert r6["verified_count"] == 1
 
     # Third scan (async): A fixed too, B regressed.
     fake_engine.findings = [
@@ -568,7 +650,7 @@ def test_new_scan_of_a_different_source_clears_verified(local_server, fake_engin
     base, tmp = local_server
     other = tmp / "other"
     other.mkdir()
-    fake_engine.findings = [_finding("F-1", "dpdp.rule6a", "x", "aws_s3_bucket.x")]
+    fake_engine.findings = [_finding("F-1", "dpdp.rule6a", "x", "aws_s3_bucket.x", source_file=str(tmp / "main.tf"))]
     _request(f"{base}/api/scan/terraform", "POST", {"directory": str(tmp)})
     _request(f"{base}/api/approvals/F-1/approve", "POST", {})
     fake_engine.findings = []
@@ -576,6 +658,124 @@ def test_new_scan_of_a_different_source_clears_verified(local_server, fake_engin
     assert res["rescan"] is True and res["verified_count"] == 1
     code, res = _request(f"{base}/api/scan/terraform", "POST", {"directory": str(other)})
     assert res["rescan"] is False and res["verified_count"] == 0
+
+
+def _approve_then_rescan(base: str, tmp_path: Path, fake_engine: FakeEngine, **coverage_setup) -> Dict[str, Any]:
+    tf_file = str(tmp_path / "main.tf")
+    fake_engine.findings = [_finding("F-1", "dpdp.rule6a", "x", "aws_s3_bucket.x", source_file=tf_file)]
+    code, _ = _request(f"{base}/api/scan/terraform", "POST", {"directory": str(tmp_path)})
+    assert code == 200
+    code, _ = _request(f"{base}/api/approvals/F-1/approve", "POST", {})
+    assert code == 200
+    fake_engine.findings = []  # the re-scan no longer reports it ...
+    for k, v in coverage_setup.items():
+        setattr(fake_engine, k, v)
+    code, res = _request(f"{base}/api/scan/rescan", "POST", {})
+    assert code == 200, res
+    return res
+
+
+def test_rescan_that_could_not_parse_the_file_keeps_the_finding_open(local_server, fake_engine):
+    """... but main.tf could not be parsed, so absence is not evidence of a fix."""
+    base, tmp_path = local_server
+    res = _approve_then_rescan(base, tmp_path, fake_engine, unreadable_files=["main.tf"])
+    assert res["newly_verified"] == 0 and res["verified_count"] == 0 and res["not_rechecked"] == 1
+    code, findings = _request(f"{base}/api/findings")
+    assert [f["finding_id"] for f in findings] == ["F-1"]
+    f = findings[0]
+    assert f["coverage_state"] == "not_rechecked" and "could not be parsed" in f["coverage_reason"]
+    assert f["auto_apply_status"] == "APPROVED"  # the decision is kept
+    assert f["lifecycle"] == {
+        "state": "open",
+        "label": "Open (last re-scan could not check it)",
+        "verification": {"gate": "passed", "patch": "not_exported", "rescan": "not_rechecked"},
+    }
+    code, comp = _request(f"{base}/api/compliance")
+    r = next(r for r in comp if r["rule_id"] == "dpdp.rule6a")
+    assert r["failing_count"] == 1 and r["not_rechecked_count"] == 1 and r["status"] != "PASS"
+    code, inv = _request(f"{base}/api/inventory")
+    assert inv["coverage"]["overall"] == "unreadable" and inv["coverage_summary"]["files_unreadable"] == 1
+
+
+def test_rescan_without_coverage_never_verifies(local_server, fake_engine):
+    base, tmp_path = local_server
+    res = _approve_then_rescan(base, tmp_path, fake_engine, coverage="omit")
+    assert res["verified_count"] == 0 and res["not_rechecked"] == 1
+    code, findings = _request(f"{base}/api/findings")
+    assert findings[0]["finding_id"] == "F-1" and "did not report what it covered" in findings[0]["coverage_reason"]
+
+
+def test_not_rechecked_finding_is_verified_once_a_covered_rescan_reads_it(local_server, fake_engine):
+    base, tmp_path = local_server
+    _approve_then_rescan(base, tmp_path, fake_engine, unreadable_files=["main.tf"])
+    fake_engine.unreadable_files = []
+    code, res = _request(f"{base}/api/scan/rescan", "POST", {})
+    assert code == 200 and res["newly_verified"] == 1 and res["verified_count"] == 1 and res["not_rechecked"] == 0
+    code, findings = _request(f"{base}/api/findings")
+    assert findings == []
+    code, both = _request(f"{base}/api/findings?include_verified=1")
+    assert [v["finding_id"] for v in both["verified_findings"]] == ["F-1"]
+    assert both["verified_findings"][0]["previous_remediation_status"] is None  # approved only
+    assert "coverage_state" not in both["verified_findings"][0]
+
+
+def test_unreviewed_finding_that_disappears_is_closed_without_a_verified_record(local_server, fake_engine):
+    base, tmp_path = local_server
+    tf_file = str(tmp_path / "main.tf")
+    fake_engine.findings = [_finding("F-1", "dpdp.rule6a", "x", "aws_s3_bucket.x", source_file=tf_file)]
+    _request(f"{base}/api/scan/terraform", "POST", {"directory": str(tmp_path)})
+    fake_engine.findings = []
+    code, res = _request(f"{base}/api/scan/rescan", "POST", {})
+    assert res["verified_count"] == 0 and res["not_rechecked"] == 0
+    code, findings = _request(f"{base}/api/findings")
+    assert findings == []
+
+
+def test_aws_rescan_with_unreadable_s3_keeps_live_finding_open(local_server, fake_engine):
+    base, _ = local_server
+    live = _finding("F-s3", "dpdp.rule6_public_exposure", "records", None, source="live")
+    live["source_file"] = "aws://111122223333/ap-south-1/s3/records"
+    live["resource_id"] = "arn:aws:s3:::records"
+    live["account_id"] = "111122223333"
+    fake_engine.findings = [live]
+    code, _ = _request(f"{base}/api/scan/aws", "POST", {"profile": "dev"})
+    assert code == 200
+    _request(f"{base}/api/approvals/F-s3/approve", "POST", {})
+
+    fake_engine.findings = []
+    fake_engine.unreadable_collectors = ["s3"]
+    code, res = _request(f"{base}/api/scan/rescan", "POST", {})
+    assert code == 200 and res["verified_count"] == 0 and res["not_rechecked"] == 1
+    code, findings = _request(f"{base}/api/findings")
+    assert findings[0]["coverage_state"] == "not_rechecked"
+    assert "S3 buckets could not be read" in findings[0]["coverage_reason"]
+
+    # A re-scan of another region only (S3 is global, so still read) confirms the fix once S3 is readable.
+    fake_engine.unreadable_collectors = []
+    code, res = _request(f"{base}/api/scan/rescan", "POST", {})
+    assert res["newly_verified"] == 1 and res["verified_count"] == 1
+
+
+def test_aws_rescan_missing_the_region_keeps_regional_finding_open(local_server, fake_engine):
+    base, _ = local_server
+    sg = _finding("F-sg", "dpdp.rule6_public_exposure", "web", None, source="live")
+    sg.update(source_file="aws://111122223333/ap-south-2/ec2/sg-1", resource_id="sg-1", account_id="111122223333",
+              region="ap-south-2", resource_type="AWSIpPermissionInbound")
+    fake_engine.findings = [sg]
+    code, _ = _request(f"{base}/api/scan/aws", "POST", {"profile": "dev", "regions": ["ap-south-1", "ap-south-2"]})
+    assert code == 200
+    _request(f"{base}/api/approvals/F-sg/approve", "POST", {})
+    # Same request (so a re-scan), but the scanner only managed to cover ap-south-1.
+    fake_engine.findings = []
+    cov = CoverageRecorder("aws")
+    cov.account("111122223333")
+    cov.regions(["ap-south-1"])
+    cov.collector("111122223333", "ap-south-1", "ec2_security_groups", COMPLETE)
+    fake_engine.coverage = cov.to_dict()
+    code, res = _request(f"{base}/api/scan/rescan", "POST", {})
+    assert res["verified_count"] == 0 and res["not_rechecked"] == 1
+    code, findings = _request(f"{base}/api/findings")
+    assert "region ap-south-2 was not part of the re-scan" in findings[0]["coverage_reason"]
 
 
 # -----------------------------------------------------------------------------
@@ -743,10 +943,16 @@ def _check_scanner_role(tpl: Dict[str, Any]) -> Dict[str, Any]:
     stmt = props["AssumeRolePolicyDocument"]["Statement"][0]
     assert stmt["Effect"] == "Allow" and stmt["Action"] == "sts:AssumeRole"
     assert stmt["Condition"]["StringEquals"]["sts:ExternalId"] == {"Ref": "ExternalId"}
-    managed = json.dumps(props["ManagedPolicyArns"])
-    assert "iam::aws:policy/SecurityAudit" in managed and "iam::aws:policy/job-function/ViewOnlyAccess" in managed
-    deny_policy = next(p for p in props["Policies"] if p["PolicyName"] == "ArgusDenyDataPlane")
-    deny = deny_policy["PolicyDocument"]["Statement"][0]
+    # Scoped trust: a named role (pattern) in the trusted account, not every principal in it.
+    assert stmt["Condition"]["ArnLike"]["aws:PrincipalArn"] == {"Ref": "TrustedPrincipalArnPattern"}
+    # An explicit allowlist instead of broad AWS-managed policies.
+    assert "ManagedPolicyArns" not in props
+    policy = next(p for p in props["Policies"] if p["PolicyName"] == "ArgusScannerReadOnly")
+    statements = {st["Sid"]: st for st in policy["PolicyDocument"]["Statement"]}
+    allow = statements["ArgusScannerReadMetadata"]
+    assert allow["Effect"] == "Allow" and not any("*" in a for a in allow["Action"])
+    assert not set(allow["Action"]) & set(FORBIDDEN_ACTIONS)
+    deny = statements["DenyDataPlaneReads"]
     assert deny["Effect"] == "Deny" and deny["Resource"] == "*"
     assert set(deny["Action"]) == set(FORBIDDEN_ACTIONS)
     tags = {t["Key"]: t["Value"] for t in props["Tags"]}
@@ -771,6 +977,8 @@ def test_scanner_role_endpoint_and_templates(local_server):
     assert cmd.startswith("aws cloudformation deploy --template-file ")
     assert "--stack-name ArgusScanner" in cmd and "--capabilities CAPABILITY_NAMED_IAM" in cmd
     assert f"--parameter-overrides ExternalId={ext} TrustedAccountId=<your-account-id>" in cmd
+    assert "TrustedPrincipalArnPattern=" in cmd and "TrustedPrincipalArnPattern" in role["stackset_command"]
+    assert json.loads(role["policy_json"])["Statement"][0]["Sid"] == "ArgusScannerReadMetadata"
     assert Path(role["template_path"]).read_text(encoding="utf-8") == role["template_yaml"]
     assert f"ParameterValue={ext}" in role["stackset_command"]
     assert "create-stack-instances" in role["stackset_command"]
@@ -778,16 +986,21 @@ def test_scanner_role_endpoint_and_templates(local_server):
 
     stmt = _check_scanner_role(_load_cfn(role["template_yaml"]))
     principal = json.dumps(stmt["Principal"])
-    assert "TrustedAccountId" in principal and "AWS::AccountId" in principal  # own account by default
+    assert "TrustedAccountId" in principal and "AWS::AccountId" not in principal
     params = _load_cfn(role["template_yaml"])["Parameters"]
-    assert {"ExternalId", "TrustedAccountId"} <= set(params)
+    assert {"ExternalId", "TrustedAccountId", "TrustedPrincipalArnPattern"} <= set(params)
+    for name in ("TrustedAccountId", "TrustedPrincipalArnPattern"):
+        assert "Default" not in params[name], name  # both must be chosen explicitly
+    assert ":root" not in params["TrustedPrincipalArnPattern"]["AllowedPattern"]
 
     stackset = _load_cfn((REPO_ROOT / "deploy" / "aws" / "argus-scanner-stackset.yaml").read_text(encoding="utf-8"))
     _check_scanner_role(stackset)
     assert "Default" not in stackset["Parameters"]["TrustedAccountId"]
     perm_doc = (REPO_ROOT / "deploy" / "aws" / "argus-readonly-permission-set.md").read_text(encoding="utf-8")
+    assert "argus-scanner-policy.json" in perm_doc
+    policy_doc = (REPO_ROOT / "deploy" / "aws" / "argus-scanner-policy.json").read_text(encoding="utf-8")
     for action in FORBIDDEN_ACTIONS:
-        assert f'"{action}"' in perm_doc
+        assert f'"{action}"' in policy_doc
     assert "deploy" in (REPO_ROOT / "packaging" / "argus.spec").read_text(encoding="utf-8")
 
 

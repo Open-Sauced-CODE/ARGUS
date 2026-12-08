@@ -3,7 +3,6 @@ ARGUS Visual Asset Generator
 Generates high-resolution, dark-themed visual assets for the repository:
 1. docs/assets/social_preview.png (1280x640 px)
 2. docs/assets/architecture.png (1600x700 px)
-3. docs/assets/pipeline_status.png (1500x380 px)
 
 Palette:
 - Background: #0d1117
@@ -127,8 +126,8 @@ def generate_social_preview():
 
     # Subtitle
     sub_text = (
-        "Game-theoretic, graph-driven risk prioritization\n"
-        "and India DPDP Act compliance verification for AWS"
+        "Graph-driven attack-path prioritization, reviewed\n"
+        "fixes and India DPDP evidence for AWS and Terraform"
     )
     ax.text(80, 350, sub_text, color="#c9d1d9", fontsize=17, fontweight="medium",
             ha="left", va="center", family=FONT_FAMILY, linespacing=1.4, zorder=5)
@@ -137,7 +136,7 @@ def generate_social_preview():
     features = [
         ("Personalized PageRank", TEAL),
         ("Budgeted Interdiction", AMBER),
-        ("Zero-Data Privacy Airlock", GREEN),
+        ("Local Privacy Airlock", GREEN),
         ("DPDP Rules 6, 7, 8, 15", PURPLE),
     ]
     cur_x = 80
@@ -180,7 +179,7 @@ def generate_architecture():
     # Header
     ax.text(80, 645, "ARGUS SYSTEM ARCHITECTURE", color=TEXT_WHITE, fontsize=20,
             fontweight="bold", ha="left", va="center", family=FONT_FAMILY)
-    ax.text(80, 615, "End-to-End Privacy-Preserving Cloud Attack Graph, Remediation, and DPDP Verification Pipeline",
+    ax.text(80, 615, "Local agent pipeline: scan, attack graph, fix plan, privacy airlock, fix drafting, verification, human review",
             color=TEXT_MUTED, fontsize=11.5, ha="left", va="center", family=FONT_FAMILY)
 
     # Boxes definition: [x, y, w, h, title, subtitle, color, is_planned]
@@ -195,7 +194,7 @@ def generate_architecture():
     stages = [
         # Ingestion
         {"x": 60, "y": 300, "w": 200, "h": 220, "title": "1. Graph Ingestion",
-         "sub": "AWS Read-Only APIs\nCartography Sync\nNeo4j Attack Graph\n(Nodes, IAM, Policies)",
+         "sub": "Terraform / plan JSON\nRead-only AWS metadata\nIn-memory attack graph\n(Nodes, IAM, Policies)",
          "color": TEAL, "planned": False},
         # Risk Engine
         {"x": 290, "y": 300, "w": 200, "h": 220, "title": "2. Risk Engine",
@@ -207,21 +206,21 @@ def generate_architecture():
          "color": TEAL, "planned": False},
         # Privacy Airlock
         {"x": 750, "y": 300, "w": 210, "h": 220, "title": "4. Privacy Airlock",
-         "sub": "Structural Projection\nHMAC-SHA256 Tokenizer\nRegex Sensitive Scrub\nZero Creds / PII to LLM",
+         "sub": "Structural Projection\nHMAC-SHA256 Tokenizer\nSecret / PII Scrubbing\nLeak Check + Receipt",
          "color": GREEN, "planned": False},
         # Remediation Tiers
         {"x": 990, "y": 250, "w": 270, "h": 290, "title": "5. Remediation Tiers",
          "sub": "T0: Deterministic Templates\n(Known safe CIS patterns)\n\n"
-                "T1: Local Fine-Tuned M1\n(Qwen2.5-Coder Patch-IR)\n\n"
-                "T2: Remote LLM (Opt-in)\n(De-identified prompt)\n\n"
-                "T3: Human Escalation (Planned)",
+                "T1: Local Fine-Tuned M1\n(Qwen3.5-4B, Patch-IR via Ollama)\n\n"
+                "T2: Remote LLM (off by default)\n(Scrubbed, tokenised record)\n\n"
+                "T3: Escalate to a human",
          "color": AMBER, "planned": False},
         # Verification Gate & Resolution
         {"x": 1290, "y": 250, "w": 260, "h": 290, "title": "6. Verification & Trust",
-         "sub": "OPA / Rego Verification Gate\n* CIS generic safety\n* DPDP Rules 6, 7, 8, 15\n\n"
-                "M2 Confidence Model (P6)\n* Conformal error control\n\n"
-                "Result Dispatch:\n* Auto-Apply Validated Fix\n* Human Approval Queue",
-         "color": PURPLE, "planned": True},
+         "sub": "Verification Gate\n* OPA / Rego (CIS, DPDP)\n* Graph, intent, principal checks\n\n"
+                "M2 Confidence Model\n* Not certified: autonomy off\n\n"
+                "Result:\n* Human approval, export / PR\n* Re-scan confirms the fix",
+         "color": PURPLE, "planned": False},
     ]
 
     for st in stages:
@@ -289,10 +288,10 @@ def generate_architecture():
             fontweight="bold", ha="left", va="center", family=FONT_FAMILY, zorder=4)
 
     principles = [
-        "1. Never require the AI to be right: The verifier enforces determinism. Model drafts must pass rigorous OPA/Rego gates.",
-        "2. Zero Sensitive Cloud Data: The privacy airlock hashes, tokenizes, and strips names/keys before prompts reach any model.",
+        "1. Do not require the AI to be right: every draft must pass deterministic OPA/Rego and graph checks, then a human review.",
+        "2. Minimum data to the model: the airlock projects, tokenises and scrubs each record before any model sees it.",
         "3. Game-Theoretic Priority: Fixes target critical cut-sets (interdiction) rather than individual isolated findings.",
-        "4. Verifiable Compliance: Patches map directly to technical safeguards in India's DPDP Rules 2025 (Rules 6, 7, 8, 15)."
+        "4. Evidence, not certification: checks map to technical safeguards in India's DPDP Rules 2025 (Rules 6, 7, 8, 15)."
     ]
     for idx, p in enumerate(principles):
         py = 112 - (idx * 21)
@@ -303,130 +302,6 @@ def generate_architecture():
     plt.savefig(out_path, dpi=dpi, facecolor=BG_COLOR)
     plt.close()
     print(f"Generated {out_path} (1600x700)")
-
-
-def generate_pipeline_status():
-    """Generates docs/assets/pipeline_status.png (1500x380 px)."""
-    fig_w, fig_h = 15.0, 3.8
-    dpi = 100
-    fig = plt.figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor=BG_COLOR)
-    ax = fig.add_axes([0, 0, 1, 1], facecolor=BG_COLOR)
-    ax.set_xlim(0, 1500)
-    ax.set_ylim(0, 380)
-    ax.axis("off")
-
-    # Title
-    ax.text(50, 340, "ARGUS DEVELOPMENT ROADMAP & PHASE STATUS", color=TEXT_WHITE,
-            fontsize=17, fontweight="bold", ha="left", va="center", family=FONT_FAMILY)
-    ax.text(50, 310, "Honest project progress tracking across all 13 project phases (Phases 0-12)",
-            color=TEXT_MUTED, fontsize=10.5, ha="left", va="center", family=FONT_FAMILY)
-
-    # Phases data
-    # status: "done", "in_progress", "planned"
-    phases = [
-        ("Phase 0", "Setup & Repos", "done"),
-        ("Phase 1", "Graph Schema", "done"),
-        ("Phase 2", "PageRank Risk", "done"),
-        ("Phase 3", "Interdiction Opt", "done"),
-        ("Phase 4", "Privacy Airlock", "done"),
-        ("Phase 5", "M1 Local Model", "done"),
-        ("Phase 6", "M2 Confidence", "in_progress"),
-        ("Phase 7", "Gate / Backend", "planned"),
-        ("Phase 8", "Dashboard UI", "planned"),
-        ("Phase 9", "Testbed Ingest", "planned"),
-        ("Phase 10", "Benchmark Eval", "planned"),
-        ("Phase 11", "Paper / Report", "planned"),
-        ("Phase 12", "Final Release", "planned"),
-    ]
-
-    card_w = 98
-    card_h = 120
-    start_x = 45
-    spacing = 112
-    card_y = 135
-
-    # Background track connecting cards
-    ax.plot([start_x + 30, start_x + 12 * spacing + 50], [card_y + card_h / 2, card_y + card_h / 2],
-            color=BORDER_COLOR, lw=3, zorder=1)
-
-    for i, (p_id, p_name, status) in enumerate(phases):
-        cx = start_x + (i * spacing)
-        if status == "done":
-            edge = TEAL
-            fill = "#132b2b"
-            badge_text = "DONE"
-            badge_color = TEAL
-            badge_bg = "#1b443c"
-            line_style = "-"
-        elif status == "in_progress":
-            edge = AMBER
-            fill = "#2f2212"
-            badge_text = "IN PROGRESS"
-            badge_color = AMBER
-            badge_bg = "#473014"
-            line_style = "-"
-        else:
-            edge = "#30363d"
-            fill = CARD_BG
-            badge_text = "PLANNED"
-            badge_color = TEXT_MUTED
-            badge_bg = "#1f242c"
-            line_style = "--"
-
-        card = patches.FancyBboxPatch(
-            (cx, card_y), card_w, card_h,
-            boxstyle="round,pad=0.2,rounding_size=6",
-            facecolor=fill, edgecolor=edge,
-            linestyle=line_style, lw=1.5, zorder=3
-        )
-        ax.add_patch(card)
-
-        # Phase ID
-        ax.text(cx + card_w / 2, card_y + card_h - 22, p_id,
-                color=TEXT_WHITE, fontsize=10.5, fontweight="bold",
-                ha="center", va="center", family=FONT_FAMILY, zorder=4)
-
-        # Phase Name
-        ax.text(cx + card_w / 2, card_y + card_h / 2 + 2, p_name,
-                color=TEXT_WHITE if status != "planned" else TEXT_MUTED,
-                fontsize=8.5, ha="center", va="center", family=FONT_FAMILY,
-                wrap=True, zorder=4)
-
-        # Status badge
-        b_patch = patches.FancyBboxPatch(
-            (cx + 8, card_y + 12), card_w - 16, 20,
-            boxstyle="round,pad=0.1,rounding_size=4",
-            facecolor=badge_bg, edgecolor=badge_color, lw=0.8, zorder=4
-        )
-        ax.add_patch(b_patch)
-        ax.text(cx + card_w / 2, card_y + 22, badge_text,
-                color=badge_color, fontsize=7.5, fontweight="bold",
-                ha="center", va="center", family=FONT_FAMILY, zorder=5)
-
-    # Legend at the bottom
-    ax.plot([50, 1450], [75, 75], color=BORDER_COLOR, lw=0.8, zorder=2)
-
-    legends = [
-        ("DONE (Phases 0-5)", TEAL, "#1b443c"),
-        ("IN PROGRESS (Phase 6 M2 Risk-Controlled Gate)", AMBER, "#473014"),
-        ("PLANNED (Phases 7-12 Backend, UI, Evaluation)", TEXT_MUTED, "#1f242c")
-    ]
-    cur_lx = 50
-    for label, col, bg in legends:
-        b_box = patches.FancyBboxPatch(
-            (cur_lx, 32), 22, 22,
-            boxstyle="round,pad=0.1,rounding_size=4",
-            facecolor=bg, edgecolor=col, lw=1, zorder=3
-        )
-        ax.add_patch(b_box)
-        ax.text(cur_lx + 32, 43, label, color=TEXT_WHITE, fontsize=10,
-                ha="left", va="center", family=FONT_FAMILY, zorder=4)
-        cur_lx += len(label) * 8.5 + 85
-
-    out_path = ASSETS_DIR / "pipeline_status.png"
-    plt.savefig(out_path, dpi=dpi, facecolor=BG_COLOR)
-    plt.close()
-    print(f"Generated {out_path} (1500x380)")
 
 
 def check_data_derived():
@@ -452,5 +327,4 @@ def check_data_derived():
 if __name__ == "__main__":
     generate_social_preview()
     generate_architecture()
-    generate_pipeline_status()
     check_data_derived()
