@@ -6,6 +6,7 @@ DPDP compliance state management, and SPA static routing.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from http import HTTPStatus
@@ -52,10 +53,23 @@ class ServerContext:
 
 @pytest.fixture(scope="module")
 def live_server():
+    # These tests exercise the hosted preview. STATE is process-wide, so start from the preview's
+    # sample workspace whatever an earlier test module left behind, and put things back afterwards.
+    old_mode = os.environ.get("ARGUS_RUNTIME_MODE")
+    old_store = STATE.store
+    os.environ["ARGUS_RUNTIME_MODE"] = "cloud_showcase"
+    STATE.store = None
+    STATE.reset()
     ctx = ServerContext(port=8899)
     ctx.start()
     yield f"http://127.0.0.1:8899"
     ctx.stop()
+    if old_mode is None:
+        os.environ.pop("ARGUS_RUNTIME_MODE", None)
+    else:
+        os.environ["ARGUS_RUNTIME_MODE"] = old_mode
+    STATE.store = old_store
+    STATE.reset()
 
 
 def fetch_json(url: str, method: str = "GET", data: dict = None, timeout: int = 30):
@@ -75,9 +89,14 @@ def test_api_health(live_server):
     assert status == HTTPStatus.OK
     assert data["status"] == "healthy"
     assert "ARGUS" in data["platform"]
-    assert data["zero_data_egress_enforced"] is True
+    # Data handling is stated as behaviour; the remote tier is off unless explicitly enabled.
+    assert "zero_data_egress_enforced" not in data
+    assert data["remote_model_tier_enabled"] is False and data["data_handling"]
     assert any("DPDP" in eng for eng in data["compliance_engines"])
-    assert "argus-m1-sft (QLoRA 4B Q4_K_M)" in data["active_models"]
+    assert data["version"] and data["runtime_mode"] in ("local_agent", "cloud_showcase")
+    # Health reports what is running, not a fixed model list or event branding.
+    assert "active_models" not in data and "hackathon" not in json.dumps(data).lower()
+    assert data["autonomy_status"] in ("HUMAN_REVIEW_ONLY", "CERTIFIED_AUTO_APPLY")
 
 
 def test_api_architecture(live_server):
@@ -87,6 +106,12 @@ def test_api_architecture(live_server):
     assert "ap-south-1" in data["case_study"]["cloud_region"]
     assert len(data["pipeline_layers"]) == 6
     assert len(data["deployment_options"]) >= 3
+    # The sample company is labelled fictional and no outcome figures are claimed for it.
+    assert data["case_study"]["fictional"] is True
+    text = json.dumps(data)
+    for claim in ("Certified)", "100% compliant", "Judge", "autonomous synthesis", "250 Crores"):
+        assert claim not in text, claim
+    assert "CIS AWS Foundations Benchmark v3.0" not in json.dumps(fetch_json(f"{live_server}/api/health")[1])
 
 
 # -----------------------------------------------------------------------------
@@ -210,7 +235,13 @@ def test_live_pipeline_execution(live_server):
     assert res["scenario"] == "public"
     assert res["total_latency_ms"] > 0
     assert len(res["stages"]) == 6
-    assert all(st["status"] in ("SUCCESS", "PASSED") for st in res["stages"])
+    assert res["sample"] is True
+    by_stage = {st["stage"]: st for st in res["stages"]}
+    assert all(by_stage[i]["status"] == "SUCCESS" for i in (1, 3, 4, 6))
+    # The airlock and the OPA gate report whether they actually ran.
+    assert by_stage[2]["status"] in ("SUCCESS", "NOT_RUN")
+    assert by_stage[5]["status"] in ("PASSED", "REJECTED", "ESCALATED", "NOT_RUN")
+    assert res["gate_status"] == by_stage[5]["status"]
     assert "patch_ir" in res
     assert "diff" in res
     assert res["receipt"]["leaked_to_network"] is False
@@ -331,18 +362,37 @@ def test_tenant_connect_and_status(live_server):
         "externalId": "argus-tnt-bharat-01",
         "ollamaEndpoint": "http://localhost:11434"
     }
+    status, before = fetch_json(f"{live_server}/api/tenant/status")
+    assert status == HTTPStatus.OK
     status, res = fetch_json(f"{live_server}/api/tenant/connect", method="POST", data=payload)
     assert status == HTTPStatus.OK
     assert res["success"] is True
-    assert res["tenant"]["org_name"] == "BharatHealth Care Pvt Ltd"
-    assert res["tenant"]["aws_account_id"] == "112233445566"
+    # The caller gets a relabelled copy of the sample tenant...
+    assert res["tenant"]["org_name"] == "BharatHealth Care Pvt Ltd" and res["tenant"]["sample"] is True
 
-    # Verify status reflects connected tenant (supporting both snake_case and camelCase)
-    status, t_updated = fetch_json(f"{live_server}/api/tenant/status")
+    # ...but the hosted preview is shared by every visitor, so nothing a visitor typed is stored or shown to others.
+    status, after = fetch_json(f"{live_server}/api/tenant/status")
     assert status == HTTPStatus.OK
-    assert t_updated["aws_account_id"] == "112233445566"
-    assert t_updated["awsAccountId"] == "112233445566"
-    assert t_updated["orgName"] == "BharatHealth Care Pvt Ltd"
+    assert after == before
+    assert "112233445566" not in json.dumps(after) and "argus-tnt-bharat-01" not in json.dumps(after)
+
+    # Input is length-limited.
+    status, res = fetch_json(f"{live_server}/api/tenant/connect", method="POST", data={"orgName": "x" * 5000})
+    assert status == HTTPStatus.OK and len(res["tenant"]["org_name"]) <= 80
+
+
+def test_oversized_request_body_is_refused_unread(live_server):
+    # The public preview must not buffer whatever Content-Length a client claims.
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", 8899, timeout=10)
+    conn.putrequest("POST", "/api/pipeline/run")
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Content-Length", str(50 * 1024 * 1024))
+    conn.endheaders()  # no body sent: the server must answer without waiting for it
+    resp = conn.getresponse()
+    assert resp.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+    assert json.loads(resp.read())["code"] == "BODY_TOO_LARGE"
+    conn.close()
 
 
 # -----------------------------------------------------------------------------

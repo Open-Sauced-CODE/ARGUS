@@ -315,7 +315,7 @@
     "n_min_clusters": 59,
     "n_pre_oof_clusters": 50,
     "n_post_oof_available": 150,
-    "message": "Autonomy OFF until Shaurya's OOF ingestion emits certified tau_star.json & m2.joblib. All patches require explicit architect approval.",
+    "message": "Autonomy is off: M2 is not certified (Phase 6 closed without certification). Every fix needs a person's approval.",
     "monte_carlo_reps_per_regime": 2000,
     "monte_carlo_regimes": [
       {

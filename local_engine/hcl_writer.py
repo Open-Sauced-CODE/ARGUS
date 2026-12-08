@@ -144,6 +144,11 @@ def export_finding_patch(finding: Dict[str, Any], exports_dir: Optional[Path] = 
     return patch_path
 
 
+_VERIFY_SCRIPT = '#!/usr/bin/env python3\n"""Verify an ARGUS audit log export without ARGUS installed (Python 3 standard library only).\n\n    python verify_audit_chain.py audit_log.jsonl\n    python verify_audit_chain.py audit_log.jsonl --seq 42 --hash <64-hex head recorded earlier>\n\nEach entry\'s hash is sha256 over [prev_hash, at, kind, finding_id, actor, payload_json]. The first\ncheck proves the file is internally consistent. The --seq/--hash check compares it with a\ncheckpoint you recorded elsewhere earlier; only that detects a log rewritten from scratch.\n"""\nimport argparse\nimport hashlib\nimport json\nimport sys\n\n\ndef entry_hash(prev, at, kind, finding_id, actor, payload_json):\n    blob = json.dumps([prev, at, kind, finding_id, actor, payload_json], separators=(",", ":"))\n    return hashlib.sha256(blob.encode("utf-8")).hexdigest()\n\n\ndef main():\n    ap = argparse.ArgumentParser()\n    ap.add_argument("log")\n    ap.add_argument("--seq", type=int)\n    ap.add_argument("--hash")\n    args = ap.parse_args()\n    prev = "0" * 64\n    rows = [json.loads(line) for line in open(args.log, encoding="utf-8") if line.strip()]\n    for r in rows:\n        if r["prev_hash"] != prev or entry_hash(prev, r["at"], r["kind"], r["finding_id"], r["actor"], r["payload_json"]) != r["hash"]:\n            print(f"BROKEN at entry {r[\'seq\']}")\n            return 1\n        prev = r["hash"]\n    print(f"chain OK: {len(rows)} entries, head {prev}")\n    if args.seq is not None:\n        match = next((r for r in rows if r["seq"] == args.seq), None)\n        if match is None or match["hash"] != args.hash:\n            print(f"checkpoint MISMATCH at entry {args.seq}")\n            return 1\n        print(f"checkpoint matches entry {args.seq}")\n    return 0\n\n\nif __name__ == "__main__":\n    sys.exit(main())\n'
+
+_AUDIT_README = 'ARGUS audit export\n==================\n\nThis bundle is technical evidence for a security or DPDP review. It is not a certification\nand does not by itself show compliance with the DPDP Act.\n\nContents\n- audit_manifest.json     what was exported, when, and from which scan\n- findings.json           open findings at export time (approved findings stay open until a re-scan confirms them)\n- compliance_dpdp.json    rule-by-rule technical check results and how each score was computed\n- privacy_receipts.json   what the privacy airlock projected and masked before any fix was drafted\n- scan_coverage.json      what the last scan could and could not read (if available)\n- audit_log.jsonl         the append-only, hash-chained log of scans, approvals and exports\n- audit_checkpoint.json   the chain head at export time\n- verify_audit_chain.py   standalone verifier (Python 3 standard library)\n- patches/                proposed Terraform patches, for review\n\nVerifying the log\n1. python verify_audit_chain.py audit_log.jsonl\n2. Record head_seq and head_hash from audit_checkpoint.json somewhere outside the exporting machine.\n3. On a later export, run: python verify_audit_chain.py audit_log.jsonl --seq <head_seq> --hash <head_hash>\n   A mismatch means entries up to that point were changed or removed.\n'
+
+
 def build_audit_bundle_zip(
     *,
     scan_id: str,
@@ -151,20 +156,42 @@ def build_audit_bundle_zip(
     findings: List[Dict[str, Any]],
     compliance: List[Dict[str, Any]],
     receipts: List[Dict[str, Any]],
+    audit_rows: Optional[List[Dict[str, Any]]] = None,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> bytes:
-    """Create an in-memory DPDP Compliance Audit ZIP containing receipts, findings, and diffs."""
+    """Create an in-memory audit ZIP: findings, compliance checks, receipts, patches and the audit chain.
+
+    It is technical evidence for a review, not a certification.
+    """
     buf = io.BytesIO()
+    exported_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rows = list(audit_rows or [])
+    head = rows[-1] if rows else None
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         manifest = {
-            "platform": "ARGUS Local Zero-Egress Engine",
+            "platform": "ARGUS local agent",
             "scan_id": scan_id,
-            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "exported_at": exported_at,
             "tenant": tenant,
-            "zero_data_egress_verified": all(not r.get("leaked_to_network", False) for r in receipts),
+            "nature": "Technical evidence for a security or DPDP review. Not a certification.",
+            # What the receipts record; not a measurement of all network traffic from the machine.
+            "receipts_record_no_outbound_event": all(not r.get("leaked_to_network", False) for r in receipts),
             "findings_count": len(findings),
             "receipts_count": len(receipts),
+            "audit_entries": len(rows),
         }
         zf.writestr("audit_manifest.json", json.dumps(manifest, indent=2))
+        zf.writestr("README.txt", _AUDIT_README)
+        if coverage:
+            zf.writestr("scan_coverage.json", json.dumps(coverage, indent=2, default=str))
+        zf.writestr("audit_log.jsonl", "".join(json.dumps(r, default=str) + "\n" for r in rows))
+        zf.writestr("audit_checkpoint.json", json.dumps({
+            "head_seq": head["seq"] if head else 0,
+            "head_hash": head["hash"] if head else "0" * 64,
+            "entries": len(rows),
+            "exported_at": exported_at,
+        }, indent=2))
+        zf.writestr("verify_audit_chain.py", _VERIFY_SCRIPT)
         zf.writestr("findings.json", json.dumps(findings, indent=2))
         zf.writestr("compliance_dpdp.json", json.dumps(compliance, indent=2))
         zf.writestr("privacy_receipts.json", json.dumps(receipts, indent=2))

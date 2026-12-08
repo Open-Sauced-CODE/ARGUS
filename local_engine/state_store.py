@@ -40,6 +40,39 @@ def _json_list(raw: Optional[str]) -> List[Any]:
     return val if isinstance(val, list) else []
 
 
+GENESIS_HASH = "0" * 64
+
+
+def audit_entry_hash(prev: str, at: str, kind: str, finding_id: Optional[str], actor: str, payload_json: str) -> str:
+    blob = json.dumps([prev, at, kind, finding_id, actor, payload_json], separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def verify_audit_rows(rows: List[Dict[str, Any]], *, expect_seq: Optional[int] = None,
+                      expect_hash: Optional[str] = None) -> Dict[str, Any]:
+    """Verify rows (seq order, raw payload_json) and optionally an externally recorded checkpoint."""
+    prev = GENESIS_HASH
+    head_seq = 0
+    for r in rows:
+        if r["prev_hash"] != prev or audit_entry_hash(prev, r["at"], r["kind"], r["finding_id"], r["actor"],
+                                                      r["payload_json"]) != r["hash"]:
+            return {"ok": False, "entries": len(rows), "broken_at": r["seq"]}
+        prev = r["hash"]
+        head_seq = r["seq"]
+    out: Dict[str, Any] = {"ok": True, "entries": len(rows), "head": prev, "head_seq": head_seq}
+    if expect_seq is not None or expect_hash is not None:
+        match = next((r for r in rows if r["seq"] == expect_seq), None)
+        out["checkpoint"] = {
+            "seq": expect_seq,
+            "hash": expect_hash,
+            "matches": bool(match is not None and expect_hash and match["hash"] == expect_hash),
+            "reason": None if match is not None else "no entry with that sequence number (the log may have been truncated)",
+        }
+        if not out["checkpoint"]["matches"]:
+            out["ok"] = False
+    return out
+
+
 class LocalStateStore:
     """Stores workspace snapshots (findings, graph, compliance, interdiction, receipts, tenant) in SQLite.
 
@@ -362,17 +395,21 @@ class LocalStateStore:
                         "prev_hash": r[6], "hash": r[7]})
         return out
 
-    def verify_audit_chain(self) -> Dict[str, Any]:
+    def export_audit(self) -> List[Dict[str, Any]]:
+        """Every entry in chain order, with the exact stored payload_json so the chain can be re-verified elsewhere."""
         with closing(sqlite3.connect(str(self.db_path))) as conn:
             rows = conn.execute(
                 "SELECT seq, at, kind, finding_id, actor, payload_json, prev_hash, hash FROM audit_log ORDER BY seq"
             ).fetchall()
-        prev = "0" * 64
-        for r in rows:
-            if r[6] != prev or self._audit_hash(prev, r[1], r[2], r[3], r[4], r[5]) != r[7]:
-                return {"ok": False, "entries": len(rows), "broken_at": r[0]}
-            prev = r[7]
-        return {"ok": True, "entries": len(rows), "head": prev}
+        return [{"seq": r[0], "at": r[1], "kind": r[2], "finding_id": r[3], "actor": r[4], "payload_json": r[5],
+                 "prev_hash": r[6], "hash": r[7]} for r in rows]
+
+    def verify_audit_chain(self, *, expect_seq: Optional[int] = None,
+                           expect_hash: Optional[str] = None) -> Dict[str, Any]:
+        """Re-hash the whole chain. With a checkpoint (seq, hash) recorded elsewhere, also confirm the
+        entry at that seq still has that hash: a chain rewritten from scratch would be internally
+        consistent but would not match a checkpoint taken before the rewrite."""
+        return verify_audit_rows(self.export_audit(), expect_seq=expect_seq, expect_hash=expect_hash)
 
     # ------------------------------------------------------------------ approval queue
     def upsert_queue_item(self, finding_id: str, item: Dict[str, Any], *, route: str, status: str = "pending") -> None:
