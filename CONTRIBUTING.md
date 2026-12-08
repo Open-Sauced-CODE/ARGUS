@@ -1,64 +1,64 @@
 # Contributing to ARGUS
 
-Thank you for contributing to ARGUS! We follow a structured, collaborative engineering workflow designed to ensure code hygiene, statistical validity, and zero credential leakage.
+ARGUS is proprietary software (see [LICENSE](LICENSE)); contributions come from the team and invited collaborators.
+This guide covers the workflow, the checks a change must pass, and the rules that keep the product honest and safe.
 
----
+## 1. Workflow
 
-## 1. Branching & Ownership Model
+- Branch from `main`: `feat/…`, `fix/…`, `docs/…`, or your track (`ml/…`, `graph/…`). Never commit directly to `main`.
+- Use [Conventional Commits](https://www.conventionalcommits.org/): `feat(scanner): …`, `fix(api): …`, `docs: …`,
+  `test(e2e): …`, `ci: …`. One logical change per commit; stage explicit paths.
+- Open a pull request to `main`. Every PR needs review from at least one engineer from another track and green CI.
+- No force-pushes to shared branches and no history rewrites.
+- Before opening a PR, check ownership boundaries:
 
-To prevent conflicts and regressions across parallel tracks, ARGUS enforces strict ownership boundaries:
-* **Branch per track**: Always work on an isolated feature branch named after your track or task (e.g., `ml/feature-name`, `graph/ingest-fix`, `docs/polish`).
-* **Never commit directly to `main`**: All changes must land via Pull Requests.
-* **Track Cross-Review**: Every PR requires review and approval from at least one engineer from another track before merging.
-
-### Ownership Guidelines
-* Files under active ownership partitions (e.g., `ml/train_m2/OWNERS.json`) must strictly adhere to their assigned maintainers.
-* Before opening a pull request, run the ownership verification script:
   ```bash
   python tools/check_ownership.py --who <your-handle> --base origin/main
   ```
 
----
-
-## 2. Hard Engineering Rules
-
-1. **Zero Credential or Secret Commits**:
-   * Never commit `.env` files, AWS access keys (`AKIA...`), secret keys, private SSH keys (`*.pem`, `*.key`), or session tokens.
-   * Verify all secrets are filtered and covered by `.gitignore`.
-2. **No Large Model Weights or Data Dumps**:
-   * Model weights (`.gguf`, `.safetensors`, `.bin`) and raw dataset archives (`.zip`, `.tar.gz`) belong in designated external storage, never in git history.
-3. **Preserve Frozen Contracts**:
-   * Never modify frozen Phase 5 schema contracts or public interfaces (`remediate/patch_ir/schema.json`, `privacy/airlock/*`, `policy/**/*.rego`) without formal architectural consensus recorded in `docs/decisions-log.md`.
-4. **Reproducible Random Operations**:
-   * Any randomized operation (sampling, cross-validation, synthetic mutations) must accept an explicit seed parameter (default: `1337`).
-
----
-
-## 3. Local Verification & Running Tests
-
-Before submitting a PR, verify all offline test suites pass cleanly:
+## 2. Local setup
 
 ```bash
-# Activate virtual environment
-.\.venv\Scripts\activate       # Windows PowerShell
-# source .venv/bin/activate    # Linux / macOS
-
-# Run hermetic test suites
-pytest risk/tests privacy/tests ml/tests/test_contracts_doc.py -q
+python -m venv .venv
+source .venv/bin/activate            # Windows: .\.venv\Scripts\Activate.ps1
+pip install -r requirements-ci.txt   # pinned versions used by CI
+cd dashboard && npm ci && cd ..
 ```
 
-If your work touches the ML pipeline, ensure your subpackage tests pass:
+Install [OPA v1.4.2](https://github.com/open-policy-agent/opa/releases/tag/v1.4.2) and put it on `PATH` or set `OPA_BIN`.
+
+## 3. Checks (run before every PR)
+
 ```bash
-pytest ml/train_m2/tests -q
+opa test policy/ -v
+ARGUS_REQUIRE_OPA=1 pytest tests -q
+pytest risk/tests privacy/tests prioritize/tests ml/tests/test_contracts_doc.py -q
+cd dashboard && npm run typecheck && npx vite build && cd ..
+ARGUS_E2E=1 pytest tests/e2e -q                       # needs Playwright and a browser
+cfn-lint deploy/aws/argus-scanner-role.yaml deploy/aws/argus-scanner-stackset.yaml   # if deploy/aws changed
 ```
 
----
+If your work touches the ML pipeline, also run that subpackage's tests (for example `pytest ml/train_m2/tests -q`).
+See [docs/testing/TESTING.md](docs/testing/TESTING.md) for what each suite covers and how to write tests
+(random ports only; never `8742`).
 
-## 4. Submitting a Pull Request
+## 4. Rules
 
-1. Push your branch to the origin repository:
-   ```bash
-   git push -u origin <your-branch>
-   ```
-2. Open a Pull Request using the provided PR template.
-3. Complete the checklist confirming that tests pass, no secrets are committed, and documentation is updated.
+1. **No secrets.** Never commit `.env`, keys, tokens, `*.pem`, or real account IDs. Use documentation values
+   (`123456789012`, `AKIAIOSFODNN7EXAMPLE`).
+2. **No large binaries.** Model weights and dataset archives live outside git.
+3. **Frozen contracts.** Paths in `tools/frozen_paths.txt` (Patch-IR schema, airlock, vault, scrubbers, policies,
+   evaluation harnesses) change only with a recorded decision in `docs/decisions-log.md`.
+4. **Held-out data stays sealed.** Do not open, score or print held-out evaluation sets.
+5. **Reproducible randomness.** Randomised operations take an explicit seed (default `1337`).
+6. **No sample data in local mode.** The local agent must never show or store the fictional sample; errors must be
+   visible.
+7. **Honest copy.** No claims the code cannot back: no "certified", "guaranteed", "100% compliant", invented metrics,
+   or approval presented as remediation. Numbers in docs must come from a test or a committed report.
+8. **Scanner permissions.** If the AWS scanner calls a new API, add the action to
+   `deploy/aws/argus-scanner-policy.json` and both templates; `tests/test_scanner_role_templates.py` enforces it.
+9. **Design.** Keep the existing visual identity (palette, typography, components). Diagrams are generated by
+   `scripts/make_assets.py`.
+10. **Docs move with code.** Update the API reference, integration matrix, README walkthrough (and its test) and
+    CHANGELOG in the same PR as the behaviour they describe. Regenerate the Word document with
+    `python tools/docs/build_product_docx.py` when the docs change.
