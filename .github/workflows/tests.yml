@@ -133,6 +133,9 @@ jobs:
     needs: [python, dashboard]
     env:
       ARGUS_E2E: "1"
+      # The agent scans with OPA, as the desktop build does.
+      ARGUS_REQUIRE_OPA: "1"
+      OPA_BIN: ${{ github.workspace }}/.ci/opa
       AWS_ACCESS_KEY_ID: testing
       AWS_SECRET_ACCESS_KEY: testing
       AWS_DEFAULT_REGION: ap-south-1
@@ -167,5 +170,12 @@ jobs:
           pip install -r requirements-ci.txt playwright==1.65.3
           python -m playwright install --with-deps chromium
 
-      - name: Browser tests
-        run: pytest tests/e2e -q
+      - name: Install pinned OPA and verify its checksum
+        run: |
+          mkdir -p .ci
+          curl -fsSL -o .ci/opa "https://github.com/open-policy-agent/opa/releases/download/${OPA_VERSION}/opa_linux_amd64_static"
+          echo "${OPA_SHA256}  .ci/opa" | sha256sum -c -
+          chmod +x .ci/opa
+
+      - name: Browser tests and the desktop packaging smoke test
+        run: pytest tests/e2e tests/test_hybrid_engine.py::test_desktop_main_smoke_test_function -q

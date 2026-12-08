@@ -997,6 +997,9 @@ def test_downloads_files_streaming_and_traversal_protection(cloud_server, tmp_pa
 
 
 def test_desktop_main_smoke_test_function(tmp_path):
+    if not (REPO_ROOT / "dashboard" / "dist" / "index.html").is_file():
+        pytest.skip("the packaging smoke test checks the built dashboard; build it first "
+                    "(CI runs this test in the e2e job, which builds it)")
     from local_engine.desktop_main import run_smoke_test
 
     smoke_log = tmp_path / "smoke.log"

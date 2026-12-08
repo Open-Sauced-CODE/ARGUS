@@ -46,9 +46,11 @@ How ARGUS is tested, how to run each suite, what CI runs, and what is still chec
 | `python` | Install pinned dependencies (`requirements-ci.txt`); download OPA v1.4.2 and check its SHA-256; `opa test policy/`; `pytest tests`; `pytest risk/tests privacy/tests prioritize/tests ml/tests/test_contracts_doc.py`; build the Word document from the Markdown sources (fails if a source heading moved) |
 | `cloudformation` | cfn-lint 1.61.0; cfn-guard 3.4.0 (checksum-verified) rule tests and template validation |
 | `dashboard` | Node 20, `npm ci`, typecheck, build |
-| `e2e` | After `python` and `dashboard`: build the dashboard, install Playwright 1.65.3 with Chromium, run `tests/e2e` |
+| `e2e` | After `python` and `dashboard`: build the dashboard, install Playwright 1.65.3 with Chromium, download OPA (checksum-verified), run `tests/e2e` and the desktop packaging smoke test (`test_desktop_main_smoke_test_function`) |
 
 The workflow has `permissions: contents: read` and uses fake AWS credentials so an accidental real call fails fast.
+
+The `python` job does not build the dashboard. `tests/conftest.py` gives the API tests a minimal stand-in page when `dashboard/dist` is missing. The packaging smoke test checks the real build, so it skips without `dashboard/dist`; it runs in the `e2e` job, which builds the dashboard.
 
 ## Not automated yet (manual or deferred)
 
