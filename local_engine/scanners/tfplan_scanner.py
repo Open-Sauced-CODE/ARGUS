@@ -345,6 +345,18 @@ def scan_terraform_plan(
     for f in analysis["raw_findings"]:
         f["plan_file"] = str(plan_path) if plan_path else None
 
+    from local_engine.coverage import COMPLETE as _COV_COMPLETE, PARTIAL as _COV_PARTIAL, CoverageRecorder
+
+    cov = CoverageRecorder("tfplan", root=str(plan_path.parent) if plan_path else None)
+    plan_ok = not (fmt and not fmt.startswith("1."))
+    cov.file(
+        str(plan_path) if plan_path else "terraform-plan.json",
+        _COV_COMPLETE if plan_ok else _COV_PARTIAL,
+        None if plan_ok else f"unexpected plan format_version {fmt}",
+    )
+    if unknown_policies:
+        cov.scope["unevaluated_policies"] = sorted(unknown_policies)
+
     return {
         "source_type": "tfplan",
         "target": str(plan_path) if plan_path else "terraform-plan.json (inline)",
@@ -358,4 +370,5 @@ def scan_terraform_plan(
         "resources": analysis["resources"],
         "scan_warnings": scan_warnings + analysis["scan_warnings"],
         "resource_counts": analysis["resource_counts"],
+        "coverage": cov.to_dict(),
     }
