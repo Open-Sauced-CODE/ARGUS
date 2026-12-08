@@ -55,10 +55,14 @@ jobs:
         run: .ci/opa test policy/ -v
 
       - name: Scanner, verifier, pipeline, re-scan and API tests
-        run: pytest tests -q
+        run: pytest tests -q -rfE --junitxml="$RUNNER_TEMP/junit-tests.xml"
 
       - name: Risk, privacy, planner and contract tests
-        run: pytest risk/tests privacy/tests prioritize/tests ml/tests/test_contracts_doc.py -q
+        run: pytest risk/tests privacy/tests prioritize/tests ml/tests/test_contracts_doc.py -q -rfE --junitxml="$RUNNER_TEMP/junit-modules.xml"
+
+      - name: Annotate failing tests
+        if: failure()
+        run: python tools/ci/junit_annotations.py "$RUNNER_TEMP"/junit-*.xml
 
       - name: Word documentation builds from the Markdown sources
         run: |
@@ -178,4 +182,8 @@ jobs:
           chmod +x .ci/opa
 
       - name: Browser tests and the desktop packaging smoke test
-        run: pytest tests/e2e tests/test_hybrid_engine.py::test_desktop_main_smoke_test_function -q
+        run: pytest tests/e2e tests/test_hybrid_engine.py::test_desktop_main_smoke_test_function -q -rfE --junitxml="$RUNNER_TEMP/junit-e2e.xml"
+
+      - name: Annotate failing tests
+        if: failure()
+        run: python tools/ci/junit_annotations.py "$RUNNER_TEMP"/junit-*.xml

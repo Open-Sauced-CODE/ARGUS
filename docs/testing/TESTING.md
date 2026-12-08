@@ -49,6 +49,8 @@ How ARGUS is tested, how to run each suite, what CI runs, and what is still chec
 | `e2e` | After `python` and `dashboard`: build the dashboard, install Playwright 1.65.3 with Chromium, download OPA (checksum-verified), run `tests/e2e` and the desktop packaging smoke test (`test_desktop_main_smoke_test_function`) |
 
 The workflow has `permissions: contents: read` and uses fake AWS credentials so an accidental real call fails fast.
+When a test fails, `tools/ci/junit_annotations.py` turns pytest's JUnit report into one annotation per failing test,
+so the failures show on the run and the pull request without opening the job log.
 
 The `python` job does not build the dashboard. `tests/conftest.py` gives the API tests a minimal stand-in page when `dashboard/dist` is missing. The packaging smoke test checks the real build, so it skips without `dashboard/dist`; it runs in the `e2e` job, which builds the dashboard.
 
