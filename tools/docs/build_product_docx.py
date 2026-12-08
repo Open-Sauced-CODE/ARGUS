@@ -1027,14 +1027,18 @@ def git_meta() -> dict:
 def refresh_with_word(path: Path, pdf: Path | None) -> None:
     """Open the document in Microsoft Word (Windows), update every field and save; optionally export a PDF.
 
-    Uses a separate hidden Word instance and quits it only if it holds no other documents.
+    Uses a separate hidden Word instance. On failure it closes the document it opened, then quits Word only if it
+    holds no other documents.
     """
+    if pdf:
+        pdf.parent.mkdir(parents=True, exist_ok=True)
     export = f"$d.ExportAsFixedFormat('{pdf}', 17)" if pdf else ""
     script = f"""
 $ErrorActionPreference = 'Stop'
 $w = New-Object -ComObject Word.Application
 $w.Visible = $false
 $w.DisplayAlerts = 0
+$d = $null
 try {{
   $d = $w.Documents.Open('{path}', $false, $false, $false)
   foreach ($t in $d.TablesOfContents) {{ $t.Update() }}
@@ -1043,7 +1047,9 @@ try {{
   $d.Save()
   {export}
   $d.Close($false)
+  $d = $null
 }} finally {{
+  if ($d -ne $null) {{ try {{ $d.Close($false) }} catch {{ }} }}
   if ($w.Documents.Count -eq 0) {{ $w.Quit() }}
 }}
 """
