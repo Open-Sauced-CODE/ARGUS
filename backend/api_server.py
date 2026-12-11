@@ -1521,6 +1521,11 @@ def _with_lifecycle(f: Dict[str, Any]) -> Dict[str, Any]:
     out = copy.deepcopy(f)
     out["review_digest"] = proposal_digest(f)
     out["lifecycle"] = finding_lifecycle(f)
+    if f.get("source_file") and f.get("source") != "live":
+        from local_engine.workflow_repairs import OPERATIONS
+
+        if f.get("rule_id") in OPERATIONS:
+            out["workflow_repair_profile"] = "ollama"
     return out
 
 
@@ -5583,12 +5588,23 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             status_f = (query.get("status") or [None])[0]
             finding_f = (query.get("finding_id") or [None])[0]
             runs = coord.store.list_runs(workspace_id=ws_id, status=status_f, finding_id=finding_f)
+            from local_engine.agent_llm import reasoning_model
+            from local_engine.ollama_manager import cached_ollama_status
+
             ollama_policy_enabled = os.environ.get("ARGUS_OLLAMA_ENABLED", "1").strip() != "0"
+            models = cached_ollama_status() if ollama_policy_enabled else {}
+            reasoner = reasoning_model(models)
             self.send_json({
                 "runs": runs,
                 "workspace_id": ws_id,
                 "is_simulated": False,
                 "ollama_policy_enabled": ollama_policy_enabled,
+                "workflow_reasoning_model": reasoner,
+                "workflow_hybrid_ready": bool(reasoner or (
+                    models.get("running") and any(
+                        name in ("argus-m1-sft", "argus-m1-sft:latest") for name in models.get("models", [])
+                    )
+                )),
             })
             return
 
@@ -5767,6 +5783,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     environment=payload.get("environment"),
                     expiry_days=int(payload.get("expiry_days") or 30),
                     rationale=str(payload.get("rationale") or ""),
+                    repair_input=payload.get("repair_input", ""),
                     execution_profile=payload.get("execution_profile"),
                     graph_ctx=(STATE.remediation_ctx or {}).get("graph_ctx"),
                     async_mode=async_mode,

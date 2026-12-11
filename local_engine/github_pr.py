@@ -854,6 +854,7 @@ def verify_pr_branch_source_rescan(
     target_rule_id: str,
     target_resource_name: str,
     target_resource_address: Optional[str] = None,
+    target_source_rel_path: Optional[str] = None,
     subpath: Optional[str] = None,
     approved_regions: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -900,6 +901,13 @@ def verify_pr_branch_source_rescan(
         raw_findings = scan_res.get("raw_findings") or []
 
         def _matches_target(f: Dict[str, Any]) -> bool:
+            if target_source_rel_path is not None:
+                source_file = f.get("source_file")
+                return bool(
+                    source_file and Path(source_file).resolve() == (clone_dir / target_source_rel_path).resolve()
+                    and f.get("resource_address", f.get("address")) == target_resource_address
+                    and f.get("resource_name", f.get("name")) == target_resource_name
+                )
             if target_resource_address and f.get("resource_address") == target_resource_address:
                 return True
             if target_resource_name and f.get("resource_name") == target_resource_name:
@@ -936,6 +944,10 @@ def verify_pr_branch_source_rescan(
                 other_bucket_findings[rname].append(str(f.get("rule_id")))
 
         verified = len(matching_pab) == 0
+        if target_source_rel_path is not None:
+            verified = verified and bool(scan_res.get("opa_used")) and any(
+                _matches_target(resource) for resource in scan_res.get("resources") or []
+            )
         return {
             "verified": verified,
             "commit_sha": actual_sha,
@@ -951,7 +963,11 @@ def verify_pr_branch_source_rescan(
             "opa_used": bool(scan_res.get("opa_used")),
             "coverage": scan_res.get("coverage"),
             "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "error": None if verified else f"Targeted finding {target_rule_id} still present on {target_resource_name}.",
+            "error": None if verified else (
+                f"Source scan could not verify removal of {target_rule_id} on {target_resource_name}."
+                if target_source_rel_path is not None else
+                f"Targeted finding {target_rule_id} still present on {target_resource_name}."
+            ),
         }
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

@@ -1,5 +1,18 @@
 # ARGUS Multi-Agent Remediation Workflow — Acceptance & Release Handoff
 
+## 12 December 2026 · Hybrid workflow update
+
+- `/workflows` selects Hybrid when the local engine reports a supported installed model and the operator has made no explicit choice. Rules-only remains selectable. `qwen3.5:4b` is the primary reasoner. Set `ARGUS_WORKFLOW_REASONER` to an installed `gemma4:e2b` or `llama3.2:3b` for an explicit alternative. `ARGUS_OLLAMA_ENABLED=0` disables model use. The existing `argus-m1-sft` and deterministic S3 Block Public Access paths retain their separate contract.
+- The trace records real model calls, bounded inspections and outcomes. Ollama receives the applicable rule and only the projected evidence metadata for that task. It selects from typed repair operations. The renderer derives the exact Terraform diff from the pinned Git tree using owner-approved inputs and the existing patch tools. Invalid model replies get one correction within the step budget. Failed independent verification holds the candidate and shows the reasons.
+- Hybrid supports narrow contracts for S3 encryption, versioning and logging, inline security-group ingress, literal full-admin IAM statement removal, and RDS source encryption. The owner supplies the private CIDR, exact unused-admin statement SID, protected logging destination or replacement-review acknowledgement where required. A fully checked source patch can enter human review. RDS replacement or migration and deployed application continuity remain separate obligations. [AWS RDS encryption guidance](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.Encryption.html)
+- The dedicated local demo fixture revision `7edc04c` adds a protected logging destination, an RDS encryption case and classification that triggers the versioning check. The staged Terraform passed format and validation checks. Live Qwen selected each of the six operations on the demo and the independent pinned pre/post OPA scans passed. An S3 encryption run went through live investigation, owner confirmation, exact-diff approval, local branch creation and a clean branch rescan. That run is source evidence. The earlier remote draft and merge results below describe a separate revision.
+
+### Exercise the update locally
+
+Start the local engine with the configured Ollama service and open `/workflows`. Scan the demo checkout or its staging directory and start from the analytics encryption finding. Observe the investigation and ownership handoff, then record the owner decision. Check the frozen diff and inspection results. Approve the exact candidate and use local branch mode for an offline rehearsal. Rescan that branch from the workflow. Use the acceptance manifest in the demo repo for the scenarios that require an explicit owner input.
+
+The historical release record below retains the original evidence for the earlier workflow.
+
 **Date:** 11 December 2026  
 **Product Workspace:** `D:\ARGUS` (`main`, local commits ahead of `origin/main`; **not pushed upstream**)  
 **Synthetic Client Demo Repository:** `https://github.com/Open-Sauced-CODE/Argus-Demo_Org` (`D:\Argus-Demo_Org`, `main` at `0bcfa3d`)  

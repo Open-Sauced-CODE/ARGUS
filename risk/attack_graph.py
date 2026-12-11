@@ -356,6 +356,11 @@ def _build(session, W, PRIV, cfg):
         b.edge(polid, stmt_id, W["has_statement"], "HAS_STATEMENT")
         for target, p, etype in targets:
             b.edge(stmt_id, target, p, etype)
+            if etype == "CAN_ACCESS":
+                scoped = "s3:getobject" in {action.lower() for action in acts} and any(
+                    resource.startswith(target + "/") for resource in res
+                ) and not any("*" in resource and not resource.startswith(target + "/") for resource in res)
+                b.G[stmt_id][target]["access_scope"] = "scoped_read" if scoped else "broad_or_other"
 
     # 6. network exposure from the open internet (inbound rules only)
     for r in run(session, Q_NET):

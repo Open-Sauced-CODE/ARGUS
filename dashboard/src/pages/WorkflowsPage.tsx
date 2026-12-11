@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -79,7 +79,7 @@ function StatusPill({ status }: { status: string }) {
 
 export const WorkflowsPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { runtimeTarget, serverHealth, workspaceRevision, lastScan, localStatus, tenant } = useWorkspaceStore();
+  const { runtimeTarget, serverHealth, workspaceRevision, lastScan, tenant } = useWorkspaceStore();
   const isLocalAgent = isLocalBackend() || (runtimeTarget === 'local' && serverHealth?.runtime_mode === 'local_agent');
   const findings = useFindingsStore((s) => s.findings);
 
@@ -91,7 +91,8 @@ export const WorkflowsPage: React.FC = () => {
 
   const selectedRunId = searchParams.get('run') || '';
   const initialFindingParam = searchParams.get('finding') || '';
-  const [selectedRun, setSelectedRun] = useState<WorkflowRun | null>(null);
+  const [runSnapshot, setSelectedRun] = useState<WorkflowRun | null>(null);
+  const selectedRun = runSnapshot?.run_id === selectedRunId ? runSnapshot : null;
   const [detailLoading, setDetailLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
@@ -99,8 +100,14 @@ export const WorkflowsPage: React.FC = () => {
 
   // Start run controls
   const [startFindingId, setStartFindingId] = useState<string>(initialFindingParam);
-  const [executionProfile, setExecutionProfile] = useState<'rules_only' | 'ollama'>('rules_only');
-  const [ollamaPolicyEnabled, setOllamaPolicyEnabled] = useState<boolean>(true);
+  const [profileChoice, setProfileChoice] = useState<'rules_only' | 'ollama' | null>(null);
+  const lastSyncedOwner = useRef('');
+  const lastSyncedReview = useRef('');
+  const candidateSection = useRef<HTMLDivElement>(null);
+  const previousRun = useRef<{ id: string; status: string } | null>(null);
+  const [ollamaPolicyEnabled, setOllamaPolicyEnabled] = useState(true);
+  const [ollamaReady, setOllamaReady] = useState(false);
+  const [reasoningModel, setReasoningModel] = useState<string | null>(null);
 
   // Owner decision form state (populated dynamically from repo ownership manifest / tags)
   const [ownerActor, setOwnerActor] = useState('');
@@ -109,6 +116,7 @@ export const WorkflowsPage: React.FC = () => {
   const [intendedAccess, setIntendedAccess] = useState('private');
   const [ownerPrincipal, setOwnerPrincipal] = useState('');
   const [ownerRationale, setOwnerRationale] = useState('');
+  const [approvedInput, setApprovedInput] = useState('');
 
   // Human reviewer form state
   const [reviewerName, setReviewerName] = useState('security-reviewer');
@@ -131,113 +139,107 @@ export const WorkflowsPage: React.FC = () => {
       setWorkspaceId(wfRes.workspace_id || '');
       setIsSimulatedList(Boolean(wfRes.is_simulated));
       setOllamaPolicyEnabled(wfRes.ollama_policy_enabled !== false);
-      if (!selectedRunId && list.length > 0) {
-        setSearchParams(
-          (prev) => {
-            const next = new URLSearchParams(prev);
-            next.set('run', list[0].run_id);
-            return next;
-          },
-          { replace: true }
-        );
+      setOllamaReady(Boolean(wfRes.workflow_hybrid_ready));
+      setReasoningModel(wfRes.workflow_reasoning_model ?? null);
+      if (list.length > 0) {
+        setSearchParams((prev) => {
+          if (prev.has('run')) return prev;
+          const next = new URLSearchParams(prev);
+          next.set('run', list[0].run_id);
+          return next;
+        }, { replace: true });
       }
     } catch (err: any) {
       setError(err?.message || 'Could not load remediation workflow runs.');
     } finally {
       setLoading(false);
     }
-  }, [isLocalAgent, selectedRunId, setSearchParams]);
+  }, [isLocalAgent, setSearchParams]);
 
   useEffect(() => {
     loadRuns();
   }, [workspaceRevision, runtimeTarget]);
 
-  const applyDetailDefaults = useCallback((detail: WorkflowRun) => {
-    const q = detail.join_summary?.owner_question || {};
-    if (q.principal) setOwnerPrincipal(String(q.principal));
-    else setOwnerPrincipal('');
-    if (q.intended_access_proposed) setIntendedAccess(String(q.intended_access_proposed));
-    const discoveredOwner =
-      detail.owner_decision?.actor ||
-      detail.source_ownership?.accountable_owner ||
-      detail.source_ownership?.data_approver ||
-      '';
-    if (discoveredOwner) setOwnerActor(String(discoveredOwner));
-    const discoveredReviewer =
-      detail.review_approval?.reviewer ||
-      detail.source_ownership?.code_reviewers?.[0]?.replace(/^@/, '') ||
-      '';
-    if (discoveredReviewer) setReviewerName(String(discoveredReviewer));
-    if (detail.diff_artifact?.repo_owner && detail.diff_artifact?.repo_name) {
-      setAllowlistedRepo(`${detail.diff_artifact.repo_owner}/${detail.diff_artifact.repo_name}`);
-    } else if (detail.source_ownership?.source_mapping?.repo_owner && detail.source_ownership?.source_mapping?.repo_name) {
-      setAllowlistedRepo(`${detail.source_ownership.source_mapping.repo_owner}/${detail.source_ownership.source_mapping.repo_name}`);
+  useEffect(() => {
+    if (!selectedRun || selectedRun.run_id !== selectedRunId) return;
+    const detail = selectedRun;
+    const mapping = detail.source_ownership?.source_mapping;
+    if (detail.join_summary?.owner_question && lastSyncedOwner.current !== detail.run_id) {
+      lastSyncedOwner.current = detail.run_id;
+      const question = detail.join_summary.owner_question;
+      setOwnerPrincipal(detail.owner_decision?.principal ?? String(question.principal || ''));
+      setIntendedAccess(detail.owner_decision?.intended_access ?? String(question.intended_access_proposed || 'private'));
+      setOwnerActor(detail.owner_decision?.actor || detail.source_ownership?.data_approver ||
+        detail.source_ownership?.accountable_owner || '');
+      const recorded = detail.owner_decision?.decision;
+      setOwnerDecision(recorded === 'rejected' || recorded === 'disputed' || recorded === 'unknown' ? recorded : 'confirmed');
+      setOwnerRationale(detail.owner_decision?.rationale ?? '');
+      setApprovedInput(detail.owner_decision?.repair_input ?? '');
     }
-  }, []);
+    if (mapping && lastSyncedReview.current !== detail.run_id) {
+      lastSyncedReview.current = detail.run_id;
+      setReviewerName(detail.review_approval?.reviewer ||
+        detail.source_ownership?.code_reviewers?.[0]?.replace(/^@/, '') || 'security-reviewer');
+      setAllowlistedRepo(mapping.repo_owner && mapping.repo_name ? mapping.repo_owner + '/' + mapping.repo_name : '');
+    }
+    if (detail.status === 'ready_for_review' && previousRun.current?.id === detail.run_id &&
+        previousRun.current.status === 'drafting') {
+      candidateSection.current?.scrollIntoView({
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        block: 'start',
+      });
+    }
+    previousRun.current = { id: detail.run_id, status: detail.status };
+  }, [selectedRun, selectedRunId]);
 
-  const loadRunDetail = useCallback(async (runId: string) => {
-    if (!runId) {
+  useEffect(() => {
+    if (!selectedRunId) {
       setSelectedRun(null);
       return;
     }
+    let active = true;
+    setInspectedEvidence(null);
     setDetailLoading(true);
     setActionErr(null);
-    try {
-      const detail = await getWorkflowRunApi(runId);
-      setSelectedRun(detail);
-      applyDetailDefaults(detail);
-    } catch (err: any) {
-      setSelectedRun(null);
-      setActionErr(err?.message || `Could not load workflow run ${runId}.`);
-    } finally {
-      setDetailLoading(false);
-    }
-  }, [applyDetailDefaults]);
+    getWorkflowRunApi(selectedRunId).then(detail => {
+      if (active) setSelectedRun(detail);
+    }).catch(err => {
+      if (active) {
+        setSelectedRun(null);
+        setActionErr(err?.message || 'Could not load workflow run.');
+      }
+    }).finally(() => { if (active) setDetailLoading(false); });
+    return () => { active = false; };
+  }, [selectedRunId, runtimeTarget, workspaceRevision]);
+
+  const pollingRun = selectedRun?.run_id === selectedRunId ? selectedRun : null;
+  const isRunThinking = Boolean(pollingRun && !pollingRun.is_simulated &&
+    ['queued', 'investigating', 'drafting'].includes(pollingRun.status));
 
   useEffect(() => {
-    if (selectedRunId) {
-      setInspectedEvidence(null);
-      loadRunDetail(selectedRunId);
-    } else {
-      setSelectedRun(null);
-    }
-  }, [selectedRunId, loadRunDetail, runtimeTarget, workspaceRevision]);
-
-  const isRunThinking = Boolean(
-    selectedRun &&
-      !selectedRun.is_simulated &&
-      (selectedRun.status === 'queued' ||
-        selectedRun.status === 'investigating' ||
-        selectedRun.status === 'drafting' ||
-        (selectedRun.agent_trace || []).some((s) => s.status === 'in_progress'))
-  );
-
-  useEffect(() => {
-    if (!isRunThinking || !selectedRun?.run_id) return;
+    if (!isRunThinking || !selectedRunId) return;
     let cancelled = false;
-    const timer = window.setInterval(async () => {
+    let timer: number;
+    async function poll() {
       try {
-        const fresh = await getWorkflowRunApi(selectedRun.run_id);
+        const fresh = await getWorkflowRunApi(selectedRunId);
         if (cancelled) return;
-        setSelectedRun(fresh);
-        applyDetailDefaults(fresh);
-        const stillBusy =
-          fresh.status === 'queued' ||
-          fresh.status === 'investigating' ||
-          fresh.status === 'drafting' ||
-          (fresh.agent_trace || []).some((s) => s.status === 'in_progress');
-        if (!stillBusy) {
+        setSelectedRun(current => current?.run_id === fresh.run_id && current.revision > fresh.revision ? current : fresh);
+        if (!['queued', 'investigating', 'drafting'].includes(fresh.status)) {
           await loadRuns();
+          return;
         }
       } catch {
-        // Ignore transient poll glitches while worker finishes
+        // A transient connection failure is retried without changing the selected run.
       }
-    }, 320);
+      if (!cancelled) timer = window.setTimeout(poll, 400);
+    }
+    timer = window.setTimeout(poll, 400);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [isRunThinking, selectedRun?.run_id, applyDetailDefaults, loadRuns]);
+  }, [isRunThinking, selectedRunId, loadRuns]);
 
   useEffect(() => {
     if (initialFindingParam) {
@@ -279,7 +281,6 @@ export const WorkflowsPage: React.FC = () => {
         `Started workflow ${res.run.run_id} (template v${res.run.template_version}) for ${res.run.finding_id}.`
       );
       setSelectedRun(res.run);
-      applyDetailDefaults(res.run);
       selectRun(res.run.run_id);
       await loadRuns();
     } catch (err: any) {
@@ -291,12 +292,12 @@ export const WorkflowsPage: React.FC = () => {
 
   const handleOwnerDecision = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedRun) return;
+    if (!selectedRun || selectedRun.run_id !== selectedRunId) return;
     const actorToUse =
       ownerActor.trim() ||
-      selectedRun.source_ownership?.accountable_owner ||
       selectedRun.source_ownership?.data_approver ||
-      'data-owner@workspace.local';
+      selectedRun.source_ownership?.accountable_owner || '';
+    if (!actorToUse) { setActionErr('Enter the accountable owner before recording a decision.'); return; }
     if (!ownerActor.trim()) setOwnerActor(actorToUse);
     setActionBusy('owner');
     setActionErr(null);
@@ -310,7 +311,8 @@ export const WorkflowsPage: React.FC = () => {
         intended_access: intendedAccess,
         principal: ownerPrincipal || null,
         rationale: ownerRationale,
-        execution_profile: executionProfile,
+        repair_input: approvedInput,
+        execution_profile: selectedRun.execution_profile === 'ollama' ? 'ollama' : 'rules_only',
         async_mode: true,
         step_delay_sec: 0.30,
       });
@@ -372,7 +374,8 @@ export const WorkflowsPage: React.FC = () => {
       await loadRuns();
     } catch (err: any) {
       setActionErr(err?.message || 'Publication failed.');
-      await loadRunDetail(selectedRun.run_id);
+      const fresh = await getWorkflowRunApi(selectedRun.run_id).catch(() => null);
+      if (fresh) setSelectedRun(current => current?.run_id === fresh.run_id ? fresh : current);
     } finally {
       setActionBusy(null);
     }
@@ -496,7 +499,7 @@ export const WorkflowsPage: React.FC = () => {
     }
   };
 
-  const ollamaReady = Boolean(localStatus?.ollama?.running && localStatus?.ollama?.argus_sft_ready);
+  const executionProfile = profileChoice ?? (isLocalAgent && ollamaPolicyEnabled && ollamaReady ? 'ollama' : 'rules_only');
   const canApprove = Boolean(
     selectedRun &&
       !selectedRun.is_simulated &&
@@ -607,13 +610,13 @@ export const WorkflowsPage: React.FC = () => {
                 <span>Drafting profile</span>
                 <select
                   value={executionProfile}
-                  onChange={(e) => setExecutionProfile(e.target.value as 'rules_only' | 'ollama')}
+                  onChange={(e) => setProfileChoice(e.target.value as 'rules_only' | 'ollama')}
                   className="w-full px-2.5 py-2 bg-paper border border-ink-border rounded-control text-xs text-ink"
                 >
                   <option value="rules_only">Rules-only (T0 deterministic template)</option>
                   <option value="ollama">
-                    Local Ollama (argus-m1-sft){' '}
-                    {!ollamaPolicyEnabled ? '· disabled by env' : ollamaReady ? '· ready' : '· offline/fallback'}
+                    Hybrid AI agents (local Ollama){' '}
+                    {!ollamaPolicyEnabled ? '· disabled by env' : ollamaReady ? '· ' + (reasoningModel || 'S3 specialist ready') : '· offline/fallback'}
                   </option>
                 </select>
               </label>
@@ -1063,7 +1066,7 @@ export const WorkflowsPage: React.FC = () => {
                     'draft_pr_opened',
                     'source_verified',
                     'deployment_verified',
-                  ].includes(selectedRun.status) && (
+                  ].includes(selectedRun.status) && selectedRun.run_id === selectedRunId && selectedRun.join_summary?.owner_question && (
                   <form onSubmit={handleOwnerDecision} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-[12px]">
                     <label className="space-y-1">
                       <span className="text-ink-muted">Owner / test actor</span>
@@ -1119,13 +1122,20 @@ export const WorkflowsPage: React.FC = () => {
                         className="w-full px-2.5 py-1.5 bg-paper border border-ink-border rounded-control text-xs text-ink"
                       />
                     </label>
+                    {selectedRun.join_summary.owner_question.repair_input_label && (
+                      <label className="sm:col-span-2 space-y-1">
+                        <span className="text-ink-muted">{selectedRun.join_summary.owner_question.repair_input_label}</span>
+                        <input type="text" value={approvedInput} onChange={(event) => setApprovedInput(event.target.value)}
+                          maxLength={150} className="w-full px-2.5 py-1.5 bg-paper border border-ink-border rounded-control text-xs" />
+                      </label>
+                    )}
                     <div className="flex items-end">
                       <button
                         type="submit"
                         disabled={actionBusy !== null}
                         className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-control bg-peacock text-paper text-xs font-semibold hover:bg-peacock-hover disabled:opacity-50"
                       >
-                        <span>{actionBusy === 'owner' ? 'Drafting & verifying...' : 'Record owner decision'}</span>
+                        <span>{actionBusy === 'owner' ? 'Drafting & verifying…' : (selectedRun.status === 'failed' || selectedRun.candidate?.abstention_kind === 'model_unavailable') ? 'Retry drafting' : 'Record owner decision'}</span>
                         <ArrowRight className="w-3.5 h-3.5" />
                       </button>
                     </div>
@@ -1135,7 +1145,7 @@ export const WorkflowsPage: React.FC = () => {
 
               {/* 3. Side-by-Side Obligations, Exact Diff & Independent Verification */}
               {(selectedRun.obligations || selectedRun.candidate || selectedRun.diff_artifact) && (
-                <div className="p-4 border border-ink-border rounded-panel bg-paper space-y-4">
+                <div ref={candidateSection} className="p-4 border border-ink-border rounded-panel bg-paper space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-[13.5px] font-semibold text-ink flex items-center gap-2">
                       <Cpu className="w-4 h-4 text-peacock" />

@@ -229,33 +229,20 @@ def list_aws_cli_profiles(aws_dir: Optional[Path] = None) -> List[str]:
     base = Path(aws_dir) if aws_dir else (Path.home() / ".aws")
     profiles: set[str] = set()
 
-    creds_path = base / "credentials"
-    if creds_path.exists() and creds_path.is_file():
-        cp = configparser.RawConfigParser()
+    for filename in ("credentials", "config"):
+        parser = configparser.RawConfigParser()
         try:
-            cp.read(creds_path, encoding="utf-8")
-            for sec in cp.sections():
-                name = sec.strip()
-                if name:
-                    profiles.add(name)
-        except Exception:
-            pass
-
-    cfg_path = base / "config"
-    if cfg_path.exists() and cfg_path.is_file():
-        cp = configparser.RawConfigParser()
-        try:
-            cp.read(cfg_path, encoding="utf-8")
-            for sec in cp.sections():
-                s = sec.strip()
-                if s == "default":
-                    profiles.add("default")
-                elif s.startswith("profile "):
-                    name = s[len("profile ") :].strip()
-                    if name:
-                        profiles.add(name)
-        except Exception:
-            pass
+            parser.read(base / filename, encoding="utf-8")
+        except (OSError, UnicodeError, configparser.Error):
+            continue
+        for section in parser.sections():
+            name = section.strip()
+            if filename == "config" and name != "default":
+                if not name.startswith("profile "):
+                    continue
+                name = name[len("profile "):].strip()
+            if name:
+                profiles.add(name)
 
     return sorted(profiles, key=lambda p: (0 if p == "default" else 1, p.lower()))
 

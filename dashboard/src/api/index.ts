@@ -1364,6 +1364,8 @@ export async function listWorkflowRunsApi(): Promise<{
   workspace_id: string;
   is_simulated: boolean;
   ollama_policy_enabled?: boolean;
+  workflow_hybrid_ready?: boolean;
+  workflow_reasoning_model?: string | null;
 }> {
   return apiJson('/api/workflows/runs', { label: 'Workflow runs' });
 }
@@ -1406,6 +1408,7 @@ export async function submitWorkflowOwnerDecisionApi(
     environment?: string;
     expiry_days?: number;
     rationale?: string;
+    repair_input?: string;
     execution_profile?: 'rules_only' | 'ollama';
     idempotency_key?: string;
     async_mode?: boolean;

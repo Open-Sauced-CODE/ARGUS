@@ -28,7 +28,6 @@ from local_engine.paths import find_opa_binary, get_policy_dir, get_vault_paths
 from local_engine.remediation import (
     S3_PUBLIC_RULES,
     build_unified_patch,
-    export_patch_file,
     find_git_root,
     git_apply_check,
     github_repo_from_remote,
@@ -41,7 +40,7 @@ from local_engine.workflow_store import (
     WorkflowStore,
     WorkspaceAccessError,
 )
-from local_engine import s3_contract
+from local_engine import agent_llm, s3_contract, workflow_repairs
 
 SUPPORTED_WORKFLOW_RULES = frozenset({"cis.s3_public_access_block", "dpdp.rule6_public_exposure"})
 APPROVED_OLLAMA_MODEL = "argus-m1-sft"
@@ -236,9 +235,10 @@ def run_investigation_worker(
                 "evidence_kind": "modeled",
                 "is_attack_path": bool(e.get("isAttackPath")),
                 "via_principals": sorted(set(via_roles)),
+                "access_scope": e.get("access_scope") or "unspecified",
             }
             modeled_relationships.append(rel)
-            if e.get("etype") == "CAN_ACCESS":
+            if e.get("etype") == "CAN_ACCESS" and e.get("access_scope") != "broad_or_other":
                 for rlabel in via_roles:
                     reader_principals.append(
                         {
@@ -351,9 +351,11 @@ def run_investigation_worker(
         unknowns.append("No IAM service-reader edge modeled in graph; verify whether any application reads this bucket.")
 
     interpretations = [
-        "Missing or incomplete S3 Public Access Block exposes the bucket to public ACLs or public bucket policies if configured.",
+        "Missing or incomplete S3 Public Access Block allows covered public ACLs or policies if configured."
+        if finding.get("rule_id") in SUPPORTED_WORKFLOW_RULES
+        else f"The source scanner raised {finding.get('rule_id')} for the reported Terraform resource.",
     ]
-    if reader_principals:
+    if reader_principals and finding.get("rule_id") in SUPPORTED_WORKFLOW_RULES:
         interpretations.append(
             f"Same-account IAM reader(s) ({', '.join(r['principal'] for r in reader_principals)}) use IAM identity policies, "
             "which S3 Public Access Block preserves when no public ACL/anonymous policy is relied upon."
@@ -579,6 +581,7 @@ def join_branch_outputs(
     declared_readers = list(source_ownership.get("approved_service_readers") or [])
     all_readers = sorted(set(declared_readers or modeled_readers))
 
+    operation = workflow_repairs.OPERATIONS.get(finding.get("rule_id"))
     obligations: List[Dict[str, Any]] = [
         {
             "id": "deny_public_access",
@@ -587,7 +590,13 @@ def join_branch_outputs(
             "status": "pending",
         }
     ]
-    if all_readers:
+    if operation:
+        obligations = [{
+            "id": "source_rule_check", "kind": "source_verification",
+            "description": f"Clear {finding.get('rule_id')} on the exact Terraform resource without introducing findings.",
+            "status": "pending",
+        }]
+    if all_readers and not operation:
         obligations.append(
             {
                 "id": "preserve_approved_read",
@@ -598,6 +607,12 @@ def join_branch_outputs(
                 "status": "pending",
             }
         )
+    if operation == "enable_database_encryption":
+        obligations.append({
+            "id": "database_migration", "kind": "post_deploy_check",
+            "description": "Review the Terraform plan, encrypted migration, backups and recovery before applying to an existing database.",
+            "status": "pending",
+        })
     if (investigation.get("flags") or {}).get("cross_account_detected") or source_ownership.get("external_dependency"):
         obligations.append(
             {
@@ -627,7 +642,10 @@ def join_branch_outputs(
         "principal": all_readers[0] if all_readers else None,
         "principals": all_readers,
         "intended_access_proposed": source_ownership.get("intended_access") or "private",
-        "proposed_obligation": "deny_public_access + preserve_approved_read" if all_readers else "deny_public_access",
+        "proposed_obligation": "source_rule_check" if operation else (
+            "deny_public_access + preserve_approved_read" if all_readers else "deny_public_access"
+        ),
+        "repair_input_label": workflow_repairs.INPUT_LABEL.get(operation),
         "expected_role": "data_owner",
         "suggested_actor": source_ownership.get("data_approver") or source_ownership.get("accountable_owner"),
         "code_reviewers": source_ownership.get("code_reviewers") or [],
@@ -701,6 +719,7 @@ def _draft_repair_candidate(
     retrieval_registry: Optional[RetrievalRegistry] = None,
     ollama_generator: Optional[Callable[[Dict[str, Any], str], List[Dict[str, Any]]]] = None,
     ollama_status_override: Optional[Dict[str, Any]] = None,
+    model_trace: Optional[Callable[[int, str, str], None]] = None,
 ) -> Dict[str, Any]:
     """Draft a Patch-IR candidate or structured abstention under strict deterministic boundaries."""
     rule_id = str(finding.get("rule_id") or "")
@@ -725,9 +744,10 @@ def _draft_repair_candidate(
         }
 
     # Pre-draft deterministic abstention checks
-    if rule_id not in SUPPORTED_WORKFLOW_RULES:
-        return abstain(f"Rule {rule_id!r} is outside the first supported S3 Public Access Block repair contract.")
-    if flags.get("already_compliant"):
+    operation = workflow_repairs.OPERATIONS.get(rule_id)
+    if rule_id not in SUPPORTED_WORKFLOW_RULES and (not operation or execution_profile != "ollama"):
+        return abstain(f"No {execution_profile} workflow repair contract for {rule_id}.")
+    if rule_id in SUPPORTED_WORKFLOW_RULES and flags.get("already_compliant"):
         return abstain("Bucket already has all four S3 Public Access Block settings enabled; no change needed.", kind="already_compliant")
     if owner_decision.get("decision") != "confirmed":
         return abstain(f"Owner decision is {owner_decision.get('decision')!r}; no automated repair drafted.", kind="owner_blocked")
@@ -742,6 +762,58 @@ def _draft_repair_candidate(
             "Cross-account or conditional policy / external business dependency detected; effective access cannot be proven by S3 Block Public Access alone.",
             kind="unsupported_condition",
         )
+
+    if operation:
+        model = agent_llm.reasoning_model(ollama_status_override)
+        if not model:
+            return abstain("The configured local reasoning model is unavailable.", kind="model_unavailable")
+        try:
+            supplied = workflow_repairs.validate_input(operation, owner_decision.get("repair_input") or "")
+        except ValueError as exc:
+            return abstain(str(exc), kind="owner_blocked")
+
+        trace = model_trace or (lambda *_: None)
+        observations = {
+            "open_policy_context": lambda: {
+                "candidate_operation": operation,
+                "owner_confirmed": True,
+                "input_requirements_met": True,
+                "tracked": bool(src_map.get("tracked")),
+                "external_dependency": bool(source_ownership.get("external_dependency")),
+            },
+        }
+        try:
+            selected = agent_llm.consult(
+                model=model,
+                objective=(
+                    "Inspect open_policy_context first. Then select the candidate operation when owner_confirmed, "
+                    "input_requirements_met and tracked are true and external_dependency is false. Otherwise abstain."
+                ),
+                context={"rule": rule_id, "allowed_operation": operation},
+                inspections=observations,
+                decisions=(operation, "abstain"),
+                trace=trace,
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            trace(5, "failed", f"Local repair model unavailable or invalid ({type(exc).__name__}).")
+            return abstain("The local repair model did not return an eligible proposal. Retry drafting or request human review.",
+                           kind="model_unavailable")
+        if selected == "abstain":
+            return abstain("The local model abstained. An owner can review the evidence or retry drafting.")
+        return {
+            "abstained": False,
+            "tier_used": "T1",
+            "generator_model": model,
+            "general_operation": {"operation": selected, "repair_input": supplied},
+            "patch_ir": {"finding_id": finding["finding_id"], "operation": selected},
+            "model_metadata": {
+                "model_name": model,
+                "model_digest": _get_ollama_model_digest(model),
+                "prompt_version": agent_llm.RUNTIME_VERSION,
+                "tool_version": agent_llm.RUNTIME_VERSION,
+                "projection_policy": "bounded-rule-and-evidence-metadata",
+            },
+        }
 
     # Privacy Airlock projection (fail closed)
     sanitized, airlock_receipt = _run_airlock_projection(finding)
@@ -899,6 +971,40 @@ def run_independent_verifier(
             "obligations": join_summary.get("obligations") or [],
             "reasons": [draft.get("reason") or "Repair worker abstained."],
             "diff_artifact": None,
+        }
+
+    if draft.get("general_operation"):
+        src_map = source_ownership.get("source_mapping") or {}
+        try:
+            result = workflow_repairs.render_and_check(finding, src_map, **draft["general_operation"])
+            checks = result["checks"]
+            reasons = [f"Source verification did not pass {name}." for name, passed in checks.items() if not passed]
+        except (OSError, ValueError, RuntimeError) as exc:
+            result = None
+            checks = {"general_source_verification": False}
+            reasons = [str(exc) if isinstance(exc, ValueError) else f"Source verification failed ({type(exc).__name__})."]
+        passed = bool(result and all(checks.values()))
+        artifact = None
+        if passed:
+            raw_diff = result["raw_diff"]
+            bound = dict(finding, patch_ir=draft["patch_ir"], diff={"before": src_map["base_sha"], "after": raw_diff})
+            artifact = {
+                "diff_text": raw_diff, "raw_diff": raw_diff,
+                "diff_hash": _sha256_text(raw_diff), "proposal_digest": proposal_digest(bound),
+                "tracked_files": result["tracked_files"], "summary": draft["general_operation"]["operation"],
+                **{k: src_map.get(k) for k in ("base_sha", "base_branch", "repo_root", "repo_url", "repo_owner", "repo_name")},
+            }
+        obligations = []
+        for entry in join_summary.get("obligations") or []:
+            if entry["id"] == "source_rule_check":
+                entry = dict(entry, status="pass" if passed else "fail", basis="source", detail=(
+                    "Independent pinned pre/post OPA scans cleared the exact source finding."
+                    if passed else " ".join(reasons)
+                ))
+            obligations.append(entry)
+        return {
+            "passed": passed, "eligible_for_pr": passed, "outcome": "pass" if passed else "fail",
+            "checks": checks, "obligations": obligations, "reasons": reasons, "diff_artifact": artifact,
         }
 
     policy_dir = get_policy_dir()
@@ -1340,7 +1446,7 @@ class WorkflowCoordinator:
             )
             try:
                 latest = self.store.get_run(run["run_id"], workspace_id=ws)
-                if latest["status"] not in ("cancelled", "failed"):
+                if latest["status"] == "drafting" and latest["revision"] == run["revision"]:
                     self.store.transition_run(
                         run["run_id"],
                         workspace_id=ws,
@@ -1532,6 +1638,37 @@ class WorkflowCoordinator:
             tool="run_source_ownership_worker",
         )
 
+        if run.get("execution_profile") == "ollama" and (model := agent_llm.reasoning_model()):
+            def trace_investigation(step: int, status: str, summary: str) -> None:
+                self._trace(run_id, workspace_id, step_id=f"investigation_model_{step}",
+                            agent="Local Investigation Agent", title="Inspect scoped evidence",
+                            status=status, thought=summary, tool="local_ollama")
+
+            try:
+                advisory = agent_llm.consult(
+                    model=model,
+                    objective="Inspect the scoped graph and authority summary. Select needs_review if evidence is incomplete; otherwise select evidence_reviewed.",
+                    context={"rule": finding["rule_id"]},
+                    inspections={
+                        "query_graph_neighbors": lambda: {
+                            "edge_types": sorted({r["etype"] for r in inv_out["model_relationships"]}),
+                            "modeled_reader_count": len(inv_out["reader_principals"]),
+                            "coverage": inv_out["coverage_overall"],
+                        },
+                        "read_ownership_context": lambda: {
+                            "tracked_source": bool(src_out.get("source_mapping", {}).get("tracked")),
+                            "authority": src_out.get("authority_status"),
+                            "ambiguous_candidates": len(src_out.get("duplicate_candidates") or []),
+                        },
+                    },
+                    decisions=("evidence_reviewed", "needs_review"),
+                    trace=trace_investigation,
+                    timeout=45,
+                )
+                inv_out["model_review"] = {"model": model, "result": advisory}
+            except (OSError, ValueError, KeyError, TypeError):
+                trace_investigation(5, "unresolved", "Local reasoning unavailable. Deterministic evidence remains in use.")
+
         self._trace(
             run_id,
             workspace_id,
@@ -1620,6 +1757,7 @@ class WorkflowCoordinator:
         environment: Optional[str] = None,
         expiry_days: int = 30,
         rationale: str = "",
+        repair_input: str = "",
         execution_profile: Optional[str] = None,
         graph_ctx: Optional[Dict[str, Any]] = None,
         ollama_generator: Optional[Callable[[Dict[str, Any], str], List[Dict[str, Any]]]] = None,
@@ -1646,8 +1784,12 @@ class WorkflowCoordinator:
 
         join_summary = copy.deepcopy(run.get("join_summary") or {})
         q = join_summary.get("owner_question") or {}
+        if not q:
+            raise WorkflowConflictError("Owner intent requires joined investigation and source evidence.")
+        if not isinstance(repair_input, str) or len(repair_input) > 150:
+            raise ValueError("Invalid owner-approved repair input.")
         pinned_principal = str(principal).strip() if principal is not None and str(principal).strip() else q.get("principal")
-        if pinned_principal:
+        if pinned_principal and run["rule_id"] in SUPPORTED_WORKFLOW_RULES:
             obs_list = list(join_summary.get("obligations") or [])
             found_read_ob = False
             for ob in obs_list:
@@ -1682,10 +1824,13 @@ class WorkflowCoordinator:
             "expires_at": expires_at,
             "rationale": str(rationale or "")[:500],
             "decided_at": _now_iso(),
+            "repair_input": repair_input.strip(),
         }
 
         # Changing owner intent invalidates any earlier approval/diff artifact
         profile = execution_profile or run.get("execution_profile") or "rules_only"
+        if profile not in ("rules_only", "ollama"):
+            raise ValueError("Unknown execution profile.")
         run = self.store.transition_run(
             run_id,
             workspace_id=workspace_id,
@@ -1694,6 +1839,8 @@ class WorkflowCoordinator:
             patch_state={
                 "execution_profile": profile,
                 "owner_decision": owner_record,
+                "worker_error": None,
+                "candidate": None,
                 "review_approval": None,
                 "diff_artifact": None,
                 "verification": None,
@@ -1825,6 +1972,12 @@ class WorkflowCoordinator:
 
         t_draft = self.store.create_task(run_id, node_id="repair_draft", expected_run_revision=run["revision"], lease_owner=f"repair-{profile}")
         t0 = time.monotonic()
+
+        def trace_repair(step: int, status: str, summary: str) -> None:
+            self._trace(run_id, workspace_id, step_id=f"repair_model_{step}",
+                        agent="Local Repair Agent", title="Choose a bounded repair",
+                        status=status, thought=summary, tool="local_ollama")
+
         draft = _draft_repair_candidate(
             finding=finding,
             join_summary=join_summary,
@@ -1836,6 +1989,7 @@ class WorkflowCoordinator:
             retrieval_registry=self.retrieval,
             ollama_generator=ollama_generator,
             ollama_status_override=ollama_status_override,
+            model_trace=trace_repair,
         )
         draft_ms = round((time.monotonic() - t0) * 1000.0, 2)
         draft_summary = {
@@ -1873,7 +2027,7 @@ class WorkflowCoordinator:
             observation=(
                 f"Fallback note: {draft.get('fallback_reason')}"
                 if draft.get("fallback_reason")
-                else f"Airlock receipt verified; no raw reasoning emitted."
+                else "Local candidate recorded. Only structured decisions are stored."
             ),
             tool="_draft_repair_candidate",
         )
@@ -2082,12 +2236,15 @@ class WorkflowCoordinator:
             raise WorkflowConflictError("Proposal changed after approval; marked stale.")
 
         if publish_mode == "patch_export":
-            exp = export_patch_file(
-                dict(run["finding_snapshot"], patch_ir=(run.get("candidate") or {}).get("patch_ir")),
-                exports_dir=exports_dir,
-            )
-            if not exp.get("ok"):
-                raise WorkflowConflictError(exp.get("error") or "Patch export failed.")
+            from local_engine.paths import get_exports_dir
+
+            path = Path(exports_dir or get_exports_dir()) / f"{run_id}-{art['diff_hash'][:12]}.patch"
+            raw_diff = art.get("raw_diff") or ""
+            if not raw_diff or _sha256_text(raw_diff) != art["diff_hash"]:
+                raise WorkflowConflictError("Frozen diff hash did not match during export.")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw_diff.encode("utf-8"))
+            exp = {"patch_path": str(path)}
             return self.store.transition_run(
                 run_id,
                 workspace_id=workspace_id,
@@ -2174,6 +2331,9 @@ class WorkflowCoordinator:
             "",
             "This PR is intentionally opened as a **draft**; live cloud closure requires merge, deployment, and a fresh provider verification read.",
         ]
+        if finding["rule_id"] == "dpdp.rule6a_rds":
+            body_lines.extend(["", "Existing databases require an encrypted migration or replacement review. "
+                                "Review the Terraform plan, backup and recovery before applying."])
         body = "\n".join(body_lines)
 
         commit_res = prepare_isolated_commit(
@@ -2360,6 +2520,8 @@ class WorkflowCoordinator:
             target_resource_name=str(finding.get("resource_name") or ""),
             target_resource_address=finding.get("resource_address"),
             subpath=subpath,
+            **({"target_source_rel_path": (art.get("tracked_files") or [""])[0]}
+               if finding["rule_id"] in workflow_repairs.OPERATIONS else {}),
         )
         ev = self.store.add_evidence(
             run_id=run_id,
@@ -2490,6 +2652,8 @@ class WorkflowCoordinator:
                     target_resource_name=str(finding.get("resource_name") or ""),
                     target_resource_address=finding.get("resource_address"),
                     subpath=subpath,
+                    **({"target_source_rel_path": (art.get("tracked_files") or [""])[0]}
+                       if finding["rule_id"] in workflow_repairs.OPERATIONS else {}),
                 )
                 ev = self.store.add_evidence(
                     run_id=run_id,

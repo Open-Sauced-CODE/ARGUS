@@ -590,6 +590,7 @@ def _graph_to_dashboard_payload(
                 "etype": str(data.get("etype", "EDGE")),
                 "p": round(float(data.get("p", 0.5)), 3),
                 "isAttackPath": on_attack,
+                **({"access_scope": data["access_scope"]} if "access_scope" in data else {}),
             }
         )
     return {"nodes": nodes, "edges": edges}

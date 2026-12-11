@@ -721,6 +721,7 @@ export const ApprovalsPage: React.FC = () => {
                 >
                   <Workflow className="w-3.5 h-3.5" />
                   <span>Run agent workflow</span>
+                  {selectedFinding.workflow_repair_profile === 'ollama' && <span className="text-[11px]">· Hybrid repair</span>}
                 </Link>
               </div>
 

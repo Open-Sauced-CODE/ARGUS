@@ -42,6 +42,7 @@ export type FindingStatus = 'APPROVED' | 'NEEDS_REVIEW' | 'ESCALATED' | 'APPLIED
 export type AutoApplyStatus = 'APPROVED' | 'NEEDS_APPROVAL' | 'ESCALATED' | 'APPLIED';
 
 export interface iamFindings {
+  workflow_repair_profile?: "ollama";
   review_digest?: string;
   finding_id: string;
   rule_id: string;
@@ -1036,6 +1037,7 @@ export interface WorkflowRun {
   obligations?: WorkflowObligation[];
   owner_decision?: {
     decision: 'confirmed' | 'rejected' | 'disputed' | 'unknown' | string;
+    repair_input?: string;
     actor: string;
     role: string;
     environment?: string;
