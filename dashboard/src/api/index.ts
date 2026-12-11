@@ -31,6 +31,7 @@ import {
   CliFixResult,
   LastScanInfo,
   DataSourceKind,
+  WorkflowRun,
 } from '../types';
 
 import { useFindingsStore } from '../store/findingsStore';
@@ -1352,6 +1353,147 @@ export async function getCliFixApi(findingId: string): Promise<CliFixResult> {
     notes: body?.notes || '',
     supported: Boolean(body?.supported),
   };
+}
+
+// -----------------------------------------------------------------------------
+// MULTI-AGENT REMEDIATION WORKFLOWS
+// -----------------------------------------------------------------------------
+
+export async function listWorkflowRunsApi(): Promise<{
+  runs: WorkflowRun[];
+  workspace_id: string;
+  is_simulated: boolean;
+}> {
+  return apiJson('/api/workflows/runs', { label: 'Workflow runs' });
+}
+
+export async function getWorkflowRunApi(runId: string): Promise<WorkflowRun> {
+  return apiJson<WorkflowRun>(`/api/workflows/runs/${encodeURIComponent(runId)}`, {
+    label: 'Workflow run detail',
+  });
+}
+
+export async function getWorkflowEvidenceApi(runId: string, evidenceId: string): Promise<any> {
+  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}`, {
+    label: 'Workflow evidence',
+  });
+}
+
+export async function startWorkflowRunApi(payload: {
+  finding_id: string;
+  execution_profile?: 'rules_only' | 'ollama';
+  idempotency_key?: string;
+}): Promise<{ success: boolean; created: boolean; run: WorkflowRun }> {
+  return apiJson('/api/workflows/runs', {
+    method: 'POST',
+    body: payload,
+    label: 'Start remediation workflow',
+  });
+}
+
+export async function submitWorkflowOwnerDecisionApi(
+  runId: string,
+  payload: {
+    expected_revision: number;
+    decision: 'confirmed' | 'rejected' | 'disputed' | 'unknown';
+    actor: string;
+    role?: string;
+    intended_access?: string;
+    principal?: string | null;
+    environment?: string;
+    expiry_days?: number;
+    rationale?: string;
+    execution_profile?: 'rules_only' | 'ollama';
+    idempotency_key?: string;
+  }
+): Promise<{ success: boolean; run: WorkflowRun }> {
+  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/owner-decision`, {
+    method: 'POST',
+    body: payload,
+    label: 'Submit owner decision',
+  });
+}
+
+export async function approveWorkflowReviewApi(
+  runId: string,
+  payload: {
+    expected_revision: number;
+    reviewer: string;
+    reviewer_role: string;
+    diff_hash: string;
+    proposal_digest: string;
+    destination_repo?: string;
+    idempotency_key?: string;
+  }
+): Promise<{ success: boolean; run: WorkflowRun }> {
+  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/review-approve`, {
+    method: 'POST',
+    body: payload,
+    label: 'Approve workflow review',
+  });
+}
+
+export async function publishWorkflowDraftApi(
+  runId: string,
+  payload: {
+    expected_revision: number;
+    reviewer: string;
+    reviewer_role: string;
+    publish_mode: 'draft_pr' | 'local_branch' | 'patch_export';
+    allowlisted_repo?: string;
+    idempotency_key?: string;
+  }
+): Promise<{ success: boolean; run: WorkflowRun }> {
+  const res = await apiJson<{ success: boolean; run: WorkflowRun }>(
+    `/api/workflows/runs/${encodeURIComponent(runId)}/publish`,
+    {
+      method: 'POST',
+      body: payload,
+      label: 'Publish draft PR',
+    }
+  );
+  useWorkspaceStore.getState().bumpWorkspaceRevision();
+  return res;
+}
+
+export async function verifyWorkflowSourceApi(
+  runId: string,
+  payload: { expected_revision: number; repo_source?: string; subpath?: string; idempotency_key?: string }
+): Promise<{ success: boolean; run: WorkflowRun }> {
+  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/verify-source`, {
+    method: 'POST',
+    body: payload,
+    label: 'Verify PR branch source',
+  });
+}
+
+export async function verifyWorkflowDeploymentApi(
+  runId: string,
+  payload: {
+    expected_revision: number;
+    deployed_commit?: string;
+    provider_read?: Record<string, boolean>;
+    simulated?: boolean;
+    actor?: string;
+    idempotency_key?: string;
+  }
+): Promise<{ success: boolean; run: WorkflowRun }> {
+  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/verify-deployment`, {
+    method: 'POST',
+    body: payload,
+    label: 'Verify deployment',
+  });
+}
+
+export async function cancelWorkflowRunApi(
+  runId: string,
+  payload: { expected_revision: number; actor: string; reason?: string }
+): Promise<{ success: boolean; run: WorkflowRun }> {
+  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+    body: payload,
+    label: 'Cancel workflow run',
+  });
 }
 
 /** Copy text to the clipboard, falling back to a hidden textarea when the async API is blocked. */

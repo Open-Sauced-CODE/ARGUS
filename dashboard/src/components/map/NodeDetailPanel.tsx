@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { iamNodes, iamEdges, NodeKind, EdgeType, NodeMark } from '../../types';
 import { X, AlertTriangle, Shield, KeyRound, Database, FileText, User } from 'lucide-react';
 import { getNodeMarksApi, setNodeMarksApi } from '../../api';
@@ -356,8 +357,18 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
       </div>
 
       {/* Footer */}
-      <div className="px-4 py-2.5 border-t border-ink-border/40 text-[11px] text-ink-muted font-mono">
-        {incoming.length} in · {outgoing.length} out
+      <div className="px-4 py-2.5 border-t border-ink-border/40 text-[11px] text-ink-muted font-mono flex items-center justify-between gap-2">
+        <span>{incoming.length} in · {outgoing.length} out</span>
+        {localMode && (
+          <div className="flex items-center gap-2 font-sans">
+            <Link to={`/inventory?q=${encodeURIComponent(node.label)}`} className="text-peacock hover:underline font-medium">
+              Inventory
+            </Link>
+            <Link to="/workflows" className="text-peacock hover:underline font-medium">
+              Workflows
+            </Link>
+          </div>
+        )}
       </div>
     </aside>
   );

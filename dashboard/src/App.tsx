@@ -14,6 +14,7 @@ import { DocsPage } from './pages/DocsPage';
 import { DownloadsPage } from './pages/DownloadsPage';
 import { AssetReviewPage } from './pages/AssetReviewPage';
 import { InventoryPage } from './pages/InventoryPage';
+import { WorkflowsPage } from './pages/WorkflowsPage';
 import { PreviewLibrary, FeaturePreview, ConnectionsPage } from './pages/PlatformPages';
 import { SetupPage } from './pages/SetupPage';
 
@@ -31,7 +32,7 @@ export const App: React.FC = () => {
           <Route path="previews" element={<PreviewLibrary />} />
           <Route path="previews/:feature" element={<FeaturePreview />} />
           <Route path="data-security" element={<FeaturePreview feature="data-security" />} />
-          <Route path="workflows" element={<FeaturePreview feature="workflows" />} />
+          <Route path="workflows" element={<WorkflowsPage />} />
           <Route path="incidents" element={<FeaturePreview feature="incidents" />} />
           <Route path="setup" element={<SetupPage />} />
           <Route path="plan" element={<PlanPage />} />

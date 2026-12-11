@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useLiveData } from '../hooks/useLiveData';
 import { LocalDataNotice } from '../components/common/LocalDataNotice';
 import { Link, useSearchParams } from 'react-router-dom';
-import { getInitialGraph, getInitialInterdiction, getInterdiction, getGraph, isLocalBackend } from '../api';
+import { getInitialGraph, getInitialInterdiction, getInterdiction, getGraph, getLocalStatus, isLocalBackend } from '../api';
 import { iamNodes, iamEdges, iamRem, NodeKind, EdgeType, GraphPayload } from '../types';
 import { useBudgetStore } from '../store/budgetStore';
 import { useWorkspaceStore } from '../store/workspaceStore';
@@ -148,7 +148,32 @@ export const MapPage: React.FC = () => {
   // Selection state with searchParams
   const [searchParams, setSearchParams] = useSearchParams();
   const initialParam = searchParams.get('node');
+  const pinnedRev = searchParams.get('pinned_rev');
   const [selectedId, setSelectedId] = useState<string | null>(initialParam);
+
+  useEffect(() => {
+    const param = searchParams.get('node');
+    if (param && param !== selectedId) {
+      setSelectedId(param);
+    }
+  }, [searchParams, selectedId]);
+
+  const [liveRev, setLiveRev] = useState('');
+  useEffect(() => {
+    if (!pinnedRev || !isLocalBackend()) return;
+    let alive = true;
+    getLocalStatus()
+      .then((s) => {
+        if (alive) setLiveRev(s?.last_scan?.commit || s?.last_scan?.scan_id || '');
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [pinnedRev, workspaceRevision]);
+  const pinnedRevMismatch = Boolean(
+    pinnedRev && liveRev && pinnedRev !== liveRev && !pinnedRev.startsWith(liveRev)
+  );
 
   const selectedNode = useMemo(
     () => allNodes.find((n) => n.id === selectedId) ?? null,
@@ -233,6 +258,34 @@ export const MapPage: React.FC = () => {
           <p className="board-sub">Trace modeled relationships from entry points to protected assets.</p>
         </div>
       </div>
+
+      {pinnedRev && (
+        <div
+          role="status"
+          className={`p-3 rounded-panel border text-[13px] flex flex-wrap items-center justify-between gap-2 ${
+            pinnedRevMismatch
+              ? 'bg-saffron/15 border-saffron/40 text-ink'
+              : 'bg-paper border-peacock/40 text-ink'
+          }`}
+        >
+          <span>
+            {pinnedRevMismatch ? (
+              <>
+                Workflow pinned to scan revision <code className="font-mono">{pinnedRev.slice(0, 12)}</code>, but live graph is at{' '}
+                <code className="font-mono">{liveRev.slice(0, 12)}</code>. Relationships shown reflect the current workspace scan.
+              </>
+            ) : (
+              <>
+                Showing modeled graph relationships for workflow pinned revision{' '}
+                <code className="font-mono">{pinnedRev.slice(0, 12)}</code>.
+              </>
+            )}
+          </span>
+          <Link to="/workflows" className="text-peacock font-medium hover:underline">
+            Back to Workflows
+          </Link>
+        </div>
+      )}
 
       {isLocalBackend() && (loadError || !allNodes.length || !graphLive.loaded) && (
         <LocalDataNotice

@@ -1423,6 +1423,16 @@ resource "aws_iam_role_policy" "argus_scanner" {
                   >
                     Inspect Findings &rarr;
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      navigate('/workflows');
+                    }}
+                    className="px-2.5 py-1 bg-peacock text-paper rounded-control text-[11px] font-semibold hover:bg-peacock-hover"
+                  >
+                    Workflows &rarr;
+                  </button>
                 </div>
               </div>
             )}

@@ -187,3 +187,157 @@ def test_approval_keeps_the_finding_open(browser, tmp_path, monkeypatch):
         _goto(page, f"{agent['url']}/compliance")
         _assert_no_sample(page, "/compliance after approval")
         page.close()
+
+
+def test_import_classification_in_asset_review(browser, tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from backend.api_server import STATE
+    with argus_server("local_agent", tmp_path, monkeypatch) as agent:
+        resource = "arn:aws:s3:::fixture-records"
+        STATE.apply_scan_payload({"scan_id":"s3-fixture", "source_type":"aws", "account_ids":["111122223333"],
+            "regions":["us-east-1"], "target":"fixture", "inventory":[{"source":"live", "type":"aws_s3_bucket",
+            "resource_id":resource, "account_id":"111122223333", "region":"us-east-1", "name":"fixture-records",
+            "details":{"creation_time":"2026-01-01", "effective_exposure":"unknown"}}]}, scan_key="fixture")
+        page = browser.new_page()
+        _goto(page, f"{agent['url']}/asset-review")
+        page.get_by_text(resource, exact=True).wait_for()
+        now = datetime.now(timezone.utc)
+        row = {"account_id":"111122223333", "region":"us-east-1", "resource_id":resource,
+               "source":"owner_catalog", "record_id":"catalog-1", "revision":1, "value":"personal",
+               "inspection_scope":"owner_attestation", "observed_at":(now-timedelta(hours=1)).isoformat(),
+               "expires_at":(now+timedelta(days=1)).isoformat(), "retain_until":(now+timedelta(days=2)).isoformat()}
+        page.get_by_label("Import metadata JSON").set_input_files(
+            {"name":"evidence.json", "mimeType":"application/json", "buffer":json.dumps([row]).encode()})
+        page.get_by_text("Imported 1 observations.", exact=False).wait_for()
+        page.reload()
+        page.get_by_text(resource, exact=True).click()
+        page.get_by_text("Classification · personal", exact=False).wait_for()
+        page.close()
+
+
+def test_workflows_showcase_is_clearly_simulated(browser, tmp_path, monkeypatch):
+    with argus_server("cloud_showcase", tmp_path, monkeypatch) as showcase:
+        page = browser.new_page()
+        _goto(page, f"{showcase['url']}/workflows")
+        page.get_by_text("Simulated preview", exact=False).first.wait_for(timeout=15000)
+        page.get_by_text("wfr-showcase-payroll-001", exact=False).first.wait_for(timeout=15000)
+        assert page.get_by_role("button", name=re.compile("open github draft pr", re.I)).count() == 0
+        page.close()
+
+
+def test_multi_agent_workflow_browser_journey(browser, tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        pytest.skip("git is required for workflow E2E test")
+
+    repo = tmp_path / "e2e_client_repo"
+    (repo / ".argus").mkdir(parents=True)
+    (repo / "envs" / "staging").mkdir(parents=True)
+    (repo / ".argus" / "ownership.json").write_text(
+        json.dumps(
+            {
+                "buckets": {
+                    "e2e-payroll-staging": {
+                        "accountable_owner": "maya.patel@northstar-payroll.example",
+                        "environment": "staging",
+                        "intended_access": "private",
+                        "approved_readers": ["e2e-reporter-role"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (repo / "envs" / "staging" / "storage.tf").write_text(
+        '''
+resource "aws_s3_bucket" "payroll" {
+  bucket = "e2e-payroll-staging"
+  tags = {
+    DataClassification = "personal"
+    Environment        = "staging"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "payroll" {
+  bucket                  = aws_s3_bucket.payroll.id
+  block_public_acls       = false
+  block_public_policy     = false
+  ignore_public_acls      = false
+  restrict_public_buckets = false
+}
+
+resource "aws_iam_role" "reporter" {
+  name = "e2e-reporter-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ecs-tasks.amazonaws.com" } }]
+  })
+}
+
+resource "aws_iam_policy" "reporter_read" {
+  name = "e2e-reporter-read"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = "arn:aws:s3:::e2e-payroll-staging/*"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "attach" {
+  role       = aws_iam_role.reporter.name
+  policy_arn = aws_iam_policy.reporter_read.arn
+}
+''',
+        encoding="utf-8",
+    )
+    subprocess.run([git_bin, "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "config", "user.name", "E2E User"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "config", "user.email", "e2e@example.com"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "commit", "-m", "Initial E2E repo"], check=True, capture_output=True)
+
+    with argus_server("local_agent", tmp_path, monkeypatch) as agent:
+        scan = _api(agent["url"], "/api/scan/terraform", {"directory": str(repo), "region": "ap-south-1"})
+        assert scan.get("findings_count", 0) > 0
+        findings = _api(agent["url"], "/api/findings")
+        target = next(f for f in findings if f["rule_id"] == "cis.s3_public_access_block")
+
+        page = browser.new_page()
+        _goto(page, f"{agent['url']}/approvals?finding={target['finding_id']}")
+        page.get_by_role("link", name=re.compile("run agent workflow", re.I)).click()
+        page.wait_for_url(re.compile(r"/workflows\?finding="), timeout=15000)
+
+        page.get_by_role("button", name=re.compile("run workflow", re.I)).click()
+        page.get_by_text("1a. Investigation worker", exact=False).wait_for(timeout=15000)
+        page.get_by_text("1b. Source & ownership worker", exact=False).wait_for(timeout=15000)
+        page.get_by_text("e2e-reporter-role", exact=False).first.wait_for(timeout=15000)
+
+        page.get_by_role("button", name=re.compile("record owner decision", re.I)).click()
+        page.get_by_text("3. Candidate repair, independent obligations & exact diff", exact=False).wait_for(timeout=20000)
+        page.get_by_text("Diff SHA-256:", exact=False).wait_for(timeout=15000)
+
+        # Open in Graph preserves pinned revision banner
+        page.get_by_role("link", name=re.compile("open in graph", re.I)).click()
+        page.wait_for_url(re.compile(r"/map\?.*pinned_rev="), timeout=15000)
+        page.get_by_text("Showing modeled graph relationships for workflow pinned revision", exact=False).wait_for(timeout=15000)
+        page.get_by_role("link", name=re.compile("back to workflows", re.I)).click()
+        page.wait_for_url(re.compile(r"/workflows"), timeout=15000)
+
+        # Approve frozen diff and create local branch
+        page.get_by_role("button", name=re.compile("approve frozen diff", re.I)).click()
+        page.get_by_role("button", name=re.compile("create local branch", re.I)).click()
+        page.get_by_text("argus/wf-", exact=False).first.wait_for(timeout=15000)
+
+        # Refresh reconstructs persisted state from backend API
+        page.reload(wait_until="networkidle")
+        _dismiss_overlays(page)
+        page.get_by_text("Workflow runs (1)", exact=False).wait_for(timeout=15000)
+        page.get_by_text("Diff SHA-256:", exact=False).wait_for(timeout=15000)
+        _assert_no_sample(page, "/workflows after refresh")
+        page.close()

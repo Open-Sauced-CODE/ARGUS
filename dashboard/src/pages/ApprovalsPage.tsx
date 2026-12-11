@@ -39,6 +39,7 @@ import {
   RefreshCw,
   AlertTriangle,
   X,
+  Workflow,
 } from 'lucide-react';
 
 const REMEDIATION_BADGES: Record<string, { label: string; className: string }> = {
@@ -710,6 +711,13 @@ export const ApprovalsPage: React.FC = () => {
                 >
                   <span>View privacy receipt</span>
                   <ExternalLink className="w-3.5 h-3.5" />
+                </Link>
+                <Link
+                  to={`/workflows?finding=${encodeURIComponent(selectedFinding.finding_id)}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control bg-lapis text-white hover:bg-lapis/90 text-[12.5px] font-medium"
+                >
+                  <Workflow className="w-3.5 h-3.5" />
+                  <span>Run agent workflow</span>
                 </Link>
               </div>
 

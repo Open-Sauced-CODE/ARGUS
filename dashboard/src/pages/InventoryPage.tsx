@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { AlertCircle, AlertTriangle, Boxes, RefreshCw, Search, Cloud, ChevronRight, X } from 'lucide-react';
 
 import { getInventoryApi, getInitialGraph, timeAgo } from '../api';
@@ -32,7 +32,13 @@ export const InventoryPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [query, setQuery] = useState('');
+  const [searchParams] = useSearchParams();
+  const pinnedRev = searchParams.get('pinned_rev');
+  const urlQuery = searchParams.get('q') || '';
+  const [query, setQuery] = useState(urlQuery);
+  useEffect(() => {
+    if (urlQuery) setQuery(urlQuery);
+  }, [urlQuery]);
   const [typeFilter, setTypeFilter] = useState('');
   const [accountFilter, setAccountFilter] = useState('');
   const [regionFilter, setRegionFilter] = useState('');
@@ -119,6 +125,32 @@ export const InventoryPage: React.FC = () => {
       <div className="board-heading"><div><h1>Resource inventory</h1>
       <p className="board-sub">{showcase ? 'Sample graph entities · Fictional showcase inventory' : lastScan ? 'Local inventory · '+lastScan.target : 'Your local scan inventory'}</p></div>
       <Link className="console-btn" to="/connections">Connections <ChevronRight size={15}/></Link></div>
+      {pinnedRev && (
+        <div
+          role="status"
+          className={`p-3 rounded-panel border text-[13px] flex flex-wrap items-center justify-between gap-2 ${
+            lastScan?.commit && pinnedRev !== lastScan.commit && !pinnedRev.startsWith(lastScan.commit)
+              ? 'bg-saffron/15 border-saffron/40 text-ink'
+              : 'bg-paper border-peacock/40 text-ink'
+          }`}
+        >
+          <span>
+            {lastScan?.commit && pinnedRev !== lastScan.commit && !pinnedRev.startsWith(lastScan.commit) ? (
+              <>
+                Workflow pinned to source revision <code className="font-mono">{pinnedRev.slice(0, 12)}</code>; live inventory reflects{' '}
+                <code className="font-mono">{lastScan.commit.slice(0, 12)}</code>.
+              </>
+            ) : (
+              <>
+                Filtered from workflow pinned at source revision <code className="font-mono">{pinnedRev.slice(0, 12)}</code>.
+              </>
+            )}
+          </span>
+          <Link to="/workflows" className="text-peacock font-medium hover:underline">
+            Back to Workflows
+          </Link>
+        </div>
+      )}
       {error && (
         <div
           role="alert"

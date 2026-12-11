@@ -317,6 +317,7 @@ export interface LastScanInfo {
   scanned_at: string;
   source_type: string;
   target: string;
+  commit?: string;
   account_ids?: string[];
   regions?: string[];
 }
@@ -944,5 +945,186 @@ export interface CliFixResult {
   notes: string;
   supported: boolean;
 }
+
+export interface WorkflowObservation {
+  id: string;
+  kind: 'config_evidence' | 'modeled_edge' | 'observed_activity' | string;
+  source_revision?: string | null;
+  citation?: string;
+  detail: string;
+}
+
+export interface WorkflowObligation {
+  id: string;
+  kind: string;
+  description: string;
+  status: 'pass' | 'fail' | 'unresolved' | 'pending' | string;
+  basis?: string;
+  detail?: string;
+  principal?: string;
+  principals?: string[];
+}
+
+export interface WorkflowRun {
+  run_id: string;
+  workspace_id: string;
+  scan_id?: string | null;
+  source_revision?: string | null;
+  finding_id: string;
+  rule_id: string;
+  resource_id?: string | null;
+  resource_name?: string | null;
+  resource_address?: string | null;
+  template_id: string;
+  template_version: number;
+  template_digest?: string;
+  status: string;
+  revision: number;
+  is_simulated: boolean;
+  execution_profile: 'rules_only' | 'ollama' | 'simulated' | string;
+  created_at: string;
+  updated_at: string;
+  repo_meta?: {
+    repo_root?: string | null;
+    repo_url?: string | null;
+    base_branch?: string | null;
+    base_sha?: string | null;
+  };
+  finding_snapshot?: Record<string, any>;
+  investigation?: {
+    worker: string;
+    status: string;
+    affected_resource?: Record<string, any>;
+    observations?: WorkflowObservation[];
+    model_relationships?: Array<Record<string, any>>;
+    reader_principals?: Array<Record<string, any>>;
+    plausible_interpretations?: string[];
+    unknowns?: string[];
+    evidence_id?: string;
+  };
+  source_ownership?: {
+    worker: string;
+    status: string;
+    authority_status?: string;
+    environment?: string | null;
+    service?: string | null;
+    accountable_owner?: string | null;
+    data_approver?: string | null;
+    code_reviewers?: string[];
+    codeowners_authority?: string;
+    intended_access?: string | null;
+    approved_service_readers?: string[];
+    external_dependency?: string | null;
+    duplicate_candidates?: Array<Record<string, any>>;
+    uncertainty_reasons?: string[];
+    source_mapping?: Record<string, any>;
+    evidence_id?: string;
+  };
+  join_summary?: Record<string, any>;
+  obligations?: WorkflowObligation[];
+  owner_decision?: {
+    decision: 'confirmed' | 'rejected' | 'disputed' | 'unknown' | string;
+    actor: string;
+    role: string;
+    environment?: string;
+    principal?: string | null;
+    resource?: string | null;
+    intended_access?: string;
+    evidence_revision?: string | null;
+    expires_at?: string;
+    rationale?: string;
+    decided_at?: string;
+  };
+  candidate?: {
+    abstained: boolean;
+    abstention_kind?: string | null;
+    reason?: string | null;
+    tier_used?: string;
+    generator_model?: string;
+    fallback_reason?: string | null;
+    patch_ir?: Record<string, any>;
+    airlock_receipt?: Record<string, any>;
+    rag_trace?: Record<string, any> | null;
+    model_metadata?: Record<string, any> | null;
+    latency_ms?: number;
+  };
+  verification?: {
+    passed: boolean;
+    eligible_for_pr: boolean;
+    outcome: string;
+    checks?: Record<string, any>;
+    reasons?: string[];
+    evidence_id?: string;
+  };
+  diff_artifact?: {
+    diff_text: string;
+    raw_diff?: string;
+    diff_hash: string;
+    proposal_digest: string;
+    tracked_files: string[];
+    summary?: string;
+    base_sha?: string | null;
+    base_branch?: string | null;
+    repo_root?: string | null;
+    repo_url?: string | null;
+    repo_owner?: string | null;
+    repo_name?: string | null;
+    hcl_validation?: string;
+  } | null;
+  review_approval?: {
+    reviewer: string;
+    reviewer_role: string;
+    approved_at: string;
+    diff_hash: string;
+    proposal_digest: string;
+    destination?: string;
+  } | null;
+  publication?: {
+    mode?: string;
+    repo_owner?: string | null;
+    repo_name?: string | null;
+    base_branch?: string | null;
+    base_sha?: string | null;
+    branch?: string | null;
+    commit_sha?: string | null;
+    pushed?: boolean;
+    branch_pushed?: boolean;
+    pr_number?: number | null;
+    pr_url?: string | null;
+    compare_url?: string | null;
+    draft?: boolean;
+    changed_files?: string[];
+    reconciled?: boolean;
+    delivery_uncertain?: boolean;
+    completed_after_cancel?: boolean;
+    error?: string | null;
+    published_at?: string;
+  } | null;
+  worker_error?: string | null;
+  closure?: {
+    source_verified?: boolean;
+    source_verification?: Record<string, any>;
+    deployment_verified?: boolean;
+    deployment_state?: string;
+    deployment_receipt?: Record<string, any>;
+  } | null;
+  timeline?: Array<{
+    at: string;
+    revision: number;
+    event: string;
+    detail: string;
+  }>;
+  tasks?: Array<Record<string, any>>;
+  effects?: Array<Record<string, any>>;
+  evidence_refs?: Array<{
+    evidence_id: string;
+    kind: string;
+    source_revision?: string | null;
+    title: string;
+    summary: string;
+    created_at: string;
+  }>;
+}
+
 
 
