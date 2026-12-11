@@ -42,20 +42,10 @@ export const OnboardingTutorial: React.FC<OnboardingTutorialProps> = ({
       if (location.pathname !== '/') {
         navigate('/');
       }
-      return;
-    }
-    const hasSeen = localStorage.getItem('argus_tutorial_completed_v3');
-    if (!hasSeen) {
-      const timer = setTimeout(() => {
-        setIsOpen(true);
-        setIsMinimized(false);
-      }, 600);
-      return () => clearTimeout(timer);
     }
   }, [forceOpen, isTourOpen]);
 
   const handleClose = () => {
-    localStorage.setItem('argus_tutorial_completed_v3', 'true');
     setIsOpen(false);
     closeTour();
     if (onClose) onClose();

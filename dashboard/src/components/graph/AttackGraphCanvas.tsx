@@ -555,7 +555,7 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
           ctx.font = '600 12px "Hanken Grotesk", sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
-          ctx.fillText('CROWN JEWEL', pos.x, pos.y + s + 22);
+          if (!compact) ctx.fillText('CROWN JEWEL', pos.x, pos.y + s + 22);
         } else if (node.isEntry) {
           ctx.fillStyle = '#0A2E33';
           ctx.strokeStyle = '#BE3144';
@@ -571,7 +571,7 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
           ctx.font = '600 12px "Hanken Grotesk", sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
-          ctx.fillText('ENTRY POINT', pos.x, pos.y + nodeRadius + 22);
+          if (!compact) ctx.fillText('ENTRY POINT', pos.x, pos.y + nodeRadius + 22);
         } else {
           let fillCol = '#13474F';
           let strokeCol = '#1B5058';
@@ -602,11 +602,24 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
         }
 
         ctx.fillStyle = '#F9FAF8';
-        ctx.font = '500 13px "Hanken Grotesk", sans-serif';
+        ctx.font = compact ? '500 11px "Hanken Grotesk", sans-serif' : '500 13px "Hanken Grotesk", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         const labelY = node.isCrownJewel ? pos.y + 24 : pos.y + nodeRadius + 4;
-        ctx.fillText(node.label, pos.x, labelY);
+        if (!compact) {
+          ctx.fillText(node.label, pos.x, labelY);
+        } else if (width >= 520 || isSelected || isHovered) {
+          // Closely spaced points share the overview canvas. Keep the full label
+          // in the accessible node control and the selected entity footer.
+          const limit = width >= 520 ? 60 : 108;
+          let label = node.label;
+          if (ctx.measureText(label).width > limit) {
+            while (label.length && ctx.measureText(label + '…').width > limit) label = label.slice(0, -1);
+            label += '…';
+          }
+          const half = ctx.measureText(label).width / 2;
+          ctx.fillText(label, Math.max(half + 3, Math.min(width - half - 3, pos.x)), labelY);
+        }
 
         ctx.restore();
       });

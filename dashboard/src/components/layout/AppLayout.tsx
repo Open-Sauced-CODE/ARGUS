@@ -83,7 +83,7 @@ export const AppLayout: React.FC = () => {
   const isFullBleed = location.pathname === '/map';
 
   return (
-    <div className="flex h-screen bg-mist text-ink overflow-hidden">
+    <div className="console-shell flex h-screen bg-mist text-ink overflow-hidden">
       {/* Left Navigation Rail */}
       <NavRail
         approvalsCount={pendingCount}
@@ -101,7 +101,7 @@ export const AppLayout: React.FC = () => {
             <Outlet key={runtimeTarget} />
           </main>
         ) : (
-          <main className="flex-1 px-8 py-4 w-full max-w-7xl mx-auto overflow-y-auto">
+          <main className="flex-1 console-page w-full mx-auto overflow-y-auto">
             <Outlet key={runtimeTarget} />
           </main>
         )}

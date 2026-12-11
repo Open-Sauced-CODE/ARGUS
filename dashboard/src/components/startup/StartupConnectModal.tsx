@@ -97,6 +97,7 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
   const [orgName, setOrgName] = useState(tenant.orgName || 'SwasthyaPay Technologies Pvt Ltd');
   const [awsAccountId, setAwsAccountId] = useState(tenant.awsAccountId || '987654321098');
   const [region, setRegion] = useState(tenant.region || 'ap-south-1');
+  const [assetAdvisories, setAssetAdvisories] = useState(false);
   const [iamRoleArn, setIamRoleArn] = useState('');
   const [externalId, setExternalId] = useState(tenant.externalId || 'argus-tnt-9021-mumbai');
   const [ollamaEndpoint, setOllamaEndpoint] = useState(tenant.ollamaEndpoint || 'http://localhost:11434');
@@ -451,6 +452,7 @@ export const StartupConnectModal: React.FC<StartupConnectModalProps> = ({
       externalId: primary.externalId,
       region: awsRegions[0],
       regions: awsRegions,
+      assetAdvisories,
       orgName: orgName || undefined,
     };
     if (extras.length > 0) {
@@ -1213,6 +1215,10 @@ resource "aws_iam_role_policy" "argus_scanner" {
                   </div>
                 </div>
 
+                <label className="flex items-center gap-2 text-sm text-ink">
+                  <input type="checkbox" checked={assetAdvisories} onChange={e => setAssetAdvisories(e.target.checked)} />
+                  Include EBS volumes, Elastic IPs and database snapshots in asset review
+                </label>
                 <div className="p-3 bg-mist/40 border border-ink-border rounded-xl space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-ink">Additional accounts (optional role ARNs)</span>

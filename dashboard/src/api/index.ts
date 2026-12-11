@@ -481,7 +481,7 @@ export async function getApprovals(): Promise<iamFindings[]> {
  * data) is the decision kept in this browser, and the result says so (`offline: true`).
  */
 export async function approveFinding(
-  id: string
+  id: string, reviewDigest?: string
 ): Promise<{ success: boolean; finding?: iamFindings; offline?: boolean }> {
   const base = getApiBase();
   const { bumpWorkspaceRevision } = useWorkspaceStore.getState();
@@ -490,7 +490,7 @@ export async function approveFinding(
     res = await apiFetch(`${base}/api/approvals/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ finding_id: id }),
+      body: JSON.stringify({ finding_id: id, review_digest: reviewDigest }),
     });
   } catch (err: any) {
     const { dataOrigin } = useWorkspaceStore.getState();
@@ -1134,6 +1134,7 @@ export interface GithubScanRequest {
 }
 
 export interface AwsScanRequest {
+  assetAdvisories?: boolean;
   profile?: string;
   roleArn?: string;
   externalId?: string;

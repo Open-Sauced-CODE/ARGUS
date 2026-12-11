@@ -351,7 +351,7 @@ export const ApprovalsPage: React.FC = () => {
     setApproving(true);
     const nextIdx = pendingQueue.findIndex((f) => f.finding_id === id);
     try {
-      const res = await apiApproveFinding(id);
+      const res = await apiApproveFinding(id, allKnown.find((f) => f.finding_id === id)?.review_digest);
       setConfirmationMessage(
         res.offline
           ? 'Approved, awaiting verification (recorded in this browser only: no ARGUS engine is reachable). Nothing is deployed.'

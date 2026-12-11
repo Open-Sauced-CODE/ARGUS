@@ -42,6 +42,7 @@ export type FindingStatus = 'APPROVED' | 'NEEDS_REVIEW' | 'ESCALATED' | 'APPLIED
 export type AutoApplyStatus = 'APPROVED' | 'NEEDS_APPROVAL' | 'ESCALATED' | 'APPLIED';
 
 export interface iamFindings {
+  review_digest?: string;
   finding_id: string;
   rule_id: string;
   rule_title?: string;

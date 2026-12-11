@@ -15,6 +15,7 @@ import {
   Download,
   Boxes,
   Stethoscope,
+  Database, Workflow, Cable, Radar, FlaskConical,
 } from 'lucide-react';
 import { Logo } from '../common/LogoMark';
 import { useWorkspaceStore } from '../../store/workspaceStore';
@@ -25,16 +26,20 @@ interface NavRailProps {
 }
 
 export const NavRail: React.FC<NavRailProps> = ({
-  approvalsCount = 9,
+  approvalsCount = 0,
   onOpenTutorial,
 }) => {
   const { runtimeTarget, serverHealth, healthOk, localStatus, dataOrigin } = useWorkspaceStore();
 
   const workspaceItems = [
     { to: '/', label: 'Overview', icon: Home, end: true },
-    { to: '/pipeline', label: 'Live Pipeline', icon: Activity, badge: 'Live' },
+    { to: '/pipeline', label: 'Live Pipeline', icon: Activity },
     { to: '/map', label: 'Attack Map', icon: MapIcon },
     { to: '/inventory', label: 'Inventory', icon: Boxes },
+    { to: '/asset-review', label: 'Asset review', icon: ShieldCheck },
+    { to: '/data-security', label: 'Data security', icon: Database },
+    { to: '/incidents', label: 'Incidents', icon: Radar },
+    { to: '/workflows', label: 'Workflows', icon: Workflow },
     { to: '/plan', label: 'Plan (MILP)', icon: Route },
     { to: '/compliance', label: 'Compliance', icon: ShieldCheck },
     {
@@ -47,11 +52,13 @@ export const NavRail: React.FC<NavRailProps> = ({
   ];
 
   const platformItems = [
+    { to: '/connections', label: 'Connections', icon: Cable },
+    { to: '/previews', label: 'Feature previews', icon: FlaskConical },
     { to: '/setup', label: 'Setup & Health', icon: Stethoscope },
-    { to: '/results', label: 'Results & OOF', icon: BarChart3, badge: '95.2%' },
+    { to: '/results', label: 'Results & OOF', icon: BarChart3 },
     { to: '/architecture', label: 'Architecture', icon: Cpu },
     { to: '/docs', label: 'Documentation', icon: BookOpen },
-    { to: '/downloads', label: 'Versions & .exe', icon: Download, badge: 'v2.0' },
+    { to: '/downloads', label: 'Versions & .exe', icon: Download },
   ];
 
   // Real engine health (from /api/health polling + local status), not a static indicator.
@@ -117,6 +124,7 @@ export const NavRail: React.FC<NavRailProps> = ({
             key={item.to}
             to={item.to}
             end={item.end}
+            title={item.label} aria-label={item.label}
             className={({ isActive }) => `
               group relative flex items-center justify-between px-3 py-2 rounded-control text-[13.5px] font-medium transition-colors duration-150
               ${
@@ -135,7 +143,7 @@ export const NavRail: React.FC<NavRailProps> = ({
                       isActive ? 'text-paper' : 'text-ink-muted group-hover:text-ink'
                     }`}
                   />
-                  <span className="truncate">{item.label}</span>
+                  <span className="rail-label truncate">{item.label}</span>
                 </div>
 
                 {item.badge !== undefined && (
@@ -161,7 +169,7 @@ export const NavRail: React.FC<NavRailProps> = ({
   );
 
   return (
-    <aside className="w-60 flex-shrink-0 flex flex-col justify-between border-r border-ink-border/60 bg-paper py-5 px-3.5 h-screen overflow-y-auto select-none">
+    <aside className="console-rail w-60 flex-shrink-0 flex flex-col justify-between border-r border-ink-border/60 bg-paper py-5 px-3.5 h-screen overflow-y-auto select-none">
       <div>
         {/* Brand Header */}
         <div className="px-2 mb-6">

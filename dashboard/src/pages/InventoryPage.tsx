@@ -1,14 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { AlertCircle, AlertTriangle, Boxes, RefreshCw, Search, Cloud, Download } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { AlertCircle, AlertTriangle, Boxes, RefreshCw, Search, Cloud, ChevronRight, X } from 'lucide-react';
 
-import { getInventoryApi, timeAgo } from '../api';
+import { getInventoryApi, getInitialGraph, timeAgo } from '../api';
 import { InventoryPayload, InventoryRow } from '../types';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { FooterTitleBlock } from '../components/layout/FooterTitleBlock';
 import { CoverageTable } from '../components/scan/CoverageTable';
 
-const SOURCE_LABELS: Record<string, string> = { iac: 'Terraform', live: 'Live AWS' };
+const SOURCE_LABELS: Record<string, string> = { iac: 'Terraform', live: 'Live AWS', sample: 'Sample graph' };
 
 function distinct(rows: InventoryRow[], key: (r: InventoryRow) => string | null | undefined): string[] {
   const set = new Set<string>();
@@ -20,7 +20,11 @@ function distinct(rows: InventoryRow[], key: (r: InventoryRow) => string | null 
 }
 
 export const InventoryPage: React.FC = () => {
-  const navigate = useNavigate();
+  const [selected, setSelected] = useState<InventoryRow | null>(null);
+  const drawer = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (selected) drawer.current?.showModal();
+  }, [selected]);
   const { runtimeTarget, serverHealth, workspaceRevision, openOnboardingModal } = useWorkspaceStore();
   const isLocalAgent = runtimeTarget === 'local' && serverHealth?.runtime_mode === 'local_agent';
 
@@ -52,7 +56,13 @@ export const InventoryPage: React.FC = () => {
     load();
   }, [isLocalAgent, workspaceRevision]);
 
-  const rows = data?.rows || [];
+  const showcase = runtimeTarget === 'cloud' && serverHealth?.runtime_mode !== 'local_agent';
+  const sampleRows = useMemo<InventoryRow[]>(() => showcase ? getInitialGraph().nodes.map(n => ({
+    resource_id:n.id, name:n.label, type:n.kind, source:'sample', node_id:n.id, kind:n.kind,
+    account_id:null, region:null, tags:{}, data_class:null, source_file:null, address:null,
+    is_entry:Boolean(n.isEntry), is_crown_jewel:Boolean(n.isCrownJewel), findings_count:0, risk:n.risk,
+  })) : [], [showcase]);
+  const rows = showcase ? sampleRows : data?.rows || [];
   const types = useMemo(() => distinct(rows, (r) => r.type), [rows]);
   const accounts = useMemo(() => distinct(rows, (r) => r.account_id), [rows]);
   const regions = useMemo(() => distinct(rows, (r) => r.region), [rows]);
@@ -103,60 +113,12 @@ export const InventoryPage: React.FC = () => {
 
   const selectClass = 'px-2.5 py-1.5 bg-paper border border-ink-border rounded-control text-xs text-ink min-w-0';
 
-  // ---------------------------------------------------------------------------
-  // Showcase / non-local runtime: inventory only exists on the local engine.
-  // ---------------------------------------------------------------------------
-  if (!isLocalAgent) {
-    return (
-      <div className="w-full space-y-6">
-        <section className="space-y-1.5 max-w-2xl">
-          <h1 className="font-headline text-3xl sm:text-4xl text-ink tracking-tight font-medium">
-            Your inventory lives on your machine.
-          </h1>
-          <p className="text-[15px] text-ink-muted">
-            The resource inventory is built by the ARGUS local engine from your own Terraform or read-only AWS scan. The public
-            showcase holds no customer resources.
-          </p>
-        </section>
-        <section className="border-y border-ink-border py-10 flex flex-col items-center text-center gap-3">
-          <Boxes className="w-8 h-8 text-ink-faint" strokeWidth={1.5} />
-          <p className="text-[14px] text-ink-muted max-w-md">
-            Install ARGUS Desktop, scan a Terraform folder, plan or AWS account, and every resource appears here with its type,
-            account, region, tags, entry-point and crown-jewel role, and findings.
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => navigate('/setup')}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-control bg-peacock text-paper font-medium text-[13.5px] hover:bg-peacock-hover transition-colors shadow-sm"
-            >
-              <Download className="w-4 h-4" />
-              <span>Get ARGUS on your machine</span>
-            </button>
-          </div>
-        </section>
-      </div>
-    );
-  }
-
   return (
-    <div className="w-full space-y-6">
-      {/* Header */}
-      <section className="space-y-1.5 max-w-3xl">
-        <h1 className="font-headline text-3xl sm:text-4xl text-ink tracking-tight font-medium">
-          {rows.length === 0
-            ? 'No resources scanned yet.'
-            : `${rows.length} ${rows.length === 1 ? 'resource' : 'resources'} in your last scan.`}
-        </h1>
-        <p className="text-[15px] text-ink-muted">
-          {lastScan
-            ? `From ${SOURCE_LABELS[lastScan.source_type] || lastScan.source_type} scan of ${lastScan.target}${
-                lastScan.scanned_at ? `, ${timeAgo(lastScan.scanned_at)}` : ''
-              }. Everything here was read on this device.`
-            : 'Scan a Terraform folder, a plan, a GitHub repository or a read-only AWS account to build the inventory.'}
-        </p>
-      </section>
-
+    <div className="board inventory-board">
+      <div className="crumb">Workspace <ChevronRight/> Inventory</div>
+      <div className="board-heading"><div><h1>Resource inventory</h1>
+      <p className="board-sub">{showcase ? 'Sample graph entities · Fictional showcase inventory' : lastScan ? 'Local inventory · '+lastScan.target : 'Your local scan inventory'}</p></div>
+      <Link className="console-btn" to="/connections">Connections <ChevronRight size={15}/></Link></div>
       {error && (
         <div
           role="alert"
@@ -245,6 +207,11 @@ export const InventoryPage: React.FC = () => {
             </div>
           )}
 
+          <div className="inventory-breakdown">
+            {[{label:'Resource types', values:types.map(type=>({label:type,count:rows.filter(r=>r.type===type).length,select:()=>setTypeFilter(type)}))},
+              {label:'Graph roles',values:[{label:'Entry points',count:entryCount,select:()=>setRoleFilter('entry')},{label:'Crown jewels',count:crownCount,select:()=>setRoleFilter('crown')}]},
+              {label:'Evidence sources',values:sources.map(source=>({label:SOURCE_LABELS[source] || source,count:rows.filter(r=>r.source===source).length,select:()=>setSourceFilter(source)}))}].map(group=><section key={group.label} className="workspace-panel"><div className="panel-heading"><span>{group.label}</span></div><div className="breakdown-list">{group.values.sort((a,b)=>b.count-a.count).map(v=><button key={v.label} onClick={v.select}><span>{v.label}</span><b>{v.count}</b></button>)}</div></section>)}
+          </div>
           {/* Filters */}
           <section className="flex flex-wrap items-center gap-2" aria-label="Inventory filters">
             <div className="relative flex-1 min-w-[200px]">
@@ -298,7 +265,7 @@ export const InventoryPage: React.FC = () => {
               <option value="">Any role</option>
               <option value="entry">Entry points</option>
               <option value="crown">Crown jewels</option>
-              <option value="findings">With findings ({withFindings})</option>
+              {!showcase && <option value="findings">With findings ({withFindings})</option>}
             </select>
             <button
               type="button"
@@ -327,7 +294,7 @@ export const InventoryPage: React.FC = () => {
                 {filtered.map((r) => (
                   <tr key={`${r.source}:${r.resource_id}`} className="align-top hover:bg-ink-border/20 transition-colors">
                     <td className="py-2.5 pr-3 max-w-[320px]">
-                      <p className="text-[13.5px] font-medium text-ink truncate">{r.name || r.resource_id}</p>
+                      <button className="resource-name" onClick={()=>setSelected(r)}>{r.name || r.resource_id}</button>
                       <p className="font-mono text-[11px] text-ink-muted truncate" title={r.resource_id}>
                         {r.address || r.resource_id}
                       </p>
@@ -371,7 +338,7 @@ export const InventoryPage: React.FC = () => {
                       </div>
                     </td>
                     <td className="py-2.5 text-right">
-                      {r.findings_count > 0 ? (
+                      {showcase ? '—' : r.findings_count > 0 ? (
                         <Link
                           to="/approvals"
                           className="text-[13px] font-semibold text-saffron-dark tabular-nums hover:underline"
@@ -393,13 +360,18 @@ export const InventoryPage: React.FC = () => {
         </>
       )}
 
+      <dialog ref={drawer} className="resource-drawer" onClose={()=>setSelected(null)} onClick={e=>{if(e.target===drawer.current) drawer.current?.close();}} aria-labelledby="resource-title">
+        {selected && <div className="drawer-body"><div className="panel-heading"><span>Resource details</span><button aria-label="Close details" onClick={()=>drawer.current?.close()}><X size={18}/></button></div>
+        <small>{SOURCE_LABELS[selected.source] || selected.source}</small><h2 id="resource-title">{selected.name}</h2><p className="resource-id">{selected.resource_id}</p><dl>{Object.entries({Type:selected.type,Account:selected.account_id,Region:selected.region,Classification:selected.data_class,'Graph role':[selected.is_entry && 'Entry point',selected.is_crown_jewel && 'Crown jewel'].filter(Boolean).join(', ') || 'Standard entity',...selected.tags}).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value || 'Unknown'}</dd></div>)}</dl>
+        {selected.node_id && <Link className="console-btn" to={'/map?node='+encodeURIComponent(selected.node_id)}>View on graph <ChevronRight size={15}/></Link>}</div>}
+      </dialog>
       {data?.coverage && <CoverageTable coverage={data.coverage} />}
 
       <FooterTitleBlock
-        scanId={lastScan?.scan_id || 'no scan yet'}
+        scanId={showcase ? 'Sample graph' : lastScan?.scan_id || 'no scan yet'}
         region={(lastScan?.regions && lastScan.regions.join(', ')) || ''}
         scannedTime={lastScan?.scanned_at ? timeAgo(lastScan.scanned_at) : '—'}
-        isOnDevice={true}
+        isOnDevice={!showcase}
       />
     </div>
   );
