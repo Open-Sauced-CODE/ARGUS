@@ -866,6 +866,10 @@ def build_remediation_hooks(
         warn("T2 remote tier is ON (ARGUS_T2_ENABLED=true): sanitized records may leave this machine.")
 
     def _airlock(rec: Dict[str, Any], rule: str):
+        from local_engine import s3_contract
+
+        if rule == s3_contract.RULE:
+            s3_contract.check_policy(policy_dir)
         return run_airlock(rec, rule, vault=vault, policy_dir=policy_dir)
 
     def _rehydrate(obj: Any, refs: Dict[str, str]) -> Any:
@@ -989,7 +993,7 @@ def finding_entry_from_outcome(
     if raw.get("plan_file"):
         entry["plan_file"] = raw.get("plan_file")
     if rule_id == "cis.s3_public_access_block" and entry["source"] == "live" and raw.get("resource_id"):
-        from policy import s3_contract
+        from local_engine import s3_contract
         entry["rule_contract"] = s3_contract.VERSION
         entry["policy_sha256"] = s3_contract.POLICY_SHA256
     entry["diff"] = render_hcl_diff(entry)

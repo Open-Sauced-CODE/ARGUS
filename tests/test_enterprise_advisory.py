@@ -11,7 +11,7 @@ from local_engine.coverage import absence_is_evidence
 from local_engine.review import proposal_digest
 from local_engine.scanners import aws_scanner as aws
 from backend.api_server import carry_over_findings
-from policy import s3_contract
+from local_engine import s3_contract
 from test_scan_jobs_api import local_server, fake_engine, _request
 
 
@@ -135,3 +135,33 @@ def test_rule_contract_refuses_inadequate_receipt():
 def test_exposure_needs_both_restriction_reads():
     assert aws._effective_s3_exposure({}, None, True)[0] == "unknown"
     assert aws._effective_s3_exposure(None, {}, True)[0] == "unknown"
+
+
+def test_s3_contract_check_policy_enforced(tmp_path, monkeypatch):
+    import shutil
+    from local_engine import workflow_engine
+
+    # Real policy directory passes contract verification
+    s3_contract.check_policy(workflow_engine.get_policy_dir())
+
+    # Tampered cis_s3_public_access_block.rego must be rejected even without altering frozen projection.py
+    bad_policy = tmp_path / "policy"
+    shutil.copytree(workflow_engine.get_policy_dir(), bad_policy)
+    target = bad_policy / s3_contract.POLICY_PATH
+    target.write_text(target.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="S3 rule changed"):
+        s3_contract.check_policy(bad_policy)
+
+    monkeypatch.setattr(workflow_engine, "get_policy_dir", lambda: bad_policy)
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    with pytest.raises(ValueError, match="S3 rule changed"):
+        workflow_engine._run_airlock_projection(
+            {
+                "finding_id": "F-TF-TEST",
+                "rule_id": s3_contract.RULE,
+                "resource_id": "arn:aws:s3:::example",
+                "resource_type": s3_contract.RESOURCE_TYPE,
+                "attributes": dict.fromkeys(s3_contract.FLAGS, False),
+            }
+        )

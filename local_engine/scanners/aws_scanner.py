@@ -19,7 +19,7 @@ from local_engine.scanners.terraform_scanner import (  # noqa: F401  (_fallback_
     normalize_tags,
 )
 
-from policy import s3_contract
+from local_engine import s3_contract
 from privacy.iam_guard import (
     fetch_identity_policy_documents,
     find_forbidden_permissions,

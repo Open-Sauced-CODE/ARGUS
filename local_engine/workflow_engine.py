@@ -39,7 +39,7 @@ from local_engine.workflow_store import (
     WorkflowStore,
     WorkspaceAccessError,
 )
-from policy import s3_contract
+from local_engine import s3_contract
 
 SUPPORTED_WORKFLOW_RULES = frozenset({"cis.s3_public_access_block", "dpdp.rule6_public_exposure"})
 APPROVED_OLLAMA_MODEL = "argus-m1-sft"
@@ -669,7 +669,10 @@ def _run_airlock_projection(finding: Dict[str, Any]) -> Tuple[Dict[str, Any], Di
         "resource_type": finding.get("resource_type") or "AWSS3Bucket",
         "attributes": dict(finding.get("attributes") or {}),
     }
-    return run_airlock(air_record, finding["rule_id"], vault=vault, policy_dir=get_policy_dir())
+    policy_dir = get_policy_dir()
+    if finding.get("rule_id") == s3_contract.RULE:
+        s3_contract.check_policy(policy_dir)
+    return run_airlock(air_record, finding["rule_id"], vault=vault, policy_dir=policy_dir)
 
 
 def _rehydrate_patch(patch: Dict[str, Any], receipt: Dict[str, Any]) -> Dict[str, Any]:

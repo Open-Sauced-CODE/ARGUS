@@ -296,7 +296,7 @@ def absence_is_evidence(
         return False, "the re-scan did not report what it covered"
     scope = finding_scope(finding)
     if finding.get("rule_contract") and scope["kind"] == "aws":
-        from policy import s3_contract
+        from local_engine import s3_contract
         receipt = ((coverage.get("scope") or {}).get("s3_public_block") or {}).get(scope["account_id"], {}).get(scope["resource_id"])
         if not receipt:
             return False, "no fresh bucket-level public access block observation"
