@@ -345,6 +345,7 @@ class WorkflowStore:
     # ------------------------------------------------------------------ runs
     def _row_to_run(self, row: sqlite3.Row) -> Dict[str, Any]:
         state = json.loads(row["state_json"])
+        state.setdefault("agent_trace", [])
         return {
             "run_id": row["run_id"],
             "workspace_id": row["workspace_id"],
@@ -587,6 +588,68 @@ class WorkflowStore:
                     pass
                 raise
         return self.get_run(run_id, workspace_id=workspace_id)
+
+    def record_trace_step(
+        self,
+        run_id: str,
+        *,
+        workspace_id: str,
+        step_id: str,
+        agent: str,
+        title: str,
+        status: str,
+        thought: str,
+        observation: Optional[str] = None,
+        tool: Optional[str] = None,
+        status_override: Optional[str] = None,
+    ) -> None:
+        """Upsert a structured agent thinking/execution step in state_json without bumping revision."""
+        now = _now_iso()
+        entry: Dict[str, Any] = {
+            "step_id": step_id,
+            "agent": agent,
+            "title": title,
+            "status": status,
+            "thought": str(thought or "")[:600],
+            "observation": str(observation)[:600] if observation else None,
+            "tool": tool,
+            "updated_at": now,
+        }
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status, revision, state_json FROM workflow_runs WHERE run_id=? AND workspace_id=?",
+                    (run_id, workspace_id),
+                ).fetchone()
+                if not row:
+                    conn.execute("COMMIT")
+                    return
+                if row["status"] == "cancelled":
+                    conn.execute("COMMIT")
+                    return
+                state = json.loads(row["state_json"])
+                trace = list(state.get("agent_trace") or [])
+                idx = next((i for i, item in enumerate(trace) if item.get("step_id") == step_id), None)
+                if idx is not None:
+                    entry["started_at"] = trace[idx].get("started_at") or now
+                    trace[idx] = entry
+                else:
+                    entry["started_at"] = now
+                    trace.append(entry)
+                state["agent_trace"] = trace[-40:]
+                next_status = status_override if (status_override and row["status"] != "cancelled") else row["status"]
+                conn.execute(
+                    "UPDATE workflow_runs SET status=?, updated_at=?, state_json=? WHERE run_id=? AND revision=?",
+                    (next_status, now, json.dumps(state, sort_keys=True), run_id, row["revision"]),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
 
     # ------------------------------------------------------------------ tasks & leases
     def create_task(

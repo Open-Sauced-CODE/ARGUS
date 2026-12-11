@@ -965,6 +965,18 @@ export interface WorkflowObligation {
   principals?: string[];
 }
 
+export interface WorkflowTraceStep {
+  step_id: string;
+  agent: string;
+  title: string;
+  status: 'in_progress' | 'completed' | 'failed' | 'unresolved' | 'blocked' | 'waiting' | string;
+  thought: string;
+  observation?: string | null;
+  tool?: string | null;
+  started_at?: string;
+  updated_at?: string;
+}
+
 export interface WorkflowRun {
   run_id: string;
   workspace_id: string;
@@ -1093,6 +1105,12 @@ export interface WorkflowRun {
     pr_url?: string | null;
     compare_url?: string | null;
     draft?: boolean;
+    state?: string;
+    merged?: boolean;
+    merge_commit_sha?: string | null;
+    merged_at?: string | null;
+    merged_by?: string | null;
+    last_synced_at?: string | null;
     changed_files?: string[];
     reconciled?: boolean;
     delivery_uncertain?: boolean;
@@ -1102,12 +1120,18 @@ export interface WorkflowRun {
   } | null;
   worker_error?: string | null;
   closure?: {
+    pr_merged?: boolean;
+    merged_at?: string | null;
+    merge_commit_sha?: string | null;
+    merged_by?: string | null;
+    merged_base_verification?: Record<string, any>;
     source_verified?: boolean;
     source_verification?: Record<string, any>;
     deployment_verified?: boolean;
     deployment_state?: string;
     deployment_receipt?: Record<string, any>;
   } | null;
+  agent_trace?: WorkflowTraceStep[];
   timeline?: Array<{
     at: string;
     revision: number;

@@ -1384,6 +1384,8 @@ export async function startWorkflowRunApi(payload: {
   finding_id: string;
   execution_profile?: 'rules_only' | 'ollama';
   idempotency_key?: string;
+  async_mode?: boolean;
+  step_delay_sec?: number;
 }): Promise<{ success: boolean; created: boolean; run: WorkflowRun }> {
   return apiJson('/api/workflows/runs', {
     method: 'POST',
@@ -1406,6 +1408,8 @@ export async function submitWorkflowOwnerDecisionApi(
     rationale?: string;
     execution_profile?: 'rules_only' | 'ollama';
     idempotency_key?: string;
+    async_mode?: boolean;
+    step_delay_sec?: number;
   }
 ): Promise<{ success: boolean; run: WorkflowRun }> {
   return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/owner-decision`, {
@@ -1427,11 +1431,16 @@ export async function approveWorkflowReviewApi(
     idempotency_key?: string;
   }
 ): Promise<{ success: boolean; run: WorkflowRun }> {
-  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/review-approve`, {
-    method: 'POST',
-    body: payload,
-    label: 'Approve workflow review',
-  });
+  const res = await apiJson<{ success: boolean; run: WorkflowRun }>(
+    `/api/workflows/runs/${encodeURIComponent(runId)}/review-approve`,
+    {
+      method: 'POST',
+      body: payload,
+      label: 'Approve workflow review',
+    }
+  );
+  useWorkspaceStore.getState().bumpWorkspaceRevision();
+  return res;
 }
 
 export async function publishWorkflowDraftApi(
@@ -1461,11 +1470,32 @@ export async function verifyWorkflowSourceApi(
   runId: string,
   payload: { expected_revision: number; repo_source?: string; subpath?: string; idempotency_key?: string }
 ): Promise<{ success: boolean; run: WorkflowRun }> {
-  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/verify-source`, {
-    method: 'POST',
-    body: payload,
-    label: 'Verify PR branch source',
-  });
+  const res = await apiJson<{ success: boolean; run: WorkflowRun }>(
+    `/api/workflows/runs/${encodeURIComponent(runId)}/verify-source`,
+    {
+      method: 'POST',
+      body: payload,
+      label: 'Verify PR branch source',
+    }
+  );
+  useWorkspaceStore.getState().bumpWorkspaceRevision();
+  return res;
+}
+
+export async function syncWorkflowPrApi(
+  runId: string,
+  payload?: { expected_revision?: number; repo_source?: string; subpath?: string; api_base?: string }
+): Promise<{ success: boolean; run: WorkflowRun; pr_status?: Record<string, any> }> {
+  const res = await apiJson<{ success: boolean; run: WorkflowRun; pr_status?: Record<string, any> }>(
+    `/api/workflows/runs/${encodeURIComponent(runId)}/sync-pr`,
+    {
+      method: 'POST',
+      body: payload || {},
+      label: 'Sync PR merge status',
+    }
+  );
+  useWorkspaceStore.getState().bumpWorkspaceRevision();
+  return res;
 }
 
 export async function verifyWorkflowDeploymentApi(
@@ -1479,11 +1509,16 @@ export async function verifyWorkflowDeploymentApi(
     idempotency_key?: string;
   }
 ): Promise<{ success: boolean; run: WorkflowRun }> {
-  return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/verify-deployment`, {
-    method: 'POST',
-    body: payload,
-    label: 'Verify deployment',
-  });
+  const res = await apiJson<{ success: boolean; run: WorkflowRun }>(
+    `/api/workflows/runs/${encodeURIComponent(runId)}/verify-deployment`,
+    {
+      method: 'POST',
+      body: payload,
+      label: 'Verify deployment',
+    }
+  );
+  useWorkspaceStore.getState().bumpWorkspaceRevision();
+  return res;
 }
 
 export async function cancelWorkflowRunApi(

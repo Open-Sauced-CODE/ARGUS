@@ -215,7 +215,8 @@
   border-radius: 5px;
 }
 
-.graph-zoom button:hover {
+.graph-zoom button:hover,
+.graph-zoom button[aria-pressed=true] {
   background: #e7f2ef;
   color: #0b6053;
 }

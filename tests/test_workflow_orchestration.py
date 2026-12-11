@@ -502,6 +502,7 @@ def _start_fake_github(state: _FakeGitHubState):
             self._send(404, {"message": "Unknown"})
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.fake_state = state  # type: ignore[attr-defined]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
@@ -1264,3 +1265,246 @@ resource "aws_iam_role_policy_attachment" "svc_attach" {
         run_id=run["run_id"], workspace_id="ws-alt", expected_revision=run["revision"], repo_source=str(bare_dir),
     )
     assert run["closure"]["source_verified"] is True
+
+
+def test_no_hardcoded_demo_identifiers_in_product_code():
+    """ARGUS runtime product code must remain repo-agnostic with no hardcoded demo org/bucket literals."""
+    import re
+    argus_root = Path(__file__).resolve().parents[1]
+    bad_hits = []
+    for sub in ("local_engine", "backend", "dashboard/src"):
+        for p in (argus_root / sub).rglob("*"):
+            if p.is_file() and p.suffix in (".py", ".ts", ".tsx", ".css"):
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                if re.search(r"northstar|Argus-Demo_Org", txt, re.I):
+                    bad_hits.append(str(p.relative_to(argus_root)))
+    assert not bad_hits, f"Hardcoded demo identifier found in product code: {bad_hits}"
+
+
+@needs_git
+def test_async_agent_trace_and_pr_merge_resolves_finding_and_approval(tmp_path, monkeypatch):
+    """Async agent trace streams dynamically for arbitrary repos, and syncing a merged PR moves finding to Verified."""
+    import time
+    monkeypatch.setenv("ARGUS_RUNTIME_MODE", "local_agent")
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_DISABLE_GIT_CREDENTIAL", "1")
+
+    # Build a completely unrelated arbitrary org repo (zero northstar/payroll references)
+    repo_dir = tmp_path / "kaveri_fin"
+    (repo_dir / ".argus").mkdir(parents=True)
+    (repo_dir / "infra").mkdir(parents=True)
+    (repo_dir / ".argus" / "ownership.json").write_text(
+        json.dumps(
+            {
+                "buckets": {
+                    "kaveri-settlement-uat": {
+                        "accountable_owner": "ananya@kaveri.example",
+                        "environment": "uat",
+                        "intended_access": "private",
+                        "approved_readers": ["kaveri-recon-job"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (repo_dir / "infra" / "storage.tf").write_text(
+        '''
+resource "aws_s3_bucket" "recon" {
+  bucket = "kaveri-settlement-uat"
+  tags = {
+    DataClassification = "confidential"
+    Environment        = "uat"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "recon_pab" {
+  bucket                  = aws_s3_bucket.recon.id
+  block_public_acls       = true
+  block_public_policy     = false
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_iam_role" "recon_job" {
+  name = "kaveri-recon-job"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ecs-tasks.amazonaws.com" } }]
+  })
+}
+
+resource "aws_iam_policy" "recon_read" {
+  name = "kaveri-recon-read"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = "${aws_s3_bucket.recon.arn}/*"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "recon_attach" {
+  role       = aws_iam_role.recon_job.name
+  policy_arn = aws_iam_policy.recon_read.arn
+}
+''',
+        encoding="utf-8",
+    )
+    bare_dir = tmp_path / "kaveri_remote.git"
+    _init_git_repo(repo_dir, bare_dir, remote_url_alias="https://github.com/KaveriFin/kaveri-infra.git")
+
+    gh_state = _FakeGitHubState(bare_dir, fail_first_post=False)
+    gh_srv, gh_url = _start_fake_github(gh_state)
+    monkeypatch.setenv("ARGUS_GITHUB_TOKEN", "test-token-only")
+    old_store = STATE.store
+    old_wf_cache = dict(STATE._wf_cache)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ArgusAppHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        STATE.store = LocalStateStore(tmp_path / "data" / "state.sqlite")
+        STATE._wf_cache.clear()
+        STATE.reset()
+
+        code, scan_resp = _api(base, "/api/scan/terraform", "POST", {"directory": str(repo_dir), "region": "ap-south-1"})
+        assert code == 200 and scan_resp.get("findings_count", 0) > 0
+
+        _, findings_before = _api(base, "/api/findings")
+        f_recon = next(f for f in findings_before if f["rule_id"] == "cis.s3_public_access_block")
+        fid = f_recon["finding_id"]
+
+        # Start workflow asynchronously -> returns investigating/awaiting with live agent_trace steps
+        code, start_resp = _api(
+            base,
+            "/api/workflows/runs",
+            "POST",
+            {"finding_id": fid, "execution_profile": "rules_only", "async_mode": True, "step_delay_sec": 0.05},
+        )
+        assert code == 201
+        run = start_resp["run"]
+        assert len(run.get("agent_trace") or []) >= 2
+
+        for _ in range(50):
+            _, cur = _api(base, f"/api/workflows/runs/{run['run_id']}")
+            if cur["status"] == "awaiting_owner":
+                run = cur
+                break
+            time.sleep(0.05)
+        assert run["status"] == "awaiting_owner"
+        trace_ids = [s["step_id"] for s in (run.get("agent_trace") or [])]
+        assert {"coord_scope", "investigation", "source_ownership", "evidence_join"} <= set(trace_ids)
+        assert any("kaveri" in (s.get("thought") or "").lower() for s in run["agent_trace"])
+        assert not any("northstar" in json.dumps(s).lower() for s in run["agent_trace"])
+
+        # Async owner decision -> transitions to ready_for_review with repair_draft + independent_verify trace
+        code, dec_resp = _api(
+            base,
+            f"/api/workflows/runs/{run['run_id']}/owner-decision",
+            "POST",
+            {
+                "expected_revision": run["revision"],
+                "decision": "confirmed",
+                "actor": "ananya@kaveri.example",
+                "intended_access": "private",
+                "principal": "kaveri-recon-job",
+                "async_mode": True,
+                "step_delay_sec": 0.05,
+            },
+        )
+        assert code == 200
+        for _ in range(50):
+            _, cur = _api(base, f"/api/workflows/runs/{run['run_id']}")
+            if cur["status"] == "ready_for_review":
+                run = cur
+                break
+            time.sleep(0.05)
+        assert run["status"] == "ready_for_review"
+        trace_ids2 = [s["step_id"] for s in (run.get("agent_trace") or [])]
+        assert {"repair_draft", "independent_verify"} <= set(trace_ids2)
+
+        # Approve & publish Draft PR against fake GitHub + local bare remote
+        art = run["diff_artifact"]
+        code, app_resp = _api(
+            base,
+            f"/api/workflows/runs/{run['run_id']}/review-approve",
+            "POST",
+            {
+                "expected_revision": run["revision"],
+                "reviewer": "sec-reviewer",
+                "reviewer_role": "security_reviewer",
+                "diff_hash": art["diff_hash"],
+                "proposal_digest": art["proposal_digest"],
+            },
+        )
+        assert code == 200
+        run = app_resp["run"]
+
+        # Ensure approval queue no longer treats it as NEEDS_APPROVAL
+        _, q_after_app = _api(base, "/api/approval-queue")
+        assert all(i["finding_id"] != fid for i in q_after_app.get("items") or [])
+
+        code, pub_resp = _api(
+            base,
+            f"/api/workflows/runs/{run['run_id']}/publish",
+            "POST",
+            {
+                "expected_revision": run["revision"],
+                "reviewer": "sec-reviewer",
+                "reviewer_role": "security_reviewer",
+                "publish_mode": "draft_pr",
+                "allowlisted_repo": "KaveriFin/kaveri-infra",
+                "api_base": gh_url,
+            },
+        )
+        assert code == 200
+        run = pub_resp["run"]
+        assert run["status"] == "draft_pr_opened"
+        pr_branch = run["publication"]["branch"]
+
+        # Merge PR branch into bare_dir/main and mark fake GitHub PR merged
+        pr_sha = _git(bare_dir, "rev-parse", f"refs/heads/{pr_branch}").stdout.strip()
+        _git(bare_dir, "branch", "-f", "main", pr_sha)
+        pr_rec = gh_state.prs[-1]
+        pr_rec["merged"] = True
+        pr_rec["draft"] = False
+        pr_rec["state"] = "closed"
+        pr_rec["merge_commit_sha"] = pr_sha
+        pr_rec["merged_at"] = "2026-12-11T12:00:00Z"
+        pr_rec["merged_by"] = {"login": "repo-admin"}
+
+        code, sync_resp = _api(
+            base,
+            f"/api/workflows/runs/{run['run_id']}/sync-pr",
+            "POST",
+            {"expected_revision": run["revision"], "api_base": gh_url, "repo_source": str(bare_dir)},
+        )
+        assert code == 200
+        synced = sync_resp["run"]
+        assert synced["closure"]["pr_merged"] is True
+        assert synced["closure"]["source_verified"] is True
+        assert synced["status"] == "source_verified"
+        assert any(s["step_id"] == "sync_pr" and s["status"] == "completed" for s in (synced.get("agent_trace") or []))
+
+        # Finding is now removed from open Problems and Pending Approvals, and shown under Fixed / Verified
+        _, findings_after = _api(base, "/api/findings")
+        assert all(f["finding_id"] != fid for f in findings_after)
+        _, q_after_merge = _api(base, "/api/approval-queue")
+        assert all(i["finding_id"] != fid for i in q_after_merge.get("items") or [])
+        _, incl_ver = _api(base, "/api/findings?include_verified=true")
+        ver_list = incl_ver.get("verified_findings") or []
+        v_hit = next((v for v in ver_list if v["finding_id"] == fid), None)
+        assert v_hit is not None and v_hit["remediation_status"] == "VERIFIED"
+    finally:
+        gh_srv.shutdown()
+        gh_srv.server_close()
+        srv.shutdown()
+        srv.server_close()
+        STATE.store = old_store
+        STATE._wf_cache.clear()
+        STATE._wf_cache.update(old_wf_cache)
+        STATE.reset()
+

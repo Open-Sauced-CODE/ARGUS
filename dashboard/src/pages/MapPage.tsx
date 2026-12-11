@@ -11,13 +11,16 @@ import { FilterSidebar } from '../components/map/FilterSidebar';
 import { NodeDetailPanel } from '../components/map/NodeDetailPanel';
 import { ChevronRight, GitFork, List, Network, SlidersHorizontal } from 'lucide-react';
 
-// ---- Shortest path via BFS through directed edges ----
-function bfsShortestPath(
+// ---- Multi-source/multi-target shortest path via BFS through directed edges ----
+function bfsShortestPathMany(
   edges: iamEdges[],
-  fromId: string,
-  toId: string
+  fromIds: string[],
+  toIds: Set<string>
 ): Set<string> | null {
-  if (fromId === toId) return new Set([fromId]);
+  if (!fromIds.length || toIds.size === 0) return null;
+  for (const s of fromIds) {
+    if (toIds.has(s)) return new Set([s]);
+  }
 
   const adj = new Map<string, string[]>();
   edges.forEach((e) => {
@@ -25,10 +28,9 @@ function bfsShortestPath(
     adj.get(e.source)!.push(e.target);
   });
 
-  const visited = new Set<string>();
+  const visited = new Set<string>(fromIds);
   const prev = new Map<string, string>();
-  const queue: string[] = [fromId];
-  visited.add(fromId);
+  const queue: string[] = [...fromIds];
 
   while (queue.length > 0) {
     const cur = queue.shift()!;
@@ -37,10 +39,9 @@ function bfsShortestPath(
       if (!visited.has(nb)) {
         visited.add(nb);
         prev.set(nb, cur);
-        if (nb === toId) {
-          // Reconstruct path
+        if (toIds.has(nb)) {
           const path = new Set<string>();
-          let c: string | undefined = toId;
+          let c: string | undefined = nb;
           while (c !== undefined) {
             path.add(c);
             c = prev.get(c);
@@ -51,7 +52,7 @@ function bfsShortestPath(
       }
     }
   }
-  return null; // no path
+  return null;
 }
 
 // ---- Stats bar above the canvas ----
@@ -180,9 +181,9 @@ export const MapPage: React.FC = () => {
     [allNodes, selectedId]
   );
 
-  // Shortest-path highlight: from entry → crown jewel (or to/from selected node)
-  const entryNode = useMemo(() => allNodes.find((n) => n.isEntry), [allNodes]);
-  const crownJewelNode = useMemo(() => allNodes.find((n) => n.isCrownJewel), [allNodes]);
+  // Shortest-path highlight: across all entry points → any crown jewel (or to/from selected node)
+  const entryIds = useMemo(() => allNodes.filter((n) => n.isEntry).map((n) => n.id), [allNodes]);
+  const crownIds = useMemo(() => new Set(allNodes.filter((n) => n.isCrownJewel).map((n) => n.id)), [allNodes]);
 
   const [shortestPathHighlight, setShortestPathHighlight] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -199,11 +200,20 @@ export const MapPage: React.FC = () => {
     Number(!showAttackPath) + Number(!showResidual);
 
   const highlightNodeIds = useMemo<Set<string> | undefined>(() => {
-    if (!shortestPathHighlight || !entryNode || !crownJewelNode) return undefined;
-    const fromId = selectedId && selectedId !== crownJewelNode.id ? selectedId : entryNode.id;
-    const toId = crownJewelNode.id;
-    return bfsShortestPath(visibleEdges, fromId, toId) ?? undefined;
-  }, [shortestPathHighlight, selectedId, entryNode, crownJewelNode, visibleEdges]);
+    if (!shortestPathHighlight || crownIds.size === 0) return undefined;
+    if (selectedId && !crownIds.has(selectedId)) {
+      const fromSel = bfsShortestPathMany(visibleEdges, [selectedId], crownIds);
+      if (fromSel) return fromSel;
+    }
+    if (selectedId && crownIds.has(selectedId) && entryIds.length) {
+      const toSel = bfsShortestPathMany(visibleEdges, entryIds, new Set([selectedId]));
+      if (toSel) return toSel;
+    }
+    const fromEntries = bfsShortestPathMany(visibleEdges, entryIds, crownIds);
+    if (fromEntries) return fromEntries;
+    const attackSources = Array.from(new Set(visibleEdges.filter((e) => e.isAttackPath).map((e) => e.source)));
+    return bfsShortestPathMany(visibleEdges, attackSources, crownIds) ?? undefined;
+  }, [shortestPathHighlight, selectedId, entryIds, crownIds, visibleEdges]);
 
   const shortestPathLength = highlightNodeIds ? highlightNodeIds.size - 1 : null;
 

@@ -1,6 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { iamNodes, iamEdges, iamRem, NodeKind, EdgeType } from '../../types';
-import { Plus, Minus, Maximize, Scissors } from 'lucide-react';
+import { Plus, Minus, Maximize, Scissors, Layers } from 'lucide-react';
 
 interface AttackGraphCanvasProps {
   nodes: iamNodes[];
@@ -11,7 +11,6 @@ interface AttackGraphCanvasProps {
   compact?: boolean;
   className?: string;
   height?: number;
-  // Map-screen filter props (optional)
   visibleKinds?: Set<NodeKind>;
   visibleEtypes?: Set<EdgeType>;
   showAttackPath?: boolean;
@@ -33,27 +32,251 @@ interface ScissorsHitTarget {
   radius: number;
 }
 
-// Edge-type label map for full (non-compact) mode
+interface LayoutNode {
+  node: iamNodes;
+  wx: number;
+  wy: number;
+  rank: number;
+  collapsedCount?: number;
+  collapsedIds?: string[];
+}
+
 const ETYPE_LABELS: Record<string, string> = {
-  CAN_ESCALATE: 'escalate',
-  DIRECT_ADMIN: 'admin',
-  CAN_ACCESS:   'access',
-  RULE_TO_SG:   '→ SG',
-  USES_KEY:     'uses key',
-  CAN_ASSUME:   'assume',
+  CAN_ESCALATE: 'CAN ESCALATE',
+  DIRECT_ADMIN: 'DIRECT ADMIN',
+  CAN_ACCESS: 'CAN ACCESS',
+  RULE_TO_SG: 'INGRESS RULE',
+  USES_KEY: 'USES KEY',
+  CAN_ASSUME: 'CAN ASSUME',
+  HAS_POLICY: 'HAS POLICY',
+  EXPOSES: 'EXPOSES',
 };
 
-const DEFAULT_TONE = { ink: '#34746f', fill: '#e5f2ee' };
-const CROWN_TONE = { ink: '#9a6e24', fill: '#f6ecd1' };
-const ENTRY_TONE = { ink: '#a03c55', fill: '#f8e7ed' };
+const DEFAULT_TONE = { ink: '#1D6B63', fill: '#E5F3EE', pillBg: '#EAF6F2' };
+const CROWN_TONE = { ink: '#9A6314', fill: '#F8ECD0', pillBg: '#FBF2DC' };
+const ENTRY_TONE = { ink: '#A0324B', fill: '#FBE7EC', pillBg: '#FDECF0' };
 const NODE_TONES: Record<string, typeof DEFAULT_TONE> = {
   key: DEFAULT_TONE,
   user: DEFAULT_TONE,
-  role: { ink: '#4c6599', fill: '#edf0fa' },
-  sg: { ink: '#a4642d', fill: '#fbefe2' },
-  stmt: { ink: '#865581', fill: '#f3eaf5' },
+  role: { ink: '#2F5B84', fill: '#E7EFF8', pillBg: '#EDF4FB' },
+  sg: { ink: '#9C5B21', fill: '#FBEEDF', pillBg: '#FDF3E7' },
+  stmt: { ink: '#6E4C85', fill: '#F1EAF6', pillBg: '#F6EFFB' },
   bucket: CROWN_TONE,
 };
+
+/**
+ * Compute a deterministic left-to-right Sugiyama-style layered DAG layout so
+ * nodes never pile vertically on top of each other regardless of backend coords.
+ */
+function computeLayeredLayout(
+  visibleNodes: iamNodes[],
+  visibleEdges: iamEdges[],
+  compact: boolean,
+  groupUnlinkedLeaves: boolean
+): {
+  layoutNodes: LayoutNode[];
+  visibleEdges: iamEdges[];
+  bounds: { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number };
+  collapsedGroups: Map<string, string[]>;
+} {
+  if (visibleNodes.length === 0) {
+    return {
+      layoutNodes: [],
+      visibleEdges: [],
+      bounds: { minX: 0, minY: 0, maxX: 900, maxY: 440, width: 900, height: 440 },
+      collapsedGroups: new Map(),
+    };
+  }
+
+  const byId = new Map<string, iamNodes>();
+  visibleNodes.forEach((n) => byId.set(n.id, n));
+
+  const outAdj = new Map<string, string[]>();
+  const inAdj = new Map<string, string[]>();
+  visibleNodes.forEach((n) => {
+    outAdj.set(n.id, []);
+    inAdj.set(n.id, []);
+  });
+  visibleEdges.forEach((e) => {
+    if (byId.has(e.source) && byId.has(e.target)) {
+      outAdj.get(e.source)!.push(e.target);
+      inAdj.get(e.target)!.push(e.source);
+    }
+  });
+
+  // Optionally collapse unlinked non-attack leaf crown jewels/buckets into a clean expandable group node
+  let activeNodes = visibleNodes;
+  const collapsedGroups = new Map<string, string[]>();
+  if (groupUnlinkedLeaves) {
+    const isolatedLeaves = visibleNodes.filter(
+      (n) =>
+        (n.kind === 'bucket' || n.isCrownJewel) &&
+        (inAdj.get(n.id)?.length || 0) === 0 &&
+        (outAdj.get(n.id)?.length || 0) === 0
+    );
+    if (isolatedLeaves.length >= 3) {
+      const rep = isolatedLeaves[0];
+      const groupedIds = isolatedLeaves.map((n) => n.id);
+      collapsedGroups.set(rep.id, groupedIds);
+      const dropSet = new Set(groupedIds.slice(1));
+      activeNodes = visibleNodes.filter((n) => !dropSet.has(n.id));
+    }
+  }
+
+  const activeSet = new Set(activeNodes.map((n) => n.id));
+  const filteredEdges = visibleEdges.filter((e) => activeSet.has(e.source) && activeSet.has(e.target));
+
+  // Topological longest-path rank assignment (with cycle protection)
+  const rank = new Map<string, number>();
+  const kindBaseRank: Record<string, number> = {
+    key: 0,
+    user: 0,
+    role: 1,
+    sg: 1,
+    stmt: 2,
+    bucket: 3,
+  };
+
+  activeNodes.forEach((n) => {
+    const inDeg = inAdj.get(n.id)?.length || 0;
+    const outDeg = outAdj.get(n.id)?.length || 0;
+    if (n.id === 'INTERNET' || (n.isEntry && inDeg === 0)) {
+      rank.set(n.id, 0);
+    } else if (inDeg === 0 && outDeg === 0) {
+      rank.set(n.id, n.isCrownJewel || n.kind === 'bucket' ? 3 : kindBaseRank[n.kind] ?? 0);
+    } else {
+      rank.set(n.id, n.isEntry ? 0 : 1);
+    }
+  });
+
+  // Relax ranks along directed edges up to |V| iterations (cycle-safe)
+  const maxIter = Math.min(activeNodes.length + 2, 16);
+  for (let iter = 0; iter < maxIter; iter++) {
+    let changed = false;
+    for (const e of filteredEdges) {
+      const rSrc = rank.get(e.source) ?? 0;
+      const rTgt = rank.get(e.target) ?? 0;
+      if (rSrc + 1 > rTgt && rSrc + 1 <= maxIter) {
+        rank.set(e.target, rSrc + 1);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Push crown jewels / buckets onto the rightmost column so targets align cleanly
+  let maxConnectedRank = 0;
+  rank.forEach((r, id) => {
+    const n = byId.get(id);
+    if (n && !n.isCrownJewel && n.kind !== 'bucket' && r > maxConnectedRank) {
+      maxConnectedRank = r;
+    }
+  });
+  const targetRank = Math.max(1, maxConnectedRank + 1);
+  activeNodes.forEach((n) => {
+    if (n.isCrownJewel || n.kind === 'bucket') {
+      rank.set(n.id, Math.max(rank.get(n.id) ?? targetRank, targetRank));
+    }
+  });
+
+  // Separate connected graph components vs isolated unlinked nodes cleanly
+  const hasAnyEdge = (id: string) =>
+    filteredEdges.some((e) => e.source === id || e.target === id);
+
+  // Group nodes by rank
+  const columns = new Map<number, iamNodes[]>();
+  activeNodes.forEach((n) => {
+    const r = rank.get(n.id) ?? 0;
+    if (!columns.has(r)) columns.set(r, []);
+    columns.get(r)!.push(n);
+  });
+
+  // Order within each column: connected attack-path nodes first, then barycenter, then isolated nodes
+  const sortedRanks = Array.from(columns.keys()).sort((a, b) => a - b);
+  const preliminaryY = new Map<string, number>();
+
+  // Pass 1: initial order inside columns
+  sortedRanks.forEach((r) => {
+    const col = columns.get(r)!;
+    col.sort((a, b) => {
+      const aConn = hasAnyEdge(a.id) ? 0 : 1;
+      const bConn = hasAnyEdge(b.id) ? 0 : 1;
+      if (aConn !== bConn) return aConn - bConn;
+      const ay = a.y ?? 250;
+      const by = b.y ?? 250;
+      if (Math.abs(ay - by) > 4) return ay - by;
+      return a.label.localeCompare(b.label);
+    });
+    col.forEach((n, idx) => preliminaryY.set(n.id, idx));
+  });
+
+  // Pass 2: barycenter ordering from incoming neighbors to minimize edge crossings
+  sortedRanks.forEach((r) => {
+    if (r === sortedRanks[0]) return;
+    const col = columns.get(r)!;
+    col.sort((a, b) => {
+      const aConn = hasAnyEdge(a.id) ? 0 : 1;
+      const bConn = hasAnyEdge(b.id) ? 0 : 1;
+      if (aConn !== bConn) return aConn - bConn;
+      const predsA = inAdj.get(a.id) || [];
+      const predsB = inAdj.get(b.id) || [];
+      const avgA = predsA.length ? predsA.reduce((s, p) => s + (preliminaryY.get(p) ?? 0), 0) / predsA.length : 999;
+      const avgB = predsB.length ? predsB.reduce((s, p) => s + (preliminaryY.get(p) ?? 0), 0) / predsB.length : 999;
+      if (Math.abs(avgA - avgB) > 0.01) return avgA - avgB;
+      return a.label.localeCompare(b.label);
+    });
+    col.forEach((n, idx) => preliminaryY.set(n.id, idx));
+  });
+
+  const colGap = compact ? 210 : 265;
+  const rowGap = compact ? 98 : 122;
+
+  const maxColLen = sortedRanks.reduce((m, r) => Math.max(m, columns.get(r)!.length), 1);
+  const totalHeight = Math.max(380, maxColLen * rowGap);
+
+  const layoutNodes: LayoutNode[] = [];
+  sortedRanks.forEach((r, colIdx) => {
+    const col = columns.get(r)!;
+    const colHeight = (col.length - 1) * rowGap;
+    const startY = (totalHeight - colHeight) / 2;
+    col.forEach((n, idx) => {
+      const grouped = collapsedGroups.get(n.id);
+      layoutNodes.push({
+        node: n,
+        wx: 120 + colIdx * colGap,
+        wy: startY + idx * rowGap,
+        rank: r,
+        collapsedCount: grouped ? grouped.length : undefined,
+        collapsedIds: grouped,
+      });
+    });
+  });
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  layoutNodes.forEach((ln) => {
+    minX = Math.min(minX, ln.wx - 90);
+    maxX = Math.max(maxX, ln.wx + 90);
+    minY = Math.min(minY, ln.wy - 55);
+    maxY = Math.max(maxY, ln.wy + 78);
+  });
+
+  return {
+    layoutNodes,
+    visibleEdges: filteredEdges,
+    bounds: {
+      minX,
+      minY,
+      maxX,
+      maxY,
+      width: Math.max(300, maxX - minX),
+      height: Math.max(240, maxY - minY),
+    },
+    collapsedGroups,
+  };
+}
 
 export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
   nodes,
@@ -70,9 +293,6 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
   showResidual = true,
   highlightNodeIds,
 }) => {
-  // Follow the interdiction budget K: the cut set comes from interdiction.budget_table[K]
-  // when the payload carries the table, else from interdiction.edges_interdicted. Without
-  // interdiction data the edges' own isInterdicted flags are used unchanged.
   const edges = useMemo<iamEdges[]>(() => {
     if (!interdiction) return rawEdges;
     const table = (interdiction as iamRem & { budget_table?: Record<string, any> }).budget_table;
@@ -93,23 +313,60 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Transform state: pan and zoom
   const [zoom, setZoom] = useState<number>(1.0);
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const drag = useRef<{ origin: Point; pan: Point; moved: boolean } | null>(null);
-  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredNode, setHoveredNode] = useState<{ node: iamNodes; x: number; y: number; groupedCount?: number } | null>(null);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  const [groupUnlinked, setGroupUnlinked] = useState<boolean>(false);
 
-  // Animation state: default to 1.0 for instant rendering
   const [animProgress, setAnimProgress] = useState<number>(1.0);
   const animRef = useRef<number | null>(null);
   const hasAnimatedRef = useRef<boolean>(false);
 
-  // Hit target cache for click detection
-  const hitTargetsRef = useRef<Array<{ id: string; x: number; y: number; r: number }>>([]);
+  const hitTargetsRef = useRef<Array<{ id: string; node: iamNodes; x: number; y: number; r: number; groupedCount?: number }>>([]);
   const scissorsTargetsRef = useRef<ScissorsHitTarget[]>([]);
 
-  // Check prefers-reduced-motion, headless, and orchestrate entrance
+  // Filter nodes/edges first before laying them out cleanly
+  const visibleNodesList = useMemo(
+    () => (visibleKinds ? nodes.filter((n) => visibleKinds.has(n.kind)) : nodes),
+    [nodes, visibleKinds]
+  );
+
+  const visibleEdgesList = useMemo(() => {
+    const idSet = new Set(visibleNodesList.map((n) => n.id));
+    return edges.filter((e) => {
+      if (visibleEtypes && !visibleEtypes.has(e.etype)) return false;
+      if (e.isAttackPath && !showAttackPath) return false;
+      if (e.residual && !showResidual) return false;
+      return idSet.has(e.source) && idSet.has(e.target);
+    });
+  }, [edges, visibleNodesList, visibleEtypes, showAttackPath, showResidual]);
+
+  const hasGroupableSiblings = useMemo(() => {
+    if (compact) return false;
+    const connected = new Set<string>();
+    edges.forEach((e) => {
+      connected.add(e.source);
+      connected.add(e.target);
+    });
+    const isolatedBuckets = visibleNodesList.filter(
+      (n) => (n.kind === 'bucket' || n.isCrownJewel) && !connected.has(n.id)
+    );
+    return isolatedBuckets.length >= 3;
+  }, [compact, edges, visibleNodesList]);
+
+  const layout = useMemo(
+    () => computeLayeredLayout(visibleNodesList, visibleEdgesList, compact, groupUnlinked),
+    [visibleNodesList, visibleEdgesList, compact, groupUnlinked]
+  );
+
+  // Reset pan/zoom to neatly fit when graph topology or grouping changes
+  useEffect(() => {
+    setZoom(1.0);
+    setPan({ x: 0, y: 0 });
+  }, [nodes.length, edges.length, groupUnlinked]);
+
   useEffect(() => {
     const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const isHeadless = typeof navigator !== 'undefined' && /HeadlessChrome|Lighthouse/i.test(navigator.userAgent);
@@ -122,7 +379,7 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
 
     setAnimProgress(0);
     const startTime = performance.now();
-    const duration = 800;
+    const duration = 650;
 
     const step = (now: number) => {
       const elapsed = now - startTime;
@@ -136,37 +393,36 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
     };
 
     animRef.current = requestAnimationFrame(step);
-
     return () => {
-      if (animRef.current) {
-        cancelAnimationFrame(animRef.current);
-      }
+      if (animRef.current) cancelAnimationFrame(animRef.current);
     };
   }, []);
 
-  // Coordinate transformation: virtual (0-1000, 0-500) -> canvas pixels
-  // Uses uniform scaling to preserve aspect ratio + centering offset
-  const getCanvasCoords = useCallback(
-    (vx: number, vy: number, width: number, canvasH: number): Point => {
-      const virtualW = 1000;
-      const virtualH = 500;
-      const scale = Math.min(Math.max(1, width - 56) / virtualW, Math.max(1, canvasH - 64) / virtualH);
-      const horizontalScale = compact ? Math.min(Math.max(1, width - 56) / virtualW, scale * 1.65) : scale;
-      const offsetX = (width - virtualW * horizontalScale) / 2;
-      const offsetY = (canvasH - virtualH * scale) / 2;
-      const px = (vx * horizontalScale + offsetX - width / 2) * zoom + width / 2 + pan.x;
-      const py = (vy * scale + offsetY - canvasH / 2) * zoom + canvasH / 2 + pan.y;
-      return { x: px, y: py };
+  const worldToCanvas = useCallback(
+    (wx: number, wy: number, width: number, canvasH: number): Point => {
+      const { bounds } = layout;
+      const padX = compact ? 36 : 54;
+      const padY = compact ? 32 : 46;
+      const fitScale = Math.min(
+        Math.max(0.35, (width - padX) / bounds.width),
+        Math.max(0.35, (canvasH - padY) / bounds.height)
+      );
+      const baseScale = Math.min(compact ? 1.15 : 1.08, fitScale);
+      const worldCenterX = bounds.minX + bounds.width / 2;
+      const worldCenterY = bounds.minY + bounds.height / 2;
+      return {
+        x: (wx - worldCenterX) * baseScale * zoom + width / 2 + pan.x,
+        y: (wy - worldCenterY) * baseScale * zoom + canvasH / 2 + pan.y,
+      };
     },
-    [zoom, pan, compact]
+    [layout, zoom, pan, compact]
   );
 
-  // Helper to draw kind icons inside nodes
   const drawNodeKindIcon = (ctx: CanvasRenderingContext2D, x: number, y: number, kind: string, color: string) => {
     ctx.save();
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
-    ctx.lineWidth = 1.3;
+    ctx.lineWidth = 1.4;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
@@ -194,7 +450,7 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       }
       case 'sg': {
         ctx.beginPath();
-        ctx.moveTo(x, y - 6);
+        ctx.moveTo(x, y - 6.5);
         ctx.lineTo(x + 5.5, y - 3.5);
         ctx.lineTo(x + 5.5, y + 1.5);
         ctx.quadraticCurveTo(x + 5.5, y + 7.5, x, y + 7.5);
@@ -242,7 +498,7 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       }
       default: {
         ctx.beginPath();
-        ctx.arc(x, y, 3, 0, Math.PI * 2);
+        ctx.arc(x, y, 3.2, 0, Math.PI * 2);
         ctx.fill();
         break;
       }
@@ -250,47 +506,42 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
     ctx.restore();
   };
 
-  // Helper to draw clean thin line-style scissors
   const drawThinLineScissors = (ctx: CanvasRenderingContext2D, x: number, y: number, edgeAngle: number) => {
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(edgeAngle + Math.PI / 4);
 
     ctx.fillStyle = '#fff9f8';
+    ctx.strokeStyle = '#d89ca7';
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.arc(0, 0, 12, 0, Math.PI * 2);
+    ctx.arc(0, 0, 12.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#a9364d';
-    ctx.lineWidth = 1.4;
-    ctx.lineCap = 'round';
-
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(8, -8);
     ctx.stroke();
 
+    ctx.strokeStyle = '#a9364d';
+    ctx.lineWidth = 1.45;
+    ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.lineTo(8, 8);
+    ctx.lineTo(7.5, -7.5);
+    ctx.moveTo(0, 0);
+    ctx.lineTo(7.5, 7.5);
     ctx.stroke();
 
     ctx.fillStyle = '#BE3144';
     ctx.beginPath();
     ctx.arc(0, 0, 1.5, 0, Math.PI * 2);
     ctx.fill();
-
     ctx.beginPath();
-    ctx.arc(-3.5, -3.5, 3, 0, Math.PI * 2);
+    ctx.arc(-3.5, -3.5, 2.8, 0, Math.PI * 2);
     ctx.stroke();
-
     ctx.beginPath();
-    ctx.arc(-3.5, 3.5, 3, 0, Math.PI * 2);
+    ctx.arc(-3.5, 3.5, 2.8, 0, Math.PI * 2);
     ctx.stroke();
-
     ctx.restore();
   };
 
-  // Helper to draw clean directed arrowhead
   const drawArrowhead = (
     ctx: CanvasRenderingContext2D,
     x: number,
@@ -302,19 +553,53 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
     ctx.fillStyle = color;
     ctx.beginPath();
     ctx.moveTo(x, y);
-    ctx.lineTo(
-      x - headLen * Math.cos(angle - Math.PI / 6),
-      y - headLen * Math.sin(angle - Math.PI / 6)
-    );
-    ctx.lineTo(
-      x - headLen * Math.cos(angle + Math.PI / 6),
-      y - headLen * Math.sin(angle + Math.PI / 6)
-    );
+    ctx.lineTo(x - headLen * Math.cos(angle - Math.PI / 6), y - headLen * Math.sin(angle - Math.PI / 6));
+    ctx.lineTo(x - headLen * Math.cos(angle + Math.PI / 6), y - headLen * Math.sin(angle + Math.PI / 6));
     ctx.closePath();
     ctx.fill();
   };
 
-  // Render routine
+  const drawRoundedPill = (
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    text: string,
+    fg: string,
+    bg: string,
+    border: string,
+    font = '600 10px "Hanken Grotesk", sans-serif'
+  ) => {
+    ctx.save();
+    ctx.font = font;
+    const tw = ctx.measureText(text).width;
+    const pw = tw + 12;
+    const ph = 16;
+    const x = cx - pw / 2;
+    const y = cy - ph / 2;
+    const r = 8;
+    ctx.fillStyle = bg;
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + pw - r, y);
+    ctx.quadraticCurveTo(x + pw, y, x + pw, y + r);
+    ctx.lineTo(x + pw, y + ph - r);
+    ctx.quadraticCurveTo(x + pw, y + ph, x + pw - r, y + ph);
+    ctx.lineTo(x + r, y + ph);
+    ctx.quadraticCurveTo(x, y + ph, x, y + ph - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = fg;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, cx, cy + 0.5);
+    ctx.restore();
+  };
+
   const render = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -326,7 +611,6 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       const canvasHeight = canvas.clientHeight || height || 400;
       const dpr = window.devicePixelRatio || 1;
 
-      // Handle high-DPI scaling
       if (canvas.width !== width * dpr || canvas.height !== canvasHeight * dpr) {
         canvas.width = width * dpr;
         canvas.height = canvasHeight * dpr;
@@ -336,121 +620,146 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, canvasHeight);
 
-      // Node lookup map
-      const nodeMap = new Map<string, iamNodes>();
-      nodes.forEach((n) => nodeMap.set(n.id, n));
-
-      // Clear hit targets
       hitTargetsRef.current = [];
       scissorsTargetsRef.current = [];
 
-      // 3. Draw Edges (respecting filter props)
-      edges.forEach((edge) => {
-        // Filter by edge type visibility
-        if (visibleEtypes && !visibleEtypes.has(edge.etype)) return;
+      const posMap = new Map<string, { ln: LayoutNode; p: Point }>();
+      layout.layoutNodes.forEach((ln) => {
+        posMap.set(ln.node.id, { ln, p: worldToCanvas(ln.wx, ln.wy, width, canvasHeight) });
+      });
+
+      const placedEdgeLabels: Array<{ x: number; y: number }> = [];
+
+      // 1. Draw smooth cubic S-curve edges
+      layout.visibleEdges.forEach((edge, idx) => {
+        const srcEntry = posMap.get(edge.source);
+        const tgtEntry = posMap.get(edge.target);
+        if (!srcEntry || !tgtEntry) return;
+
+        const p1 = srcEntry.p;
+        const p2 = tgtEntry.p;
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 1) return;
+
+        const targetRadius = tgtEntry.ln.node.isCrownJewel ? 25 : 22;
+        const curveSpan = Math.max(48, Math.abs(dx) * 0.48);
+        const c1 = { x: p1.x + (dx >= 0 ? curveSpan : -curveSpan), y: p1.y };
+        const c2 = { x: p2.x - (dx >= 0 ? curveSpan : -curveSpan), y: p2.y };
+
+        const endTangentAngle = Math.atan2(p2.y - c2.y, p2.x - c2.x);
+        const arrowEnd = {
+          x: p2.x - Math.cos(endTangentAngle) * targetRadius,
+          y: p2.y - Math.sin(endTangentAngle) * targetRadius,
+        };
+
+        const cubicAt = (t: number): Point => {
+          const mt = 1 - t;
+          return {
+            x: mt * mt * mt * p1.x + 3 * mt * mt * t * c1.x + 3 * mt * t * t * c2.x + t * t * t * arrowEnd.x,
+            y: mt * mt * mt * p1.y + 3 * mt * mt * t * c1.y + 3 * mt * t * t * c2.y + t * t * t * arrowEnd.y,
+          };
+        };
 
         const isAttack = edge.isAttackPath;
         const isInterdicted = edge.isInterdicted;
         const isResidual = edge.residual;
+        const isHighlighted = !highlightNodeIds || (highlightNodeIds.has(edge.source) && highlightNodeIds.has(edge.target));
+        const focus = selectedId === edge.source || selectedId === edge.target || hoveredNode?.node.id === edge.source || hoveredNode?.node.id === edge.target;
+        const dim = isHighlighted || focus ? 1 : 0.16;
 
-        // Filter by path visibility toggles
-        if (isAttack && !showAttackPath) return;
-        if (isResidual && !showResidual) return;
-
-        const src = nodeMap.get(edge.source);
-        const tgt = nodeMap.get(edge.target);
-        if (!src || !tgt) return;
-
-        // Filter by node kind visibility
-        if (visibleKinds && (!visibleKinds.has(src.kind) || !visibleKinds.has(tgt.kind))) return;
-
-        const p1 = getCanvasCoords(src.x ?? 100, src.y ?? 100, width, canvasHeight);
-        const p2 = getCanvasCoords(tgt.x ?? 100, tgt.y ?? 100, width, canvasHeight);
-
-        const dx = p2.x - p1.x;
-        const dy = p2.y - p1.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist === 0) return;
-
-        // A gentle curve separates diagonal relationships without moving any node.
-        const bend = Math.min(28, Math.abs(dy) * 0.22);
-        const control = {
-          x: (p1.x + p2.x) / 2 - (dy / dist) * bend,
-          y: (p1.y + p2.y) / 2 + (dx / dist) * bend,
-        };
-        const angle = Math.atan2(p2.y - control.y, p2.x - control.x);
-        const targetRadius = tgt.isCrownJewel ? 25 : 21;
-        const arrow = {
-          x: p2.x - Math.cos(angle) * targetRadius,
-          y: p2.y - Math.sin(angle) * targetRadius,
-        };
-        const isHighlighted = !highlightNodeIds ||
-          (highlightNodeIds.has(edge.source) && highlightNodeIds.has(edge.target));
-        const dim = isHighlighted ? 1 : 0.16;
-        const focus = selectedId === edge.source || selectedId === edge.target;
-        const color = isAttack || isInterdicted ? '#ba455b' : isResidual ? '#268575' : '#799798';
-        const progress = isAttack || isInterdicted ? animProgress : 1;
-        const interpolate = (a: Point, b: Point, t: number) => ({
-          x: a.x + (b.x - a.x) * t,
-          y: a.y + (b.y - a.y) * t,
-        });
-        const startControl = interpolate(p1, control, progress);
-        const end = interpolate(startControl, interpolate(control, arrow, progress), progress);
-        const mid = interpolate(interpolate(p1, control, 0.5), interpolate(control, arrow, 0.5), 0.5);
+        const color = isAttack || isInterdicted ? '#ba455b' : isResidual ? '#268575' : '#859fa0';
+        const prog = isAttack || isInterdicted ? animProgress : 1;
 
         ctx.save();
-        ctx.globalAlpha = dim * (isAttack || isInterdicted || focus ? 1 : 0.72);
+        ctx.globalAlpha = dim * (isAttack || isInterdicted || focus ? 1 : 0.78);
         ctx.strokeStyle = color;
-        ctx.lineWidth = isAttack || focus ? 2 : 1.35;
+        ctx.lineWidth = isAttack || focus ? 2.1 : 1.4;
         ctx.setLineDash(isInterdicted ? [6, 5] : isResidual ? [3, 4] : []);
+
         ctx.beginPath();
         ctx.moveTo(p1.x, p1.y);
-        ctx.quadraticCurveTo(startControl.x, startControl.y, end.x, end.y);
+        if (prog >= 0.99) {
+          ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, arrowEnd.x, arrowEnd.y);
+        } else {
+          const steps = 16;
+          for (let s = 1; s <= steps; s++) {
+            const pt = cubicAt((s / steps) * prog);
+            ctx.lineTo(pt.x, pt.y);
+          }
+        }
         ctx.stroke();
 
-        if (isInterdicted && progress > 0.5) {
-          drawThinLineScissors(ctx, mid.x, mid.y, angle);
-          scissorsTargetsRef.current.push({ source: edge.source, target: edge.target, x: mid.x, y: mid.y, radius: 12 });
-        } else if (!isInterdicted && progress >= 0.95 && dist > targetRadius * 2) {
-          drawArrowhead(ctx, arrow.x, arrow.y, angle, color);
+        const mid = cubicAt(0.5);
+        if (isInterdicted && prog > 0.5) {
+          drawThinLineScissors(ctx, mid.x, mid.y, endTangentAngle);
+          scissorsTargetsRef.current.push({ source: edge.source, target: edge.target, x: mid.x, y: mid.y, radius: 13 });
+        } else if (!isInterdicted && prog >= 0.95 && dist > targetRadius * 2) {
+          drawArrowhead(ctx, arrowEnd.x, arrowEnd.y, endTangentAngle, color);
         }
 
-        if (!compact && dist > 80 && (focus || (isAttack && !isInterdicted))) {
-          const label = ETYPE_LABELS[edge.etype] ?? edge.etype;
-          ctx.font = '600 11px "Hanken Grotesk", sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          const labelWidth = ctx.measureText(label).width;
-          ctx.fillStyle = '#f9fcfb';
-          ctx.fillRect(mid.x - labelWidth / 2 - 4, mid.y - 17, labelWidth + 8, 14);
-          ctx.fillStyle = isAttack ? '#9c304b' : '#426568';
-          ctx.fillText(label, mid.x, mid.y - 10);
+        // Edge relationship pill label with anti-collision check
+        if (!compact && dist > 95 && (focus || isAttack || visibleEdgesList.length <= 14)) {
+          const tSample = idx % 2 === 0 ? 0.46 : 0.56;
+          const lp = cubicAt(tSample);
+          const collides = placedEdgeLabels.some((prev) => Math.abs(prev.x - lp.x) < 68 && Math.abs(prev.y - lp.y) < 18);
+          if (!collides || focus) {
+            placedEdgeLabels.push(lp);
+            const rawLabel = ETYPE_LABELS[edge.etype] ?? edge.etype;
+            drawRoundedPill(
+              ctx,
+              lp.x,
+              lp.y,
+              rawLabel,
+              isAttack ? '#9c304b' : '#355c61',
+              '#fafdfb',
+              isAttack ? '#e7bac4' : '#d1e1de',
+              '600 9.5px "Hanken Grotesk", sans-serif'
+            );
+          }
         }
-
         ctx.restore();
       });
 
-      const visibleNodes = visibleKinds ? nodes.filter((node) => visibleKinds.has(node.kind)) : nodes;
-      const positions = visibleNodes.map(node => ({
-        node, point: getCanvasCoords(node.x ?? 100, node.y ?? 100, width, canvasHeight),
-      }));
-
-      for (const { node, point: { x, y } } of positions) {
-        const active = selectedId === node.id || focusedNodeId === node.id || hoveredNodeId === node.id;
+      // 2. Draw crisp Wiz-inspired node cards with ARGUS palette & halos
+      for (const ln of layout.layoutNodes) {
+        const entry = posMap.get(ln.node.id);
+        if (!entry) continue;
+        const { node } = ln;
+        const { x, y } = entry.p;
+        const active = selectedId === node.id || focusedNodeId === node.id || hoveredNode?.node.id === node.id;
         const highlighted = !highlightNodeIds || highlightNodeIds.has(node.id);
-        const { ink, fill } = node.isCrownJewel ? CROWN_TONE : node.isEntry ? ENTRY_TONE : NODE_TONES[node.kind] ?? DEFAULT_TONE;
-        const radius = node.isCrownJewel ? 19 : 17;
+        const tone = node.isCrownJewel ? CROWN_TONE : node.isEntry ? ENTRY_TONE : NODE_TONES[node.kind] ?? DEFAULT_TONE;
+        const radius = node.isCrownJewel ? 20 : node.isEntry ? 19 : 18;
 
-        hitTargetsRef.current.push({ id: node.id, x, y, r: radius + 6 });
+        hitTargetsRef.current.push({ id: node.id, node, x, y, r: radius + 7, groupedCount: ln.collapsedCount });
+
         ctx.save();
-        ctx.globalAlpha = highlighted || active ? 1 : 0.30;
-        ctx.fillStyle = fill;
+        ctx.globalAlpha = highlighted || active ? 1 : 0.28;
+
+        // Soft outer halo ring
+        ctx.fillStyle = tone.fill;
         ctx.beginPath();
-        ctx.arc(x, y, radius + 5, 0, Math.PI * 2);
+        if (node.isCrownJewel) {
+          const hr = radius + 6;
+          ctx.moveTo(x, y - hr);
+          ctx.lineTo(x + hr, y);
+          ctx.lineTo(x, y + hr);
+          ctx.lineTo(x - hr, y);
+          ctx.closePath();
+        } else {
+          ctx.arc(x, y, radius + 6, 0, Math.PI * 2);
+        }
         ctx.fill();
+
+        // Crisp white card circle/diamond
+        ctx.shadowColor = active ? 'rgba(10, 46, 51, 0.16)' : 'rgba(10, 46, 51, 0.06)';
+        ctx.shadowBlur = active ? 10 : 5;
+        ctx.shadowOffsetY = 2;
         ctx.fillStyle = '#ffffff';
-        ctx.strokeStyle = active ? '#0f6159' : ink;
-        ctx.lineWidth = active ? 2.4 : 1.4;
+        ctx.strokeStyle = active ? '#0f6159' : tone.ink;
+        ctx.lineWidth = active ? 2.5 : 1.6;
         ctx.beginPath();
         if (node.isCrownJewel) {
           ctx.moveTo(x, y - radius);
@@ -462,30 +771,75 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
           ctx.arc(x, y, radius, 0, Math.PI * 2);
         }
         ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
         ctx.stroke();
-        drawNodeKindIcon(ctx, x, y, node.isCrownJewel ? 'bucket' : node.kind, ink);
 
-        if ((width >= 420 && positions.length <= 60) || active || node.isCrownJewel) {
-          ctx.font = '650 12px "Hanken Grotesk", sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'top';
-          const near = positions.filter(({ node: other, point }) =>
-            other.id !== node.id && Math.abs(y - point.y) < 25);
-          const nearest = near.reduce((gap, { point }) => Math.min(gap, Math.abs(x - point.x)), 150);
-          const maxLabel = Math.max(38, Math.min(compact ? 105 : 145, nearest - 9));
-          let label = node.label;
-          if (ctx.measureText(label).width > maxLabel) {
-            while (label && ctx.measureText(label + '…').width > maxLabel) label = label.slice(0, -1);
+        drawNodeKindIcon(ctx, x, y, node.isCrownJewel ? 'bucket' : node.kind, tone.ink);
+
+        // Top-right badge: either "+N" grouped count or alert risk marker
+        if (ln.collapsedCount && ln.collapsedCount > 1) {
+          drawRoundedPill(
+            ctx,
+            x + radius + 2,
+            y - radius + 2,
+            `+${ln.collapsedCount - 1}`,
+            '#ffffff',
+            '#2F5B84',
+            '#ffffff',
+            '700 9.5px "Hanken Grotesk", sans-serif'
+          );
+        } else if (node.risk >= 0.7 || node.isEntry) {
+          ctx.fillStyle = node.isEntry ? '#BA3B54' : '#C8781C';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(x + radius * 0.72, y - radius * 0.72, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Crisp translucent label backing + two-line title + semantic role pill
+        if (width >= 340 || active || node.isCrownJewel) {
+          ctx.font = '650 11.5px "Hanken Grotesk", sans-serif';
+          const maxLabelW = compact ? 132 : 176;
+          let label = ln.collapsedCount
+            ? `${ln.collapsedCount} unlinked stores`
+            : node.label;
+          if (ctx.measureText(label).width > maxLabelW) {
+            while (label.length > 2 && ctx.measureText(label + '…').width > maxLabelW) {
+              label = label.slice(0, -1);
+            }
             label += '…';
           }
-          const half = ctx.measureText(label).width / 2;
-          const labelX = Math.max(half + 4, Math.min(width - half - 4, x));
-          ctx.fillStyle = '#16363d';
-          ctx.fillText(label, labelX, y + radius + 9);
-          if ((node.isCrownJewel || node.isEntry) && (!compact || width >= 520)) {
-            ctx.font = '600 10px "Hanken Grotesk", sans-serif';
-            ctx.fillStyle = ink;
-            ctx.fillText(node.isCrownJewel ? 'Crown jewel' : 'Entry point', labelX, y + radius + 25);
+          const lw = ctx.measureText(label).width;
+          const labelY = y + radius + 8;
+
+          ctx.fillStyle = 'rgba(249, 252, 251, 0.92)';
+          ctx.fillRect(x - lw / 2 - 5, labelY - 1, lw + 10, 15);
+          ctx.fillStyle = '#123137';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(label, x, labelY);
+
+          if (!compact || width >= 540 || node.isCrownJewel || node.isEntry) {
+            const subLabel = ln.collapsedCount
+              ? 'Click Group button to expand'
+              : node.isCrownJewel
+              ? 'Crown jewel'
+              : node.isEntry
+              ? 'Entry point'
+              : node.kind.toUpperCase();
+            drawRoundedPill(
+              ctx,
+              x,
+              labelY + 24,
+              subLabel,
+              tone.ink,
+              tone.pillBg,
+              'rgba(10, 46, 51, 0.12)',
+              '600 9.5px "Hanken Grotesk", sans-serif'
+            );
           }
         }
         ctx.restore();
@@ -499,34 +853,26 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       ctx.fillText('Render error: ' + (err?.message || String(err)), 20, 40);
     }
   }, [
-    nodes,
-    edges,
+    layout,
+    visibleEdgesList.length,
     animProgress,
-    getCanvasCoords,
+    worldToCanvas,
     selectedId,
-    hoveredNodeId,
+    hoveredNode,
     focusedNodeId,
     height,
     compact,
-    visibleKinds,
-    visibleEtypes,
-    showAttackPath,
-    showResidual,
     highlightNodeIds,
   ]);
 
-  // Redraw when properties, animation, or pan/zoom update
   useEffect(() => {
     render();
   }, [render]);
 
-  // Handle Resize Crispness with ResizeObserver
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const observer = new ResizeObserver(() => {
-      render();
-    });
+    const observer = new ResizeObserver(() => render());
     observer.observe(container);
     window.addEventListener('resize', render);
     return () => {
@@ -535,7 +881,6 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
     };
   }, [render]);
 
-  // Pointer capture keeps the gesture consistent across the canvas boundary.
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!e.isPrimary || e.button !== 0) return;
     drag.current = { origin: { x: e.clientX, y: e.clientY }, pan, moved: false };
@@ -553,9 +898,10 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const hit = hitTargetsRef.current.find(target =>
-      Math.hypot(e.clientX - rect.left - target.x, e.clientY - rect.top - target.y) <= target.r);
-    setHoveredNodeId(hit?.id ?? null);
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+    const hit = hitTargetsRef.current.find((target) => Math.hypot(cx - target.x, cy - target.y) <= target.r);
+    setHoveredNode(hit ? { node: hit.node, x: hit.x, y: hit.y, groupedCount: hit.groupedCount } : null);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -569,25 +915,33 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
     const clickY = e.clientY - rect.top;
 
     for (const sTarget of scissorsTargetsRef.current) {
-      const dist = Math.hypot(clickX - sTarget.x, clickY - sTarget.y);
-      if (dist <= sTarget.radius) {
+      if (Math.hypot(clickX - sTarget.x, clickY - sTarget.y) <= sTarget.radius) {
         if (onSelect) onSelect(sTarget.source);
         return;
       }
     }
 
     for (const target of hitTargetsRef.current) {
-      const dist = Math.hypot(clickX - target.x, clickY - target.y);
-      if (dist <= target.r) {
+      if (Math.hypot(clickX - target.x, clickY - target.y) <= target.r) {
+        if (target.groupedCount && target.groupedCount > 1) {
+          setGroupUnlinked(false);
+        }
         if (onSelect) onSelect(target.id === selectedId ? null : target.id);
         return;
       }
     }
   };
 
-  // Zoom controls
-  const handleZoomIn = () => setZoom((z) => Math.min(2.0, z + 0.15));
-  const handleZoomOut = () => setZoom((z) => Math.max(0.65, z - 0.15));
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (compact) return;
+    if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > 0) {
+      const factor = e.deltaY < 0 ? 0.1 : -0.1;
+      setZoom((z) => Math.min(2.4, Math.max(0.5, Number((z + factor).toFixed(2)))));
+    }
+  };
+
+  const handleZoomIn = () => setZoom((z) => Math.min(2.4, Number((z + 0.15).toFixed(2))));
+  const handleZoomOut = () => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))));
   const handleReset = () => {
     setZoom(1.0);
     setPan({ x: 0, y: 0 });
@@ -599,22 +953,39 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       className={`graph-canvas relative w-full overflow-hidden select-none ${className}`}
       style={height ? { height: `${height}px` } : { height: '100%' }}
     >
-      {/* 2D Canvas */}
       <canvas
         ref={canvasRef}
         width={1120}
-        height={height || 600}
+        height={height || 620}
         className="w-full h-full block cursor-grab active:cursor-grabbing touch-none"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onLostPointerCapture={() => { drag.current = null; }}
-        onPointerLeave={() => setHoveredNodeId(null)}
+        onWheel={handleWheel}
+        onLostPointerCapture={() => {
+          drag.current = null;
+        }}
+        onPointerLeave={() => setHoveredNode(null)}
       />
 
-      {/* Accessible visually hidden layer of focusable buttons mirroring canvas */}
+      {hoveredNode && !compact && (
+        <div
+          className="pointer-events-none absolute z-10 px-2.5 py-1.5 rounded-md bg-paper/95 border border-ink-border shadow-soft text-[11px] text-ink max-w-[260px]"
+          style={{
+            left: Math.max(12, hoveredNode.x - 10),
+            top: Math.max(12, hoveredNode.y - 54),
+          }}
+        >
+          <p className="font-semibold truncate">{hoveredNode.node.label}</p>
+          <p className="font-mono text-ink-muted text-[10px]">
+            {hoveredNode.node.kind} · risk {Math.round((hoveredNode.node.risk || 0) * 100)}%
+            {hoveredNode.groupedCount ? ` · group of ${hoveredNode.groupedCount}` : ''}
+          </p>
+        </div>
+      )}
+
       <div className="sr-only" aria-label="Interactive Cloud Attack Graph Nodes">
-        {nodes.filter(node => !visibleKinds || visibleKinds.has(node.kind)).map((node) => (
+        {visibleNodesList.map((node) => (
           <button
             key={node.id}
             type="button"
@@ -634,16 +1005,46 @@ export const AttackGraphCanvas: React.FC<AttackGraphCanvasProps> = ({
       </div>
 
       <div className="graph-zoom" role="group" aria-label="Graph zoom controls">
-        <button type="button" onClick={handleZoomIn} aria-label="Zoom in" title="Zoom in"><Plus size={16}/></button>
-        <button type="button" onClick={handleZoomOut} aria-label="Zoom out" title="Zoom out"><Minus size={16}/></button>
-        <button type="button" onClick={handleReset} aria-label="Reset zoom and center" title="Reset view"><Maximize size={15}/></button>
+        {hasGroupableSiblings && (
+          <button
+            type="button"
+            onClick={() => setGroupUnlinked((v) => !v)}
+            aria-pressed={groupUnlinked}
+            title={groupUnlinked ? 'Expand unlinked targets' : 'Group unlinked buckets cleanly'}
+            aria-label="Toggle group unlinked targets"
+          >
+            <Layers size={15} />
+          </button>
+        )}
+        <button type="button" onClick={handleZoomIn} aria-label="Zoom in" title="Zoom in">
+          <Plus size={16} />
+        </button>
+        <button type="button" onClick={handleZoomOut} aria-label="Zoom out" title="Zoom out">
+          <Minus size={16} />
+        </button>
+        <button type="button" onClick={handleReset} aria-label="Reset zoom and center" title="Fit graph to view">
+          <Maximize size={15} />
+        </button>
       </div>
+
       {nodes.length > 0 && (
         <div className="graph-legend" aria-label="Graph legend">
-          <span><i className="graph-legend-line attack"/>Attack path</span>
-          <span><i className="graph-legend-line residual"/>Residual path</span>
-          <span><Scissors size={13}/>Interdicted</span>
-          <span><i className="graph-legend-crown"/>Crown jewel</span>
+          <span>
+            <i className="graph-legend-line attack" />
+            Attack path
+          </span>
+          <span>
+            <i className="graph-legend-line residual" />
+            Residual path
+          </span>
+          <span>
+            <Scissors size={13} />
+            Interdicted
+          </span>
+          <span>
+            <i className="graph-legend-crown" />
+            Crown jewel
+          </span>
         </div>
       )}
     </div>

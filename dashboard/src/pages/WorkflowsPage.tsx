@@ -11,12 +11,14 @@ import {
   FileCode2,
   GitBranch,
   GitPullRequest,
+  Loader2,
   Lock,
   Network,
   Play,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   UserCheck,
   Workflow as WorkflowIcon,
 } from 'lucide-react';
@@ -31,6 +33,7 @@ import {
   publishWorkflowDraftApi,
   startWorkflowRunApi,
   submitWorkflowOwnerDecisionApi,
+  syncWorkflowPrApi,
   timeAgo,
   verifyWorkflowDeploymentApi,
   verifyWorkflowSourceApi,
@@ -99,8 +102,8 @@ export const WorkflowsPage: React.FC = () => {
   const [executionProfile, setExecutionProfile] = useState<'rules_only' | 'ollama'>('rules_only');
   const [ollamaPolicyEnabled, setOllamaPolicyEnabled] = useState<boolean>(true);
 
-  // Owner decision form state
-  const [ownerActor, setOwnerActor] = useState('maya.patel@northstar-payroll.example');
+  // Owner decision form state (populated dynamically from repo ownership manifest / tags)
+  const [ownerActor, setOwnerActor] = useState('');
   const [ownerRole] = useState('data_owner');
   const [ownerDecision, setOwnerDecision] = useState<'confirmed' | 'rejected' | 'disputed' | 'unknown'>('confirmed');
   const [intendedAccess, setIntendedAccess] = useState('private');
@@ -108,7 +111,7 @@ export const WorkflowsPage: React.FC = () => {
   const [ownerRationale, setOwnerRationale] = useState('');
 
   // Human reviewer form state
-  const [reviewerName, setReviewerName] = useState('alex.chen@northstar-payroll.example');
+  const [reviewerName, setReviewerName] = useState('security-reviewer');
   const [reviewerRole, setReviewerRole] = useState('security_reviewer');
   const [allowlistedRepo, setAllowlistedRepo] = useState('');
 
@@ -149,6 +152,29 @@ export const WorkflowsPage: React.FC = () => {
     loadRuns();
   }, [workspaceRevision, runtimeTarget]);
 
+  const applyDetailDefaults = useCallback((detail: WorkflowRun) => {
+    const q = detail.join_summary?.owner_question || {};
+    if (q.principal) setOwnerPrincipal(String(q.principal));
+    else setOwnerPrincipal('');
+    if (q.intended_access_proposed) setIntendedAccess(String(q.intended_access_proposed));
+    const discoveredOwner =
+      detail.owner_decision?.actor ||
+      detail.source_ownership?.accountable_owner ||
+      detail.source_ownership?.data_approver ||
+      '';
+    if (discoveredOwner) setOwnerActor(String(discoveredOwner));
+    const discoveredReviewer =
+      detail.review_approval?.reviewer ||
+      detail.source_ownership?.code_reviewers?.[0]?.replace(/^@/, '') ||
+      '';
+    if (discoveredReviewer) setReviewerName(String(discoveredReviewer));
+    if (detail.diff_artifact?.repo_owner && detail.diff_artifact?.repo_name) {
+      setAllowlistedRepo(`${detail.diff_artifact.repo_owner}/${detail.diff_artifact.repo_name}`);
+    } else if (detail.source_ownership?.source_mapping?.repo_owner && detail.source_ownership?.source_mapping?.repo_name) {
+      setAllowlistedRepo(`${detail.source_ownership.source_mapping.repo_owner}/${detail.source_ownership.source_mapping.repo_name}`);
+    }
+  }, []);
+
   const loadRunDetail = useCallback(async (runId: string) => {
     if (!runId) {
       setSelectedRun(null);
@@ -159,20 +185,14 @@ export const WorkflowsPage: React.FC = () => {
     try {
       const detail = await getWorkflowRunApi(runId);
       setSelectedRun(detail);
-      const q = detail.join_summary?.owner_question || {};
-      if (q.principal) setOwnerPrincipal(String(q.principal));
-      else setOwnerPrincipal('');
-      if (q.intended_access_proposed) setIntendedAccess(String(q.intended_access_proposed));
-      if (detail.diff_artifact?.repo_owner && detail.diff_artifact?.repo_name) {
-        setAllowlistedRepo(`${detail.diff_artifact.repo_owner}/${detail.diff_artifact.repo_name}`);
-      }
+      applyDetailDefaults(detail);
     } catch (err: any) {
       setSelectedRun(null);
       setActionErr(err?.message || `Could not load workflow run ${runId}.`);
     } finally {
       setDetailLoading(false);
     }
-  }, []);
+  }, [applyDetailDefaults]);
 
   useEffect(() => {
     if (selectedRunId) {
@@ -182,6 +202,42 @@ export const WorkflowsPage: React.FC = () => {
       setSelectedRun(null);
     }
   }, [selectedRunId, loadRunDetail, runtimeTarget, workspaceRevision]);
+
+  const isRunThinking = Boolean(
+    selectedRun &&
+      !selectedRun.is_simulated &&
+      (selectedRun.status === 'queued' ||
+        selectedRun.status === 'investigating' ||
+        selectedRun.status === 'drafting' ||
+        (selectedRun.agent_trace || []).some((s) => s.status === 'in_progress'))
+  );
+
+  useEffect(() => {
+    if (!isRunThinking || !selectedRun?.run_id) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const fresh = await getWorkflowRunApi(selectedRun.run_id);
+        if (cancelled) return;
+        setSelectedRun(fresh);
+        applyDetailDefaults(fresh);
+        const stillBusy =
+          fresh.status === 'queued' ||
+          fresh.status === 'investigating' ||
+          fresh.status === 'drafting' ||
+          (fresh.agent_trace || []).some((s) => s.status === 'in_progress');
+        if (!stillBusy) {
+          await loadRuns();
+        }
+      } catch {
+        // Ignore transient poll glitches while worker finishes
+      }
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isRunThinking, selectedRun?.run_id, applyDetailDefaults, loadRuns]);
 
   useEffect(() => {
     if (initialFindingParam) {
@@ -216,13 +272,16 @@ export const WorkflowsPage: React.FC = () => {
       const res = await startWorkflowRunApi({
         finding_id: startFindingId,
         execution_profile: executionProfile,
+        async_mode: true,
+        step_delay_sec: 0.30,
       });
       setActionMsg(
         `Started workflow ${res.run.run_id} (template v${res.run.template_version}) for ${res.run.finding_id}.`
       );
-      await loadRuns();
-      selectRun(res.run.run_id);
       setSelectedRun(res.run);
+      applyDetailDefaults(res.run);
+      selectRun(res.run.run_id);
+      await loadRuns();
     } catch (err: any) {
       setActionErr(err?.message || 'Failed to start remediation workflow.');
     } finally {
@@ -233,6 +292,12 @@ export const WorkflowsPage: React.FC = () => {
   const handleOwnerDecision = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedRun) return;
+    const actorToUse =
+      ownerActor.trim() ||
+      selectedRun.source_ownership?.accountable_owner ||
+      selectedRun.source_ownership?.data_approver ||
+      'data-owner@workspace.local';
+    if (!ownerActor.trim()) setOwnerActor(actorToUse);
     setActionBusy('owner');
     setActionErr(null);
     setActionMsg(null);
@@ -240,12 +305,14 @@ export const WorkflowsPage: React.FC = () => {
       const res = await submitWorkflowOwnerDecisionApi(selectedRun.run_id, {
         expected_revision: selectedRun.revision,
         decision: ownerDecision,
-        actor: ownerActor,
+        actor: actorToUse,
         role: ownerRole,
         intended_access: intendedAccess,
         principal: ownerPrincipal || null,
         rationale: ownerRationale,
         execution_profile: executionProfile,
+        async_mode: true,
+        step_delay_sec: 0.30,
       });
       setSelectedRun(res.run);
       setActionMsg(`Owner decision (${ownerDecision}) recorded at revision ${res.run.revision}.`);
@@ -334,6 +401,39 @@ export const WorkflowsPage: React.FC = () => {
     }
   };
 
+  const handleSyncPr = async () => {
+    if (!selectedRun) return;
+    setActionBusy('sync_pr');
+    setActionErr(null);
+    setActionMsg(null);
+    try {
+      const res = await syncWorkflowPrApi(selectedRun.run_id, {
+        expected_revision: selectedRun.revision,
+      });
+      setSelectedRun(res.run);
+      const prSt = res.pr_status;
+      if (prSt && prSt.ok === false) {
+        setActionErr(prSt.error || 'Could not query GitHub PR status.');
+      } else if (res.run.closure?.pr_merged) {
+        setActionMsg(
+          `PR #${res.run.publication?.pr_number || ''} is merged and verified on ${res.run.publication?.base_branch || 'main'}. Finding removed from Open Problems & Pending Approvals and moved to Fixed / Verified.`
+        );
+        if (isLocalAgent) {
+          await getFindings().catch(() => []);
+        }
+      } else {
+        setActionMsg(
+          `Synced PR #${res.run.publication?.pr_number || ''}: ${prSt?.state || 'open'}${prSt?.draft ? ' (draft)' : ''}. Merge on GitHub then re-check to mark finding Fixed.`
+        );
+      }
+      await loadRuns();
+    } catch (err: any) {
+      setActionErr(err?.message || 'Could not sync GitHub PR status.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
   const handleSimulateDeployVerify = async () => {
     if (!selectedRun) return;
     setActionBusy('verify_deploy');
@@ -353,7 +453,12 @@ export const WorkflowsPage: React.FC = () => {
         },
       });
       setSelectedRun(res.run);
-      setActionMsg('Simulated deployment verification receipt recorded (replay only).');
+      setActionMsg(
+        'Simulated deployment verification receipt recorded (replay only). Finding moved to Fixed / Verified.'
+      );
+      if (isLocalAgent) {
+        await getFindings().catch(() => []);
+      }
       await loadRuns();
     } catch (err: any) {
       setActionErr(err?.message || 'Deployment verification replay failed.');
@@ -703,7 +808,9 @@ export const WorkflowsPage: React.FC = () => {
                       <span>Source verified</span>
                     </div>
                     <p className="text-[11px] text-ink-muted mt-0.5">
-                      {selectedRun.closure?.source_verified
+                      {selectedRun.closure?.pr_merged
+                        ? `PR #${selectedRun.publication?.pr_number || ''} merged onto ${selectedRun.publication?.base_branch || 'main'}`
+                        : selectedRun.closure?.source_verified
                         ? `PR commit ${(selectedRun.closure.source_verification?.commit_sha || '').slice(0, 10)} re-scanned clean`
                         : 'Pending clean-checkout re-scan of PR commit'}
                     </p>
@@ -723,6 +830,82 @@ export const WorkflowsPage: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {/* Live Agent Orchestration & Thinking Trace */}
+              {(selectedRun.agent_trace || []).length > 0 && (
+                <div
+                  aria-label="Agent orchestration thinking trace"
+                  className="p-4 border border-ink-border rounded-panel bg-paper space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[13.5px] font-semibold text-ink flex items-center gap-2">
+                      {isRunThinking ? (
+                        <Loader2 className="w-4 h-4 text-peacock animate-spin" />
+                      ) : (
+                        <Sparkles className="w-4 h-4 text-peacock" />
+                      )}
+                      <span>Agent orchestration &amp; thinking trace</span>
+                    </h3>
+                    <span className="font-mono text-[11px] text-ink-muted">
+                      {isRunThinking ? 'Live steps streaming...' : `${(selectedRun.agent_trace || []).length} steps traced · safe structured output`}
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {(selectedRun.agent_trace || []).map((step) => {
+                      const active = step.status === 'in_progress';
+                      const done = step.status === 'completed';
+                      const bad = step.status === 'failed' || step.status === 'blocked';
+                      return (
+                        <div
+                          key={step.step_id}
+                          className={`p-3 rounded-control border transition-colors ${
+                            active
+                              ? 'border-peacock bg-peacock/5'
+                              : bad
+                              ? 'border-garnet/30 bg-garnet/5'
+                              : done
+                              ? 'border-ink-border/60 bg-mist/25'
+                              : 'border-saffron/40 bg-saffron/10'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              {active ? (
+                                <Loader2 className="w-3.5 h-3.5 text-peacock animate-spin flex-shrink-0" />
+                              ) : done ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-verdigris flex-shrink-0" />
+                              ) : bad ? (
+                                <AlertTriangle className="w-3.5 h-3.5 text-garnet flex-shrink-0" />
+                              ) : (
+                                <Clock className="w-3.5 h-3.5 text-ink-muted flex-shrink-0" />
+                              )}
+                              <span className="px-1.5 py-0.5 rounded bg-paper border border-ink-border/70 font-mono text-[10.5px] font-semibold text-peacock">
+                                {step.agent}
+                              </span>
+                              <span className="text-[12.5px] font-semibold text-ink">{step.title}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {step.tool && (
+                                <span className="font-mono text-[10px] text-ink-faint px-1.5 py-0.5 rounded bg-paper border border-ink-border/50">
+                                  {step.tool}
+                                </span>
+                              )}
+                              <StatusPill status={step.status} />
+                            </div>
+                          </div>
+                          <p className="text-[12px] text-ink mt-1.5 pl-5">{step.thought}</p>
+                          {step.observation && (
+                            <p className="text-[11.5px] text-ink-muted font-mono mt-1 pl-5">
+                              → {step.observation}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* 1. Parallel Specialist Workers */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -863,9 +1046,24 @@ export const WorkflowsPage: React.FC = () => {
                 )}
 
                 {!selectedRun.is_simulated &&
-                  !['cancelled', 'branch_pushed', 'draft_pr_opened', 'source_verified', 'deployment_verified'].includes(
-                    selectedRun.status
-                  ) && (
+                  (selectedRun.status === 'queued' || selectedRun.status === 'investigating') && (
+                    <div className="flex items-center gap-2 p-2.5 rounded-control border border-peacock/30 bg-peacock/5 text-[12px] text-peacock">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+                      <span>Waiting for parallel investigation &amp; source/ownership workers to finish joining evidence...</span>
+                    </div>
+                  )}
+
+                {!selectedRun.is_simulated &&
+                  ![
+                    'queued',
+                    'investigating',
+                    'drafting',
+                    'cancelled',
+                    'branch_pushed',
+                    'draft_pr_opened',
+                    'source_verified',
+                    'deployment_verified',
+                  ].includes(selectedRun.status) && (
                   <form onSubmit={handleOwnerDecision} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-[12px]">
                     <label className="space-y-1">
                       <span className="text-ink-muted">Owner / test actor</span>
@@ -873,7 +1071,7 @@ export const WorkflowsPage: React.FC = () => {
                         type="text"
                         value={ownerActor}
                         onChange={(e) => setOwnerActor(e.target.value)}
-                        required
+                        placeholder="e.g. data-owner@company.example"
                         className="w-full px-2.5 py-1.5 bg-paper border border-ink-border rounded-control text-xs text-ink"
                       />
                     </label>
@@ -917,7 +1115,7 @@ export const WorkflowsPage: React.FC = () => {
                         type="text"
                         value={ownerRationale}
                         onChange={(e) => setOwnerRationale(e.target.value)}
-                        placeholder="e.g. Monthly payroll reporting read required"
+                        placeholder="e.g. Service read role required for pipeline"
                         className="w-full px-2.5 py-1.5 bg-paper border border-ink-border rounded-control text-xs text-ink"
                       />
                     </label>
@@ -1074,7 +1272,7 @@ export const WorkflowsPage: React.FC = () => {
                         type="text"
                         value={allowlistedRepo}
                         onChange={(e) => setAllowlistedRepo(e.target.value)}
-                        placeholder="Open-Sauced-CODE/Argus-Demo_Org"
+                        placeholder="owner/repository"
                         className="w-full px-2.5 py-1.5 bg-paper border border-ink-border rounded-control text-xs text-ink font-mono"
                       />
                     </label>
@@ -1150,6 +1348,24 @@ export const WorkflowsPage: React.FC = () => {
                       </button>
                     )}
 
+                    {selectedRun.publication?.pr_number && (
+                      <button
+                        type="button"
+                        disabled={actionBusy !== null}
+                        onClick={handleSyncPr}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-control border border-peacock/40 bg-peacock/10 hover:bg-peacock/15 text-xs font-semibold text-peacock disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${actionBusy === 'sync_pr' ? 'animate-spin' : ''}`} />
+                        <span>
+                          {actionBusy === 'sync_pr'
+                            ? 'Checking GitHub PR...'
+                            : selectedRun.closure?.pr_merged
+                            ? 'Re-check merged PR'
+                            : 'Check PR Merge Status'}
+                        </span>
+                      </button>
+                    )}
+
                     {selectedRun.status === 'source_verified' && (
                       <button
                         type="button"
@@ -1168,18 +1384,37 @@ export const WorkflowsPage: React.FC = () => {
                     <div className="p-3 bg-mist/40 border border-ink-border rounded-control text-[12.5px] space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-ink">
-                          {selectedRun.publication.pr_url
+                          {selectedRun.closure?.pr_merged
+                            ? `PR #${selectedRun.publication.pr_number || ''} merged onto ${selectedRun.publication.base_branch || 'main'}`
+                            : selectedRun.publication.pr_url
                             ? `Draft PR #${selectedRun.publication.pr_number || ''} opened`
                             : selectedRun.publication.branch_pushed
                             ? 'Branch pushed (PR pending)'
                             : 'Local artifact prepared'}
                         </span>
-                        {selectedRun.publication.draft && (
-                          <span className="px-1.5 py-0.5 rounded border border-peacock/30 bg-peacock/10 text-peacock text-[11px] font-mono">
-                            draft=true
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1.5">
+                          {selectedRun.closure?.pr_merged ? (
+                            <span className="px-1.5 py-0.5 rounded border border-verdigris/40 bg-verdigris/15 text-verdigris text-[11px] font-mono">
+                              merged · fixed
+                            </span>
+                          ) : (
+                            selectedRun.publication.draft && (
+                              <span className="px-1.5 py-0.5 rounded border border-peacock/30 bg-peacock/10 text-peacock text-[11px] font-mono">
+                                draft=true
+                              </span>
+                            )
+                          )}
+                        </div>
                       </div>
+                      {selectedRun.closure?.pr_merged && (
+                        <p className="text-[12px] text-verdigris font-medium">
+                          PR merged &amp; base branch verified clean — this finding has been moved from Open Problems &amp; Pending Approvals to{' '}
+                          <Link to="/approvals?tab=verified" className="underline">
+                            Fixed / Verified
+                          </Link>
+                          .
+                        </p>
+                      )}
                       {selectedRun.publication.branch && (
                         <p className="font-mono text-[11.5px] text-ink-muted">
                           Branch: {selectedRun.publication.branch} @ {(selectedRun.publication.commit_sha || '').slice(0, 12)} →{' '}

@@ -2083,6 +2083,84 @@ class StateManager:
             self._persist()
             return copy.deepcopy(target)
 
+    def mark_workflow_approved(
+        self, finding_id: str, review_approval: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Sync human workflow review approval onto the finding and approval queue."""
+        approval = dict(review_approval or {})
+        reviewer = str(approval.get("reviewer") or "security-reviewer")
+        with self._lock:
+            target = next((f for f in self.findings if f.get("finding_id") == finding_id), None)
+            if target is None:
+                return None
+            target["auto_apply_status"] = "APPROVED"
+            target["status"] = "APPROVED"
+            target["approved_at"] = approval.get("approved_at") or _now_iso()
+            target["approved_proposal"] = approval.get("proposal_digest") or proposal_digest(target)
+            target["remediation_status"] = target.get("remediation_status") or "APPROVED"
+            self.recalculate()
+            self._persist()
+            snap = copy.deepcopy(target)
+        self._queue_resolve(finding_id, "approved", reviewer, f"approved in workflow by {reviewer}")
+        return snap
+
+    def resolve_workflow_finding(
+        self,
+        finding_id: str,
+        *,
+        run: Dict[str, Any],
+        verification_evidence: str,
+        verification_basis: str = "pr_merged_source_verified",
+        actor: str = "argus-verifier",
+    ) -> Optional[Dict[str, Any]]:
+        """Remove a merged/verified finding from open findings & pending approvals, recording it as VERIFIED."""
+        resolved_entry: Optional[Dict[str, Any]] = None
+        pub = dict(run.get("publication") or {})
+        closure = dict(run.get("closure") or {})
+        with self._lock:
+            idx = next((i for i, f in enumerate(self.findings) if f.get("finding_id") == finding_id), None)
+            if idx is not None:
+                target = self.findings.pop(idx)
+                resolved_entry = copy.deepcopy(target)
+                rule_of = None
+                for rule in self.compliance:
+                    if finding_id in (rule.get("finding_ids") or []):
+                        rule_of = rule.get("rule_id")
+                        break
+                resolved_entry.pop("coverage_state", None)
+                resolved_entry.pop("coverage_reason", None)
+                resolved_entry["previous_remediation_status"] = target.get("remediation_status")
+                resolved_entry["remediation_status"] = "VERIFIED"
+                resolved_entry["auto_apply_status"] = "APPLIED"
+                resolved_entry["status"] = "VERIFIED"
+                resolved_entry["verified_at"] = _now_iso()
+                resolved_entry["verified_by_scan_id"] = (
+                    closure.get("merge_commit_sha")
+                    or pub.get("merge_commit_sha")
+                    or pub.get("commit_sha")
+                    or run.get("source_revision")
+                )
+                resolved_entry["verification_evidence"] = verification_evidence
+                resolved_entry["verification_basis"] = verification_basis
+                resolved_entry["workflow_run_id"] = run.get("run_id")
+                resolved_entry["publication"] = pub
+                resolved_entry["closure"] = closure
+                if rule_of:
+                    resolved_entry["compliance_rule_id"] = rule_of
+                else:
+                    resolved_entry["compliance_rule_id"] = target.get("compliance_rule_id") or target.get("rule_id")
+                # Replace any previous verified entry for the same finding/rule
+                self.verified_findings = [
+                    v
+                    for v in self.verified_findings
+                    if v.get("finding_id") != finding_id
+                ] + [resolved_entry]
+                self.recalculate()
+                self._persist()
+        if resolved_entry is not None:
+            self._queue_resolve(finding_id, "applied", actor, verification_evidence)
+        return resolved_entry
+
     def reset_empty(self) -> None:
         """Local agent before its first scan: an empty workspace. Sample data never enters it."""
         with self._lock:
@@ -5412,6 +5490,41 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     "base_branch": "main",
                     "base_sha": "showcase-fictional-rev1",
                 },
+                "agent_trace": [
+                    {
+                        "step_id": "coord_scope",
+                        "agent": "Coordinator",
+                        "title": "[Simulated] Pin showcase revision & spawn read-only workers",
+                        "status": "completed",
+                        "thought": "Simulated AWS Free Tier preview run for fictional medical_records bucket.",
+                        "observation": "Preview only; no local repo or GitHub token used.",
+                        "tool": "showcase_preview",
+                        "started_at": "2026-12-11T09:00:00Z",
+                        "updated_at": "2026-12-11T09:00:05Z",
+                    },
+                    {
+                        "step_id": "investigation",
+                        "agent": "Investigation Worker",
+                        "title": "[Simulated] Inspect graph edges & IAM readers",
+                        "status": "completed",
+                        "thought": "Modeled IAM reader prod-read-role accessing fictional bucket arn:aws:s3:::customer-data.",
+                        "observation": "Intended access is private; public access block missing.",
+                        "tool": "showcase_preview",
+                        "started_at": "2026-12-11T09:00:05Z",
+                        "updated_at": "2026-12-11T09:00:15Z",
+                    },
+                    {
+                        "step_id": "repair_draft",
+                        "agent": "Repair Drafter",
+                        "title": "[Simulated] Synthesize Patch-IR preview",
+                        "status": "completed",
+                        "thought": "Prepared deterministic S3 Public Access Block template diff.",
+                        "observation": "Write actions remain disabled in public showcase mode.",
+                        "tool": "showcase_preview",
+                        "started_at": "2026-12-11T09:00:35Z",
+                        "updated_at": "2026-12-11T09:01:00Z",
+                    },
+                ],
                 "timeline": [
                     {"at": "2026-12-11T09:00:00Z", "revision": 1, "event": "run_created", "detail": "Fictional showcase workflow preview."},
                     {"at": "2026-12-11T09:00:30Z", "revision": 2, "event": "owner_decision_recorded", "detail": "Fictional owner confirmed private access."},
@@ -5556,6 +5669,8 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     advisory_rows = assess_assets(STATE.inventory, adv_store.latest(ws_id))
                 except Exception:
                     advisory_rows = None
+            async_mode = _as_bool(payload.get("async_mode", False))
+            step_delay = float(payload.get("step_delay_sec") or (0.30 if async_mode else 0.0))
             try:
                 run, created = coord.start_run(
                     workspace_id=ws_id,
@@ -5569,6 +5684,8 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     execution_profile=profile,
                     idempotency_key=idem_key,
                     advisory_rows=advisory_rows,
+                    async_mode=async_mode,
+                    step_delay_sec=step_delay,
                 )
             except WorkflowConflictError as exc:
                 self.send_json({"error": str(exc), "code": "CONFLICT"}, status=HTTPStatus.CONFLICT)
@@ -5608,23 +5725,36 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             return
 
         raw_expected_rev = payload.get("expected_revision")
-        if raw_expected_rev is None or isinstance(raw_expected_rev, bool):
+        if raw_expected_rev is None:
+            if action == "sync-pr":
+                expected_rev = int(current_run["revision"])
+            else:
+                self.send_json(
+                    {"error": "expected_revision integer is required for state-changing workflow requests.", "code": "BAD_REQUEST"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+        elif isinstance(raw_expected_rev, bool):
             self.send_json(
                 {"error": "expected_revision integer is required for state-changing workflow requests.", "code": "BAD_REQUEST"},
                 status=HTTPStatus.BAD_REQUEST,
             )
             return
-        try:
-            expected_rev = int(raw_expected_rev)
-        except (TypeError, ValueError):
-            self.send_json(
-                {"error": "expected_revision must be an integer.", "code": "BAD_REQUEST"},
-                status=HTTPStatus.BAD_REQUEST,
-            )
-            return
+        else:
+            try:
+                expected_rev = int(raw_expected_rev)
+            except (TypeError, ValueError):
+                self.send_json(
+                    {"error": "expected_revision must be an integer.", "code": "BAD_REQUEST"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
 
+        pr_sync_info: Optional[Dict[str, Any]] = None
         try:
             if action == "owner-decision":
+                async_mode = _as_bool(payload.get("async_mode", False))
+                step_delay = float(payload.get("step_delay_sec") or (0.30 if async_mode else 0.0))
                 run = coord.submit_owner_decision(
                     run_id=run_id,
                     workspace_id=ws_id,
@@ -5639,6 +5769,8 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     rationale=str(payload.get("rationale") or ""),
                     execution_profile=payload.get("execution_profile"),
                     graph_ctx=(STATE.remediation_ctx or {}).get("graph_ctx"),
+                    async_mode=async_mode,
+                    step_delay_sec=step_delay,
                 )
             elif action == "review-approve":
                 run = coord.approve_review(
@@ -5651,6 +5783,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     proposal_digest_val=str(payload.get("proposal_digest") or ""),
                     destination_repo=payload.get("destination_repo"),
                 )
+                STATE.mark_workflow_approved(run["finding_id"], run.get("review_approval"))
             elif action == "publish":
                 run = coord.publish_draft(
                     run_id=run_id,
@@ -5665,6 +5798,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 )
                 pub = run.get("publication") or {}
                 rem_st = "PR_OPENED" if pub.get("pr_url") else ("BRANCH_CREATED" if pub.get("branch") else "PATCH_EXPORTED")
+                STATE.mark_workflow_approved(run["finding_id"], run.get("review_approval"))
                 STATE.set_remediation_status(run["finding_id"], rem_st, pub)
                 STATE.audit_append(f"workflow_{rem_st.lower()}", {"run_id": run_id, "branch": pub.get("branch"), "pr_url": pub.get("pr_url"), "commit_sha": pub.get("commit_sha")}, finding_id=run["finding_id"], actor=str(payload.get("reviewer") or "security-reviewer"))
             elif action == "verify-source":
@@ -5676,6 +5810,34 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     subpath=payload.get("subpath") or (STATE.repo_meta or {}).get("subpath"),
                 )
                 STATE.audit_append("workflow_source_verified", {"run_id": run_id, "source_verified": (run.get("closure") or {}).get("source_verified")}, finding_id=run["finding_id"], actor="argus-verifier")
+            elif action == "sync-pr":
+                run, pr_sync_info = coord.sync_pr_status(
+                    run_id=run_id,
+                    workspace_id=ws_id,
+                    api_base=payload.get("api_base"),
+                    repo_source=payload.get("repo_source"),
+                    subpath=payload.get("subpath") or (STATE.repo_meta or {}).get("subpath"),
+                )
+                closure = run.get("closure") or {}
+                pub = run.get("publication") or {}
+                if closure.get("pr_merged") and closure.get("source_verified"):
+                    ev_msg = (
+                        f"PR #{pub.get('pr_number')} merged onto {pub.get('base_branch') or 'main'} "
+                        f"and post-merge clean checkout confirmed finding removed."
+                    )
+                    STATE.resolve_workflow_finding(
+                        run["finding_id"],
+                        run=run,
+                        verification_evidence=ev_msg,
+                        verification_basis="pr_merged_source_verified",
+                        actor=str(pub.get("merged_by") or "argus-verifier"),
+                    )
+                    STATE.audit_append(
+                        "workflow_pr_merged_verified",
+                        {"run_id": run_id, "pr_number": pub.get("pr_number"), "merge_commit_sha": pub.get("merge_commit_sha")},
+                        finding_id=run["finding_id"],
+                        actor="argus-verifier",
+                    )
             elif action == "verify-deployment":
                 run = coord.verify_deployment(
                     run_id=run_id,
@@ -5686,6 +5848,21 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     simulated=_as_bool(payload.get("simulated", False)),
                     actor=str(payload.get("actor") or "operator"),
                 )
+                closure = run.get("closure") or {}
+                if closure.get("deployment_verified"):
+                    sim_flag = bool((closure.get("deployment_receipt") or {}).get("simulated"))
+                    ev_msg = (
+                        "Simulated deployment verification replay recorded."
+                        if sim_flag
+                        else "Authorized live AWS GetPublicAccessBlock confirmed all 4 flags enabled."
+                    )
+                    STATE.resolve_workflow_finding(
+                        run["finding_id"],
+                        run=run,
+                        verification_evidence=ev_msg,
+                        verification_basis="simulated_deployment_replay" if sim_flag else "live_deployment_verified",
+                        actor=str(payload.get("actor") or "operator"),
+                    )
             elif action == "cancel":
                 run = coord.cancel_run(
                     run_id=run_id,
@@ -5713,7 +5890,9 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc), "code": "BAD_REQUEST"}, status=HTTPStatus.BAD_REQUEST)
             return
 
-        resp_body = {"success": True, "run": run}
+        resp_body: Dict[str, Any] = {"success": True, "run": run}
+        if pr_sync_info is not None:
+            resp_body["pr_status"] = pr_sync_info
         coord.store.save_idempotency(run_id, action, idem_key, payload, HTTPStatus.OK, resp_body)
         self.send_json(resp_body)
 

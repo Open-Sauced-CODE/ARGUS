@@ -955,3 +955,67 @@ def verify_pr_branch_source_rescan(
         }
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def fetch_pr_status(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    *,
+    api_base: Optional[str] = None,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Query live GitHub PR state (open / draft / closed / merged) for reconciliation."""
+    base = (api_base or os.environ.get("ARGUS_GITHUB_API") or DEFAULT_GITHUB_API).rstrip("/")
+    tok, tok_source = resolve_github_token(token)
+    url = f"{base}/repos/{quote(owner)}/{quote(repo)}/pulls/{int(pr_number)}"
+    try:
+        code, pr_data = _gh_api_request("GET", url, token=tok, timeout=20)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "owner": owner,
+            "repo": repo,
+            "pr_number": int(pr_number),
+            "merged": False,
+            "token_source": tok_source,
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "error": f"GitHub PR status request failed: {exc}",
+        }
+    if code != 200 or not isinstance(pr_data, dict):
+        msg = pr_data.get("message") if isinstance(pr_data, dict) else str(pr_data)
+        return {
+            "ok": False,
+            "owner": owner,
+            "repo": repo,
+            "pr_number": int(pr_number),
+            "http_status": code,
+            "merged": False,
+            "token_source": tok_source,
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "error": f"Failed to read PR #{pr_number} (HTTP {code}): {msg or 'unknown error'}",
+        }
+
+    head = pr_data.get("head") or {}
+    base_obj = pr_data.get("base") or {}
+    merged_by_obj = pr_data.get("merged_by") or {}
+    merged = bool(pr_data.get("merged")) or bool(pr_data.get("merged_at"))
+    return {
+        "ok": True,
+        "owner": owner,
+        "repo": repo,
+        "pr_number": int(pr_data.get("number") or pr_number),
+        "pr_url": pr_data.get("html_url"),
+        "state": pr_data.get("state") or ("closed" if merged else "open"),
+        "draft": bool(pr_data.get("draft")),
+        "merged": merged,
+        "merge_commit_sha": pr_data.get("merge_commit_sha"),
+        "merged_at": pr_data.get("merged_at"),
+        "merged_by": merged_by_obj.get("login"),
+        "head_sha": head.get("sha"),
+        "head_ref": head.get("ref"),
+        "base_ref": base_obj.get("ref"),
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "error": None,
+    }
+

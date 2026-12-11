@@ -164,7 +164,10 @@ export const ApprovalsPage: React.FC = () => {
 
   const findings = useFindingsStore((s) => s.findings);
 
-  const [activeTab, setActiveTab] = useState<'pending' | 'applied' | 'verified'>('pending');
+  const tabParam = searchParams.get('tab');
+  const initialTab: 'pending' | 'applied' | 'verified' =
+    tabParam === 'verified' || tabParam === 'applied' || tabParam === 'pending' ? tabParam : 'pending';
+  const [activeTab, setActiveTab] = useState<'pending' | 'applied' | 'verified'>(initialTab);
   const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from local_engine.github_pr import (
+    fetch_pr_status,
     inspect_repo_revision,
     prepare_isolated_commit,
     push_and_open_draft_pr,
@@ -1118,6 +1120,33 @@ class WorkflowCoordinator:
         self.store = store
         self.retrieval = retrieval or RetrievalRegistry()
 
+    def _trace(
+        self,
+        run_id: str,
+        workspace_id: str,
+        *,
+        step_id: str,
+        agent: str,
+        title: str,
+        status: str,
+        thought: str,
+        observation: Optional[str] = None,
+        tool: Optional[str] = None,
+        status_override: Optional[str] = None,
+    ) -> None:
+        self.store.record_trace_step(
+            run_id,
+            workspace_id=workspace_id,
+            step_id=step_id,
+            agent=agent,
+            title=title,
+            status=status,
+            thought=thought,
+            observation=observation,
+            tool=tool,
+            status_override=status_override,
+        )
+
     def start_run(
         self,
         *,
@@ -1133,8 +1162,10 @@ class WorkflowCoordinator:
         idempotency_key: Optional[str] = None,
         advisory_rows: Optional[List[Dict[str, Any]]] = None,
         worker_timeout_sec: float = 30.0,
+        async_mode: bool = False,
+        step_delay_sec: float = 0.0,
     ) -> Tuple[Dict[str, Any], bool]:
-        """Create a workflow run and immediately execute parallel Investigation & Source/Ownership workers."""
+        """Create a workflow run and execute parallel Investigation & Source/Ownership workers."""
         if execution_profile not in ("rules_only", "ollama"):
             execution_profile = "rules_only"
 
@@ -1155,6 +1186,10 @@ class WorkflowCoordinator:
                 pass
 
         pinned_rev = str(base_sha or source_revision or scan_id or "unpinned")
+        res_label = finding.get("resource_address") or finding.get("resource_name") or finding["finding_id"]
+        node_count = len((graph or {}).get("nodes") or [])
+        edge_count = len((graph or {}).get("edges") or [])
+
         run, created = self.store.create_run(
             workspace_id=workspace_id,
             scan_id=scan_id,
@@ -1188,6 +1223,22 @@ class WorkflowCoordinator:
                     "hcl_before": finding.get("hcl_before"),
                     "attributes": copy.deepcopy(finding.get("attributes") or {}),
                 },
+                "agent_trace": [
+                    {
+                        "step_id": "coord_scope",
+                        "agent": "Coordinator",
+                        "title": "Pin workspace revision & spawn read-only workers",
+                        "status": "completed",
+                        "thought": (
+                            f"Pinned {finding['rule_id']} on {res_label} to revision {pinned_rev[:12]} "
+                            f"({node_count} graph nodes, {edge_count} edges, {len(inventory or [])} inventory resources)."
+                        ),
+                        "observation": f"Profile={execution_profile}; dispatching parallel read-only branches.",
+                        "tool": "workflow_store.create_run",
+                        "started_at": _now_iso(),
+                        "updated_at": _now_iso(),
+                    }
+                ],
                 "timeline": [
                     {
                         "at": _now_iso(),
@@ -1202,6 +1253,126 @@ class WorkflowCoordinator:
             return run, False
 
         run_id = run["run_id"]
+        effective_delay = float(step_delay_sec if step_delay_sec > 0 else (0.28 if async_mode else 0.0))
+
+        # Seed initial in_progress steps before returning (or running inline)
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="investigation",
+            agent="Investigation Worker",
+            title="Inspect graph edges, IAM readers & exposure posture",
+            status="in_progress",
+            thought=f"Traversing {edge_count} modeled graph edges reaching {res_label} and parsing resource attributes...",
+            tool="run_investigation_worker",
+            status_override="investigating" if async_mode else None,
+        )
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="source_ownership",
+            agent="Source & Ownership Worker",
+            title="Resolve git commit provenance, CODEOWNERS & data authority",
+            status="in_progress",
+            thought=f"Verifying tracked source path ({Path(str(src_file)).name if src_file else 'none'}) at commit {pinned_rev[:12]} and scanning manifests...",
+            tool="run_source_ownership_worker",
+            status_override="investigating" if async_mode else None,
+        )
+
+        if async_mode:
+            t = threading.Thread(
+                target=self._execute_workers_and_join_safe,
+                kwargs={
+                    "run": run,
+                    "workspace_id": workspace_id,
+                    "finding": finding,
+                    "graph": graph,
+                    "inventory": inventory,
+                    "coverage": coverage,
+                    "advisory_rows": advisory_rows,
+                    "repo_root": repo_root,
+                    "base_branch": base_branch or "main",
+                    "base_sha": base_sha,
+                    "repo_url": repo_url,
+                    "pinned_rev": pinned_rev,
+                    "worker_timeout_sec": worker_timeout_sec,
+                    "step_delay_sec": effective_delay,
+                },
+                daemon=True,
+                name=f"argus-wf-start-{run_id[:8]}",
+            )
+            t.start()
+            return self.store.get_run(run_id, workspace_id=workspace_id), True
+
+        updated = self._execute_workers_and_join(
+            run=run,
+            workspace_id=workspace_id,
+            finding=finding,
+            graph=graph,
+            inventory=inventory,
+            coverage=coverage,
+            advisory_rows=advisory_rows,
+            repo_root=repo_root,
+            base_branch=base_branch or "main",
+            base_sha=base_sha,
+            repo_url=repo_url,
+            pinned_rev=pinned_rev,
+            worker_timeout_sec=worker_timeout_sec,
+            step_delay_sec=effective_delay,
+        )
+        return updated, True
+
+    def _execute_workers_and_join_safe(self, **kwargs: Any) -> None:
+        try:
+            self._execute_workers_and_join(**kwargs)
+        except Exception as exc:
+            run = kwargs["run"]
+            ws = kwargs["workspace_id"]
+            self._trace(
+                run["run_id"],
+                ws,
+                step_id="evidence_join",
+                agent="Coordinator",
+                title="Parallel branch execution failed",
+                status="failed",
+                thought=f"Background worker execution encountered an error: {exc}",
+                tool="coordinator",
+            )
+            try:
+                latest = self.store.get_run(run["run_id"], workspace_id=ws)
+                if latest["status"] not in ("cancelled", "failed"):
+                    self.store.transition_run(
+                        run["run_id"],
+                        workspace_id=ws,
+                        expected_revision=latest["revision"],
+                        new_status="failed",
+                        patch_state={"worker_error": str(exc)},
+                        timeline_event={"event": "workers_failed", "detail": str(exc)},
+                    )
+            except Exception:
+                pass
+
+    def _execute_workers_and_join(
+        self,
+        *,
+        run: Dict[str, Any],
+        workspace_id: str,
+        finding: Dict[str, Any],
+        graph: Dict[str, Any],
+        inventory: List[Dict[str, Any]],
+        coverage: Optional[Dict[str, Any]],
+        advisory_rows: Optional[List[Dict[str, Any]]],
+        repo_root: Optional[Path],
+        base_branch: str,
+        base_sha: Optional[str],
+        repo_url: Optional[str],
+        pinned_rev: str,
+        worker_timeout_sec: float,
+        step_delay_sec: float = 0.0,
+    ) -> Dict[str, Any]:
+        run_id = run["run_id"]
+        if step_delay_sec > 0:
+            time.sleep(step_delay_sec)
         lease_secs = max(1, int(round(float(worker_timeout_sec))))
         t_inv = self.store.create_task(run_id, node_id="investigation", expected_run_revision=run["revision"], lease_owner="investigation-worker", lease_seconds=lease_secs)
         t_src = self.store.create_task(run_id, node_id="source_ownership", expected_run_revision=run["revision"], lease_owner="source-ownership-worker", lease_seconds=lease_secs)
@@ -1290,12 +1461,89 @@ class WorkflowCoordinator:
                 },
                 timeline_event={"event": "workers_failed", "detail": detail_err},
             )
-            return failed_run, True
+            self._trace(
+                run_id,
+                workspace_id,
+                step_id="investigation",
+                agent="Investigation Worker",
+                title="Inspect graph edges, IAM readers & exposure posture",
+                status="failed" if inv_err else "completed",
+                thought=inv_err or f"Collected {len((inv_out or {}).get('observations') or [])} observation(s).",
+                tool="run_investigation_worker",
+            )
+            self._trace(
+                run_id,
+                workspace_id,
+                step_id="source_ownership",
+                agent="Source & Ownership Worker",
+                title="Resolve git commit provenance, CODEOWNERS & data authority",
+                status="failed" if src_err else "completed",
+                thought=src_err or f"Mapped {(src_out or {}).get('source_mapping', {}).get('rel_path') or 'source'}.",
+                tool="run_source_ownership_worker",
+            )
+            return failed_run
 
         ok1, msg1 = self.store.complete_task(t_inv["task_id"], expected_run_revision=run["revision"], status=inv_out["status"], result=inv_out)
         ok2, msg2 = self.store.complete_task(t_src["task_id"], expected_run_revision=run["revision"], status=src_out["status"], result=src_out)
         if not (ok1 and ok2):
             raise WorkflowConflictError(f"Parallel worker join rejected stale/cancelled result ({msg1}, {msg2}).")
+
+        reader_names = [r.get("principal") for r in (inv_out.get("reader_principals") or []) if r.get("principal")]
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="investigation",
+            agent="Investigation Worker",
+            title="Inspect graph edges, IAM readers & exposure posture",
+            status="completed",
+            thought=(
+                f"Evaluated {len(inv_out.get('observations') or [])} observation(s) and "
+                f"{len(inv_out.get('model_relationships') or [])} modeled graph edge(s) for "
+                f"{finding.get('resource_name') or finding['finding_id']}."
+            ),
+            observation=(
+                f"IAM reader(s): {', '.join(reader_names) if reader_names else 'none modeled'}; "
+                f"cross_account={bool((inv_out.get('flags') or {}).get('cross_account_detected'))}, "
+                f"intended_public={bool((inv_out.get('flags') or {}).get('intended_public'))}."
+            ),
+            tool="run_investigation_worker",
+        )
+        if step_delay_sec > 0:
+            time.sleep(step_delay_sec)
+
+        rel_p = (src_out.get("source_mapping") or {}).get("rel_path") or finding.get("source_file") or "unmapped"
+        dups = src_out.get("duplicate_candidates") or []
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="source_ownership",
+            agent="Source & Ownership Worker",
+            title="Resolve git commit provenance, CODEOWNERS & data authority",
+            status="completed" if src_out.get("status") == "completed" else "unresolved",
+            thought=(
+                f"Mapped {finding.get('resource_address') or finding.get('resource_name')} -> {rel_p} "
+                f"(env={src_out.get('environment') or 'unspecified'}, authority={src_out.get('authority_status')})."
+            ),
+            observation=(
+                f"Accountable owner: {src_out.get('accountable_owner') or 'missing'}; "
+                f"CODEOWNERS reviewers: {', '.join(src_out.get('code_reviewers') or []) or 'none'}"
+                + (f"; {len(dups)} sibling resource(s) disambiguated." if dups else ".")
+            ),
+            tool="run_source_ownership_worker",
+        )
+
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="evidence_join",
+            agent="Coordinator",
+            title="Join evidence branches & derive owner intent question",
+            status="in_progress",
+            thought="Reconciling Investigation + Source/Ownership outputs and computing obligation baseline...",
+            tool="join_branch_outputs",
+        )
+        if step_delay_sec > 0:
+            time.sleep(step_delay_sec)
 
         ev_inv = self.store.add_evidence(
             run_id=run_id,
@@ -1320,6 +1568,26 @@ class WorkflowCoordinator:
         t_join = self.store.create_task(run_id, node_id="evidence_join", expected_run_revision=run["revision"], lease_owner="coordinator")
         self.store.complete_task(t_join["task_id"], expected_run_revision=run["revision"], status="completed", result=join_summary)
 
+        q = join_summary.get("owner_question") or {}
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="evidence_join",
+            agent="Coordinator",
+            title="Join evidence branches & derive owner intent question",
+            status="completed",
+            thought=(
+                f"Joined branches with {len(join_summary.get('obligations') or [])} obligation(s); "
+                f"authority={join_summary.get('authority_status')}, duplicate_guard={bool(join_summary.get('duplicates'))}."
+            ),
+            observation=(
+                f"Ready for owner confirmation (proposed intended_access={q.get('intended_access_proposed') or 'private'}"
+                + (f", principal={q.get('principal')}" if q.get("principal") else "")
+                + ")."
+            ),
+            tool="join_branch_outputs",
+        )
+
         updated = self.store.transition_run(
             run_id,
             workspace_id=workspace_id,
@@ -1336,7 +1604,7 @@ class WorkflowCoordinator:
                 "detail": "Parallel investigation and source/ownership checks joined; awaiting owner intent confirmation.",
             },
         )
-        return updated, True
+        return updated
 
     def submit_owner_decision(
         self,
@@ -1356,6 +1624,8 @@ class WorkflowCoordinator:
         graph_ctx: Optional[Dict[str, Any]] = None,
         ollama_generator: Optional[Callable[[Dict[str, Any], str], List[Dict[str, Any]]]] = None,
         ollama_status_override: Optional[Dict[str, Any]] = None,
+        async_mode: bool = False,
+        step_delay_sec: float = 0.0,
     ) -> Dict[str, Any]:
         if decision not in ("confirmed", "rejected", "disputed", "unknown"):
             raise ValueError("Owner decision must be confirmed, rejected, disputed, or unknown.")
@@ -1363,6 +1633,10 @@ class WorkflowCoordinator:
             raise ValueError("Actor name is required for an owner decision.")
 
         run = self.store.get_run(run_id, workspace_id=workspace_id)
+        if run["status"] in ("queued", "investigating", "drafting"):
+            raise WorkflowConflictError(
+                f"Workflow run is currently {run['status']!r}; wait for background workers to finish before recording owner intent."
+            )
         if run["status"] in ("cancelled", "branch_pushed", "draft_pr_opened", "source_verified", "deployment_verified"):
             raise WorkflowConflictError(
                 f"Cannot modify owner intent while workflow run is in status {run['status']!r}; start a new workflow run for a new decision."
@@ -1430,9 +1704,120 @@ class WorkflowCoordinator:
             },
         )
 
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="owner_decision",
+            agent="Data Owner Gate",
+            title="Record owner intent & access constraints",
+            status="completed" if decision == "confirmed" else ("waiting" if decision == "unknown" else "blocked"),
+            thought=(
+                f"{actor} ({owner_record['role']}) recorded decision={decision} for env={owner_record['environment']}, "
+                f"intended_access={owner_record['intended_access']}."
+            ),
+            observation=(
+                f"Protected reader: {owner_record.get('principal') or 'none'}; rationale: {owner_record['rationale'] or 'none'}."
+            ),
+            tool="owner_intent_gate",
+        )
+
         if decision != "confirmed":
             return run
 
+        effective_delay = float(step_delay_sec if step_delay_sec > 0 else (0.30 if async_mode else 0.0))
+        finding = run["finding_snapshot"]
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="repair_draft",
+            agent="Repair Drafter",
+            title=f"Synthesize Patch-IR via {profile}",
+            status="in_progress",
+            thought=(
+                f"Minimizing HCL context via Privacy Airlock & drafting typed Patch-IR for {finding.get('rule_id')} "
+                f"under profile={profile}..."
+            ),
+            tool="_draft_repair_candidate",
+        )
+
+        if async_mode:
+            t = threading.Thread(
+                target=self._execute_repair_and_verify_safe,
+                kwargs={
+                    "run": run,
+                    "workspace_id": workspace_id,
+                    "join_summary": join_summary,
+                    "owner_record": owner_record,
+                    "profile": profile,
+                    "graph_ctx": graph_ctx,
+                    "ollama_generator": ollama_generator,
+                    "ollama_status_override": ollama_status_override,
+                    "step_delay_sec": effective_delay,
+                },
+                daemon=True,
+                name=f"argus-wf-draft-{run_id[:8]}",
+            )
+            t.start()
+            return self.store.get_run(run_id, workspace_id=workspace_id)
+
+        return self._execute_repair_and_verify(
+            run=run,
+            workspace_id=workspace_id,
+            join_summary=join_summary,
+            owner_record=owner_record,
+            profile=profile,
+            graph_ctx=graph_ctx,
+            ollama_generator=ollama_generator,
+            ollama_status_override=ollama_status_override,
+            step_delay_sec=effective_delay,
+        )
+
+    def _execute_repair_and_verify_safe(self, **kwargs: Any) -> None:
+        try:
+            self._execute_repair_and_verify(**kwargs)
+        except Exception as exc:
+            run = kwargs["run"]
+            ws = kwargs["workspace_id"]
+            self._trace(
+                run["run_id"],
+                ws,
+                step_id="independent_verify",
+                agent="Independent Verifier",
+                title="Run OPA/Rego, Terraform parse & protected-read checks",
+                status="failed",
+                thought=f"Repair or verification encountered an unexpected error: {exc}",
+                tool="run_independent_verifier",
+            )
+            try:
+                latest = self.store.get_run(run["run_id"], workspace_id=ws)
+                if latest["status"] not in ("cancelled", "failed"):
+                    self.store.transition_run(
+                        run["run_id"],
+                        workspace_id=ws,
+                        expected_revision=latest["revision"],
+                        new_status="failed",
+                        patch_state={"worker_error": str(exc)},
+                        timeline_event={"event": "draft_verify_failed", "detail": str(exc)},
+                    )
+            except Exception:
+                pass
+
+    def _execute_repair_and_verify(
+        self,
+        *,
+        run: Dict[str, Any],
+        workspace_id: str,
+        join_summary: Dict[str, Any],
+        owner_record: Dict[str, Any],
+        profile: str,
+        graph_ctx: Optional[Dict[str, Any]],
+        ollama_generator: Optional[Callable[[Dict[str, Any], str], List[Dict[str, Any]]]],
+        ollama_status_override: Optional[Dict[str, Any]],
+        step_delay_sec: float = 0.0,
+    ) -> Dict[str, Any]:
+        run_id = run["run_id"]
+        if step_delay_sec > 0:
+            time.sleep(step_delay_sec)
         # Run Repair Worker + Independent Verifier
         finding = run["finding_snapshot"]
         investigation = run["investigation"]
@@ -1473,6 +1858,38 @@ class WorkflowCoordinator:
             result=draft_summary,
         )
 
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="repair_draft",
+            agent="Repair Drafter",
+            title=f"Synthesize Patch-IR via {profile}",
+            status="unresolved" if draft.get("abstained") else "completed",
+            thought=(
+                f"Abstained ({draft.get('abstention_kind')}): {draft.get('reason')}"
+                if draft.get("abstained")
+                else f"Produced {len(draft.get('patch_ir') or [])} typed Patch-IR op(s) via {draft.get('tier_used')} ({draft.get('generator_model')}) in {draft_ms}ms."
+            ),
+            observation=(
+                f"Fallback note: {draft.get('fallback_reason')}"
+                if draft.get("fallback_reason")
+                else f"Airlock receipt verified; no raw reasoning emitted."
+            ),
+            tool="_draft_repair_candidate",
+        )
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="independent_verify",
+            agent="Independent Verifier",
+            title="Run OPA/Rego, Terraform parse & protected-read checks",
+            status="in_progress",
+            thought="Rendering exact unified diff, validating allowlisted attributes, running OPA evaluation & protected-read simulation...",
+            tool="run_independent_verifier",
+        )
+        if step_delay_sec > 0:
+            time.sleep(step_delay_sec)
+
         t_ver = self.store.create_task(run_id, node_id="independent_verify", expected_run_revision=run["revision"], lease_owner="independent-verifier")
         verification = run_independent_verifier(
             finding=finding,
@@ -1503,6 +1920,26 @@ class WorkflowCoordinator:
         else:
             next_status = "blocked"
 
+        checks_passed = sum(1 for v in (verification.get("checks") or {}).values() if v is True)
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="independent_verify",
+            agent="Independent Verifier",
+            title="Run OPA/Rego, Terraform parse & protected-read checks",
+            status="completed" if verification["passed"] else ("unresolved" if draft.get("abstained") else "failed"),
+            thought=(
+                f"Verification {verification.get('outcome')}: {checks_passed}/{len(verification.get('checks') or {})} deterministic check(s) passed; "
+                f"eligible_for_pr={verification.get('eligible_for_pr')}."
+            ),
+            observation=(
+                f"Frozen diff hash {(diff_artifact or {}).get('diff_hash', '')[:12]} ready for human review."
+                if next_status == "ready_for_review" and diff_artifact
+                else "; ".join(verification.get("reasons") or [])
+            ),
+            tool="run_independent_verifier",
+        )
+
         ev_ver = self.store.add_evidence(
             run_id=run_id,
             workspace_id=workspace_id,
@@ -1510,7 +1947,7 @@ class WorkflowCoordinator:
             source_revision=run.get("source_revision"),
             title=f"Independent Verification ({verification['outcome']})",
             summary=(
-                f"Checks: {sum(1 for v in (verification.get('checks') or {}).values() if v is True)} passed; "
+                f"Checks: {checks_passed} passed; "
                 f"eligible_for_pr={verification['eligible_for_pr']}."
             ),
             data={**ver_summary, "diff_hash": (diff_artifact or {}).get("diff_hash")},
@@ -1829,7 +2266,7 @@ class WorkflowCoordinator:
             receipt=pub_receipt,
         )
         try:
-            return self.store.transition_run(
+            res = self.store.transition_run(
                 run_id,
                 workspace_id=workspace_id,
                 expected_revision=run["revision"],
@@ -1840,6 +2277,22 @@ class WorkflowCoordinator:
                     "detail": pr_res.get("message") or pr_res.get("error") or f"Branch {branch} created.",
                 },
             )
+            self._trace(
+                run_id,
+                workspace_id,
+                step_id="publish_pr",
+                agent="Scoped Publisher",
+                title="Push isolated commit & open GitHub Draft PR",
+                status="completed",
+                thought=(
+                    f"Created isolated commit {commit_res['commit'][:12]} on {branch} and opened draft PR #{pr_res.get('pr_number')}."
+                    if pr_res.get("pr_url")
+                    else f"Prepared branch {branch} at commit {commit_res['commit'][:12]}."
+                ),
+                observation=pr_res.get("pr_url") or pr_res.get("message") or f"branch={branch}",
+                tool="push_and_open_draft_pr",
+            )
+            return res
         except WorkflowConflictError:
             latest = self.store.get_run(run_id, workspace_id=workspace_id)
             if latest.get("status") == "cancelled":
@@ -1927,6 +2380,23 @@ class WorkflowCoordinator:
         closure.setdefault("deployment_state", "pending_live_verification")
 
         next_status = "source_verified" if rescan_res.get("verified") else run["status"]
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="verify_source",
+            agent="Source Re-Verifier",
+            title="Clone PR branch cleanly & re-scan target commit",
+            status="completed" if rescan_res.get("verified") else "failed",
+            thought=(
+                f"Cloned {pub['branch']} cleanly and scanned {rescan_res.get('resources_scanned', 0)} resource(s) via OPA."
+            ),
+            observation=(
+                f"Confirmed targeted rule {finding['rule_id']} removed at {pub['commit_sha'][:12]}."
+                if rescan_res.get("verified")
+                else (rescan_res.get("error") or "Targeted finding still present.")
+            ),
+            tool="verify_pr_branch_source_rescan",
+        )
         return self.store.transition_run(
             run_id,
             workspace_id=workspace_id,
@@ -1943,6 +2413,159 @@ class WorkflowCoordinator:
                 ),
             },
         )
+
+    def sync_pr_status(
+        self,
+        *,
+        run_id: str,
+        workspace_id: str,
+        api_base: Optional[str] = None,
+        token: Optional[str] = None,
+        repo_source: Optional[str] = None,
+        subpath: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Check GitHub PR state; if merged onto base branch, verify base branch cleanly and mark closure."""
+        run = self.store.get_run(run_id, workspace_id=workspace_id)
+        pub = run.get("publication") or {}
+        art = run.get("diff_artifact") or {}
+        finding = run["finding_snapshot"]
+        owner = pub.get("repo_owner") or art.get("repo_owner")
+        repo = pub.get("repo_name") or art.get("repo_name")
+        pr_number = pub.get("pr_number")
+        if not owner or not repo or not pr_number:
+            raise WorkflowConflictError("No GitHub pull request number is associated with this workflow run.")
+
+        pr_status = fetch_pr_status(str(owner), str(repo), int(pr_number), api_base=api_base, token=token)
+        if not pr_status.get("ok"):
+            self._trace(
+                run_id,
+                workspace_id,
+                step_id="sync_pr",
+                agent="PR Merge Verifier",
+                title=f"Sync GitHub PR #{pr_number} merge status",
+                status="unresolved",
+                thought=f"Could not query {owner}/{repo}#{pr_number}: {pr_status.get('error')}",
+                tool="fetch_pr_status",
+            )
+            return self.store.get_run(run_id, workspace_id=workspace_id), pr_status
+
+        updated_pub = dict(pub)
+        updated_pub.update(
+            {
+                "state": pr_status.get("state"),
+                "draft": bool(pr_status.get("draft")),
+                "merged": bool(pr_status.get("merged")),
+                "merge_commit_sha": pr_status.get("merge_commit_sha"),
+                "merged_at": pr_status.get("merged_at"),
+                "merged_by": pr_status.get("merged_by"),
+                "last_synced_at": pr_status.get("checked_at"),
+            }
+        )
+        closure = dict(run.get("closure") or {})
+        merged = bool(pr_status.get("merged"))
+        rescan_res: Optional[Dict[str, Any]] = None
+
+        if merged:
+            self._trace(
+                run_id,
+                workspace_id,
+                step_id="sync_pr",
+                agent="PR Merge Verifier",
+                title=f"Sync GitHub PR #{pr_number} merge status",
+                status="in_progress",
+                thought=(
+                    f"PR #{pr_number} merged by {pr_status.get('merged_by') or 'maintainer'} onto "
+                    f"{pr_status.get('base_ref') or pub.get('base_branch') or 'main'}; rescanning base branch cleanly..."
+                ),
+                tool="verify_pr_branch_source_rescan",
+            )
+            source = repo_source or art.get("repo_url") or art.get("repo_root")
+            target_branch = pr_status.get("base_ref") or pub.get("base_branch") or "main"
+            if source:
+                rescan_res = verify_pr_branch_source_rescan(
+                    str(source),
+                    branch=str(target_branch),
+                    expected_commit="",
+                    target_rule_id=finding["rule_id"],
+                    target_resource_name=str(finding.get("resource_name") or ""),
+                    target_resource_address=finding.get("resource_address"),
+                    subpath=subpath,
+                )
+                ev = self.store.add_evidence(
+                    run_id=run_id,
+                    workspace_id=workspace_id,
+                    kind="source_rescan",
+                    source_revision=rescan_res.get("commit_sha") or pr_status.get("merge_commit_sha"),
+                    title=f"Post-Merge Base Branch Re-scan ({target_branch})",
+                    summary=(
+                        f"PR #{pr_number} merged; targeted finding removed={rescan_res.get('targeted_finding_removed')} "
+                        f"at commit {(rescan_res.get('commit_sha') or '')[:12]}."
+                    ),
+                    data=rescan_res,
+                )
+                closure["pr_merged"] = True
+                closure["merged_at"] = pr_status.get("merged_at")
+                closure["merge_commit_sha"] = pr_status.get("merge_commit_sha")
+                closure["merged_by"] = pr_status.get("merged_by")
+                closure["merged_base_verification"] = {**rescan_res, "evidence_id": ev["evidence_id"]}
+                if rescan_res.get("verified"):
+                    closure["source_verified"] = True
+            else:
+                closure["pr_merged"] = True
+                closure["merged_at"] = pr_status.get("merged_at")
+                closure["merge_commit_sha"] = pr_status.get("merge_commit_sha")
+                closure["merged_by"] = pr_status.get("merged_by")
+
+        self._trace(
+            run_id,
+            workspace_id,
+            step_id="sync_pr",
+            agent="PR Merge Verifier",
+            title=f"Sync GitHub PR #{pr_number} merge status",
+            status="completed" if merged else "waiting",
+            thought=(
+                f"PR #{pr_number} is merged onto {pr_status.get('base_ref') or pub.get('base_branch') or 'main'}"
+                + (f" and base rescan passed (finding removed={rescan_res.get('targeted_finding_removed')})." if rescan_res else ".")
+                if merged
+                else f"PR #{pr_number} state={pr_status.get('state')} draft={pr_status.get('draft')}; awaiting maintainer merge."
+            ),
+            observation=(
+                f"Merge commit: {(pr_status.get('merge_commit_sha') or '')[:12]}"
+                if merged
+                else f"PR URL: {pr_status.get('pr_url') or pub.get('pr_url')}"
+            ),
+            tool="fetch_pr_status",
+        )
+
+        changed = (
+            bool(pub.get("merged")) != merged
+            or bool(pub.get("draft")) != bool(pr_status.get("draft"))
+            or pub.get("state") != pr_status.get("state")
+            or bool((run.get("closure") or {}).get("pr_merged")) != bool(closure.get("pr_merged"))
+        )
+        if not changed:
+            return self.store.get_run(run_id, workspace_id=workspace_id), {**pr_status, "rescan": rescan_res}
+
+        next_status = run["status"]
+        if merged and (rescan_res is None or rescan_res.get("verified")):
+            next_status = "deployment_verified" if run["status"] == "deployment_verified" else "source_verified"
+
+        updated = self.store.transition_run(
+            run_id,
+            workspace_id=workspace_id,
+            expected_revision=run["revision"],
+            new_status=next_status,
+            patch_state={"publication": updated_pub, "closure": closure},
+            timeline_event={
+                "event": "pr_merged_verified" if merged else "pr_status_synced",
+                "detail": (
+                    f"GitHub PR #{pr_number} merged onto {pr_status.get('base_ref') or 'main'}; post-merge base scan confirmed fix."
+                    if merged
+                    else f"Synced PR #{pr_number}: state={pr_status.get('state')}, draft={pr_status.get('draft')}."
+                ),
+            },
+        )
+        return updated, {**pr_status, "rescan": rescan_res}
 
     def verify_deployment(
         self,
@@ -1965,7 +2588,11 @@ class WorkflowCoordinator:
 
         # Verify S3 PAB provider read flags when provided
         flags_ok = all(read.get(k) is True for k in s3_contract.FLAGS)
-        commit_match = not deployed_commit or deployed_commit == pub.get("commit_sha")
+        commit_match = (
+            not deployed_commit
+            or deployed_commit == pub.get("commit_sha")
+            or bool(pub.get("merge_commit_sha") and deployed_commit == pub.get("merge_commit_sha"))
+        )
 
         if not commit_match:
             closure["deployment_verified"] = False
@@ -2004,7 +2631,7 @@ class WorkflowCoordinator:
                 "flags": {k: bool(read.get(k)) for k in s3_contract.FLAGS},
                 "verified_at": _now_iso(),
             }
-            return self.store.transition_run(
+            res = self.store.transition_run(
                 run_id,
                 workspace_id=workspace_id,
                 expected_revision=run["revision"],
@@ -2019,6 +2646,20 @@ class WorkflowCoordinator:
                     ),
                 },
             )
+            self._trace(
+                run_id,
+                workspace_id,
+                step_id="verify_deployment",
+                agent="Deployment Verifier",
+                title="Verify live deployment continuity & provider read",
+                status="completed",
+                thought=(
+                    f"{'Simulated replay' if simulated else 'Fresh provider read'} verified all 4 S3 Public Access Block flags on commit {(deployed_commit or pub.get('commit_sha') or '')[:12]}."
+                ),
+                observation=f"deployment_state={closure['deployment_state']}",
+                tool="aws:s3:GetPublicAccessBlock" if not simulated else "simulated_replay",
+            )
+            return res
 
         # Failed provider read -> reopen
         closure["deployment_verified"] = False

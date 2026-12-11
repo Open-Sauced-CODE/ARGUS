@@ -314,13 +314,16 @@ resource "aws_iam_role_policy_attachment" "attach" {
         page.wait_for_url(re.compile(r"/workflows\?finding="), timeout=15000)
 
         page.get_by_role("button", name=re.compile("run workflow", re.I)).click()
+        page.get_by_text("Agent orchestration & thinking trace", exact=False).wait_for(timeout=15000)
         page.get_by_text("1a. Investigation worker", exact=False).wait_for(timeout=15000)
         page.get_by_text("1b. Source & ownership worker", exact=False).wait_for(timeout=15000)
         page.get_by_text("e2e-reporter-role", exact=False).first.wait_for(timeout=15000)
+        page.get_by_role("button", name=re.compile("record owner decision", re.I)).wait_for(timeout=15000)
 
         page.get_by_role("button", name=re.compile("record owner decision", re.I)).click()
         page.get_by_text("3. Candidate repair, independent obligations & exact diff", exact=False).wait_for(timeout=20000)
         page.get_by_text("Diff SHA-256:", exact=False).wait_for(timeout=15000)
+        page.get_by_role("button", name=re.compile("approve frozen diff", re.I)).wait_for(timeout=15000)
 
         # Open in Graph preserves pinned revision banner
         page.get_by_role("link", name=re.compile("open in graph", re.I)).click()
