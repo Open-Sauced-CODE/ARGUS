@@ -119,7 +119,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                     <span
                       className="w-3.5 h-3.5 rounded-sm border flex items-center justify-center flex-shrink-0 transition-colors"
                       style={{
-                        borderColor: checked ? cfg.color : 'rgba(249,250,248,0.3)',
+                        borderColor: checked ? cfg.color : '#899f9d',
                         background: checked ? cfg.color + '33' : 'transparent',
                       }}
                     >
@@ -176,13 +176,13 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                     <span
                       className="w-3.5 h-3.5 rounded-sm border flex items-center justify-center flex-shrink-0 transition-colors"
                       style={{
-                        borderColor: checked ? 'rgba(249,250,248,0.7)' : 'rgba(249,250,248,0.3)',
-                        background: checked ? 'rgba(249,250,248,0.1)' : 'transparent',
+                        borderColor: checked ? '#34746f' : '#899f9d',
+                        background: checked ? '#e5f2ee' : 'transparent',
                       }}
                     >
                       {checked && (
                         <svg width="8" height="6" viewBox="0 0 8 6" fill="none">
-                          <path d="M1 3l2 2 4-4" stroke="#F9FAF8" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                          <path d="M1 3l2 2 4-4" stroke="#34746f" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>
                       )}
                     </span>
@@ -220,7 +220,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                 <span
                   className="w-3.5 h-3.5 rounded-sm border flex items-center justify-center flex-shrink-0 transition-colors"
                   style={{
-                    borderColor: showAttackPath ? '#BE3144' : 'rgba(249,250,248,0.3)',
+                    borderColor: showAttackPath ? '#BE3144' : '#899f9d',
                     background: showAttackPath ? '#BE314433' : 'transparent',
                   }}
                 >
@@ -240,7 +240,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                 <span
                   className="w-3.5 h-3.5 rounded-sm border flex items-center justify-center flex-shrink-0 transition-colors"
                   style={{
-                    borderColor: showResidual ? '#268575' : 'rgba(249,250,248,0.3)',
+                    borderColor: showResidual ? '#268575' : '#899f9d',
                     background: showResidual ? '#52B2A033' : 'transparent',
                   }}
                 >
