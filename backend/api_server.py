@@ -5470,7 +5470,13 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             status_f = (query.get("status") or [None])[0]
             finding_f = (query.get("finding_id") or [None])[0]
             runs = coord.store.list_runs(workspace_id=ws_id, status=status_f, finding_id=finding_f)
-            self.send_json({"runs": runs, "workspace_id": ws_id, "is_simulated": False})
+            ollama_policy_enabled = os.environ.get("ARGUS_OLLAMA_ENABLED", "1").strip() != "0"
+            self.send_json({
+                "runs": runs,
+                "workspace_id": ws_id,
+                "is_simulated": False,
+                "ollama_policy_enabled": ollama_policy_enabled,
+            })
             return
 
         if url_path.startswith("/api/workflows/runs/"):
@@ -5583,6 +5589,15 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         run_id, action = unquote(parts[0]), parts[1]
 
         try:
+            current_run = coord.store.get_run(run_id, workspace_id=ws_id)
+        except WorkspaceAccessError as exc:
+            self.send_json({"error": str(exc), "code": "WORKSPACE_FORBIDDEN"}, status=HTTPStatus.FORBIDDEN)
+            return
+        except WorkflowNotFoundError as exc:
+            self.send_json({"error": str(exc), "code": "NOT_FOUND"}, status=HTTPStatus.NOT_FOUND)
+            return
+
+        try:
             cached = coord.store.check_idempotency(run_id, action, idem_key, payload)
             if cached is not None:
                 code, resp = cached
@@ -5592,9 +5607,23 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc), "code": "IDEMPOTENCY_MISMATCH"}, status=HTTPStatus.CONFLICT)
             return
 
+        raw_expected_rev = payload.get("expected_revision")
+        if raw_expected_rev is None or isinstance(raw_expected_rev, bool):
+            self.send_json(
+                {"error": "expected_revision integer is required for state-changing workflow requests.", "code": "BAD_REQUEST"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
         try:
-            current_run = coord.store.get_run(run_id, workspace_id=ws_id)
-            expected_rev = int(payload.get("expected_revision", current_run["revision"]))
+            expected_rev = int(raw_expected_rev)
+        except (TypeError, ValueError):
+            self.send_json(
+                {"error": "expected_revision must be an integer.", "code": "BAD_REQUEST"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        try:
             if action == "owner-decision":
                 run = coord.submit_owner_decision(
                     run_id=run_id,

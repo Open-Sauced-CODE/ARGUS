@@ -819,12 +819,16 @@ def test_scope_stale_revocation_lease_and_post_cancel_guards(tmp_path, monkeypat
     ok_exp, why_exp = store.complete_task(expired_task["task_id"], expected_run_revision=run["revision"], status="completed", result={"ok": True})
     assert not ok_exp and why_exp == "lease_expired"
 
-    # Unmodeled reader in graph -> protected_read_modeled fails / unresolved and blocks PR
+    # Unmodeled reader in graph -> protected_read_modeled fails / unresolved and blocks PR even when another reader exists
     run_unmodeled = coord.submit_owner_decision(
         run_id=run["run_id"], workspace_id="ws-1", expected_revision=run["revision"],
         decision="confirmed", actor="maya", intended_access="private", principal="unmodeled-role",
     )
-    # Investigation still found payroll-monthly-reporter in graph, so test with empty graph run
+    assert run_unmodeled["status"] == "blocked"
+    assert run_unmodeled["verification"]["checks"]["protected_read_modeled"] is False
+    assert any(o["id"] == "preserve_approved_read" and o["status"] == "unresolved" for o in run_unmodeled["obligations"])
+
+    # Empty graph run -> also unresolved & blocked
     r_no_graph, _ = coord.start_run(workspace_id="ws-1", finding=f_payroll, scan_id="s1", source_revision=base_sha, graph={"nodes": [], "edges": []}, inventory=pipe["inventory"])
     r_no_graph = coord.submit_owner_decision(
         run_id=r_no_graph["run_id"], workspace_id="ws-1", expected_revision=r_no_graph["revision"],
@@ -839,6 +843,13 @@ def test_scope_stale_revocation_lease_and_post_cancel_guards(tmp_path, monkeypat
         decision="confirmed", actor="maya", intended_access="private", principal="payroll-monthly-reporter", graph_ctx=graph_ctx,
     )
     art = run["diff_artifact"]
+    # Mismatched destination_repo rejected at review approval
+    with pytest.raises(PermissionError):
+        coord.approve_review(
+            run_id=run["run_id"], workspace_id="ws-1", expected_revision=run["revision"],
+            reviewer="alex", reviewer_role="security_reviewer", diff_hash=art["diff_hash"],
+            proposal_digest_val=art["proposal_digest"], destination_repo="wrong-org/wrong-repo",
+        )
     # Digest mismatch rejected
     with pytest.raises(WorkflowConflictError):
         coord.approve_review(
@@ -928,11 +939,22 @@ def test_http_api_cross_workspace_isolation_and_post_cancel_effect(tmp_path, mon
         run = start_res["run"]
         ev_id = run["investigation"]["evidence_id"]
 
-        # Switch active workspace -> cross-workspace access is strictly forbidden
+        # Missing or null expected_revision must be rejected on state-changing HTTP endpoints
+        assert _api(base, f"/api/workflows/runs/{run['run_id']}/owner-decision", "POST", {"decision": "unknown", "actor": "maya"})[0] == 400
+        assert _api(base, f"/api/workflows/runs/{run['run_id']}/owner-decision", "POST", {"expected_revision": None, "decision": "unknown", "actor": "maya"})[0] == 400
+
+        # Create idempotent entry in workspace A, then verify workspace B cannot replay it via Idempotency-Key
+        idem_payload = {"expected_revision": run["revision"], "decision": "unknown", "actor": "maya", "idempotency_key": "shared-idem-k1"}
+        c_ok, r_ok = _api(base, f"/api/workflows/runs/{run['run_id']}/owner-decision", "POST", idem_payload)
+        assert c_ok == 200
+        run = r_ok["run"]
+
+        # Switch active workspace -> cross-workspace access is strictly forbidden (even with matching idempotency_key!)
         orig_scan_key = STATE.scan_key
         STATE.scan_key = {"kind": "terraform", "params": {"directory": "/other/project"}}
         assert _api(base, f"/api/workflows/runs/{run['run_id']}")[0] == 403
         assert _api(base, f"/api/workflows/runs/{run['run_id']}/evidence/{ev_id}")[0] == 403
+        assert _api(base, f"/api/workflows/runs/{run['run_id']}/owner-decision", "POST", idem_payload)[0] == 403
         assert _api(base, f"/api/workflows/runs/{run['run_id']}/cancel", "POST", {"expected_revision": run["revision"], "actor": "other"})[0] == 403
         STATE.scan_key = orig_scan_key
 
@@ -1036,6 +1058,87 @@ def test_retrieval_scope_withdrawal_and_ollama_fallback(tmp_path, monkeypatch):
     )
     assert r2["candidate"]["tier_used"] == "T0"
     assert "no contract-valid patch-ir" in r2["candidate"]["fallback_reason"].lower()
+
+    # ARGUS_OLLAMA_ENABLED=0 blocks Ollama invocation completely and falls back cleanly to T0
+    monkeypatch.setenv("ARGUS_OLLAMA_ENABLED", "0")
+    called_when_disabled = []
+    r3, _ = coord.start_run(workspace_id="ws-a", finding=f_payroll, scan_id="s1", source_revision="rev1", graph=pipe["graph"], inventory=pipe["inventory"], execution_profile="ollama")
+    r3 = coord.submit_owner_decision(
+        run_id=r3["run_id"], workspace_id="ws-a", expected_revision=r3["revision"],
+        decision="confirmed", actor="maya", intended_access="private", principal="payroll-monthly-reporter",
+        execution_profile="ollama", graph_ctx=graph_ctx,
+        ollama_status_override={"running": True, "argus_sft_ready": True},
+        ollama_generator=lambda _rec, _model: called_when_disabled.append(True) or [],
+    )
+    assert not called_when_disabled
+    assert r3["candidate"]["tier_used"] == "T0"
+    assert "argus_ollama_enabled=0" in r3["candidate"]["fallback_reason"].lower()
+    monkeypatch.delenv("ARGUS_OLLAMA_ENABLED", raising=False)
+
+
+@needs_git
+def test_worker_timeout_nonblocking_and_local_branch_rescan_and_post_publish_lock(tmp_path, monkeypatch):
+    import time
+    import local_engine.workflow_engine as we
+
+    monkeypatch.setenv("ARGUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ARGUS_DISABLE_GIT_CREDENTIAL", "1")
+    repo_dir = _create_synthetic_org_repo(tmp_path / "repo")
+    bare_dir = tmp_path / "remote.git"
+    base_sha = _init_git_repo(repo_dir, bare_dir, remote_url_alias="https://github.com/Open-Sauced-CODE/SyntheticClient.git")
+    _, pipe, merged, graph_ctx = _scan_to_coordinator_inputs(repo_dir)
+    f_payroll = next(f for f in merged if f["resource_name"] == "northstar-payroll-staging" and f["rule_id"] == "cis.s3_public_access_block")
+
+    coord = WorkflowCoordinator(WorkflowStore(tmp_path / "data" / "wf.sqlite"))
+
+    # Worker timeout must fail promptly without waiting for a hung thread
+    orig_inv = we.run_investigation_worker
+
+    def slow_inv(**kwargs):
+        time.sleep(2.5)
+        return orig_inv(**kwargs)
+
+    monkeypatch.setattr(we, "run_investigation_worker", slow_inv)
+    t0 = time.monotonic()
+    r_to, _ = coord.start_run(
+        workspace_id="ws-t", finding=f_payroll, scan_id="s1", source_revision=base_sha,
+        graph=pipe["graph"], inventory=pipe["inventory"], worker_timeout_sec=0.05,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"start_run blocked on hung worker ({elapsed:.2f}s)"
+    assert r_to["status"] == "failed"
+    assert "TimeoutError" in (r_to.get("worker_error") or "")
+    monkeypatch.setattr(we, "run_investigation_worker", orig_inv)
+
+    # local_branch mode with remote origin URL still verifies cleanly from repo_root, and post-publish owner decision is blocked
+    r_loc, _ = coord.start_run(
+        workspace_id="ws-t", finding=f_payroll, scan_id="s1", source_revision=base_sha,
+        graph=pipe["graph"], inventory=pipe["inventory"], repo_meta={"repo_root": str(repo_dir), "base_branch": "main", "commit_full": base_sha},
+    )
+    r_loc = coord.submit_owner_decision(
+        run_id=r_loc["run_id"], workspace_id="ws-t", expected_revision=r_loc["revision"],
+        decision="confirmed", actor="maya", intended_access="private", principal="payroll-monthly-reporter", graph_ctx=graph_ctx,
+    )
+    r_loc = coord.approve_review(
+        run_id=r_loc["run_id"], workspace_id="ws-t", expected_revision=r_loc["revision"],
+        reviewer="alex", reviewer_role="security_reviewer",
+        diff_hash=r_loc["diff_artifact"]["diff_hash"], proposal_digest_val=r_loc["diff_artifact"]["proposal_digest"],
+    )
+    r_loc = coord.publish_draft(
+        run_id=r_loc["run_id"], workspace_id="ws-t", expected_revision=r_loc["revision"],
+        reviewer="alex", reviewer_role="security_reviewer", publish_mode="local_branch",
+    )
+    assert r_loc["status"] == "branch_pushed" and not r_loc["publication"]["pushed"]
+    r_loc = coord.verify_source_commit(
+        run_id=r_loc["run_id"], workspace_id="ws-t", expected_revision=r_loc["revision"],
+    )
+    assert r_loc["status"] == "source_verified" and r_loc["closure"]["source_verified"] is True
+
+    with pytest.raises(WorkflowConflictError, match="Cannot modify owner intent"):
+        coord.submit_owner_decision(
+            run_id=r_loc["run_id"], workspace_id="ws-t", expected_revision=r_loc["revision"],
+            decision="rejected", actor="maya",
+        )
 
 
 def test_real_ollama_argus_m1_sft_when_available(tmp_path, monkeypatch):

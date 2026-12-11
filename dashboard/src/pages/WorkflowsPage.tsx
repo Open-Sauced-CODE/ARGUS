@@ -97,6 +97,7 @@ export const WorkflowsPage: React.FC = () => {
   // Start run controls
   const [startFindingId, setStartFindingId] = useState<string>(initialFindingParam);
   const [executionProfile, setExecutionProfile] = useState<'rules_only' | 'ollama'>('rules_only');
+  const [ollamaPolicyEnabled, setOllamaPolicyEnabled] = useState<boolean>(true);
 
   // Owner decision form state
   const [ownerActor, setOwnerActor] = useState('maya.patel@northstar-payroll.example');
@@ -126,6 +127,7 @@ export const WorkflowsPage: React.FC = () => {
       setRuns(list);
       setWorkspaceId(wfRes.workspace_id || '');
       setIsSimulatedList(Boolean(wfRes.is_simulated));
+      setOllamaPolicyEnabled(wfRes.ollama_policy_enabled !== false);
       if (!selectedRunId && list.length > 0) {
         setSearchParams(
           (prev) => {
@@ -165,6 +167,7 @@ export const WorkflowsPage: React.FC = () => {
         setAllowlistedRepo(`${detail.diff_artifact.repo_owner}/${detail.diff_artifact.repo_name}`);
       }
     } catch (err: any) {
+      setSelectedRun(null);
       setActionErr(err?.message || `Could not load workflow run ${runId}.`);
     } finally {
       setDetailLoading(false);
@@ -504,7 +507,8 @@ export const WorkflowsPage: React.FC = () => {
                 >
                   <option value="rules_only">Rules-only (T0 deterministic template)</option>
                   <option value="ollama">
-                    Local Ollama (argus-m1-sft) {ollamaReady ? '· ready' : '· offline/fallback'}
+                    Local Ollama (argus-m1-sft){' '}
+                    {!ollamaPolicyEnabled ? '· disabled by env' : ollamaReady ? '· ready' : '· offline/fallback'}
                   </option>
                 </select>
               </label>
@@ -858,7 +862,10 @@ export const WorkflowsPage: React.FC = () => {
                   </p>
                 )}
 
-                {!selectedRun.is_simulated && selectedRun.status !== 'cancelled' && (
+                {!selectedRun.is_simulated &&
+                  !['cancelled', 'branch_pushed', 'draft_pr_opened', 'source_verified', 'deployment_verified'].includes(
+                    selectedRun.status
+                  ) && (
                   <form onSubmit={handleOwnerDecision} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-[12px]">
                     <label className="space-y-1">
                       <span className="text-ink-muted">Owner / test actor</span>
@@ -1123,7 +1130,9 @@ export const WorkflowsPage: React.FC = () => {
                       <span>Export .patch</span>
                     </button>
 
-                    {(selectedRun.status === 'draft_pr_opened' || selectedRun.status === 'branch_pushed') && (
+                    {(selectedRun.status === 'draft_pr_opened' ||
+                      selectedRun.status === 'branch_pushed' ||
+                      selectedRun.status === 'source_verified') && (
                       <button
                         type="button"
                         disabled={actionBusy !== null}
@@ -1131,7 +1140,13 @@ export const WorkflowsPage: React.FC = () => {
                         className="inline-flex items-center gap-1.5 px-4 py-2 rounded-control bg-peacock text-paper text-xs font-semibold hover:bg-peacock-hover disabled:opacity-50"
                       >
                         <ShieldCheck className="w-3.5 h-3.5" />
-                        <span>{actionBusy === 'verify_source' ? 'Re-scanning PR commit...' : 'Verify PR branch (re-scan)'}</span>
+                        <span>
+                          {actionBusy === 'verify_source'
+                            ? 'Re-scanning PR commit...'
+                            : selectedRun.status === 'source_verified'
+                            ? 'Re-verify PR branch (re-scan)'
+                            : 'Verify PR branch (re-scan)'}
+                        </span>
                       </button>
                     )}
 
@@ -1199,6 +1214,36 @@ export const WorkflowsPage: React.FC = () => {
                         Commit: {selectedRun.closure.source_verification.commit_sha} · OPA used:{' '}
                         {String(selectedRun.closure.source_verification.opa_used)} · Live deployment verification remains pending.
                       </p>
+                    </div>
+                  )}
+
+                  {/* Deployment Verification Receipt */}
+                  {selectedRun.closure?.deployment_receipt && (
+                    <div
+                      className={`p-3 rounded-control border text-[12px] space-y-1 ${
+                        selectedRun.closure.deployment_verified
+                          ? 'bg-forest/10 border-forest/30 text-ink'
+                          : 'bg-garnet/10 border-garnet/30 text-garnet'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold">
+                          {selectedRun.closure.deployment_verified
+                            ? 'Deployment verification recorded'
+                            : 'Deployment verification failed / reopened'}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded border border-ink-border text-[10.5px] font-mono bg-paper text-ink">
+                          {selectedRun.closure.deployment_receipt.simulated ? 'SIMULATED REPLAY' : 'AUTHORIZED LIVE READ'}
+                        </span>
+                      </div>
+                      <p className="font-mono text-[11px] text-ink-muted">
+                        Commit: {selectedRun.closure.deployment_receipt.deployed_commit || 'n/a'} · Actor:{' '}
+                        {selectedRun.closure.deployment_receipt.actor || 'operator'} · At:{' '}
+                        {selectedRun.closure.deployment_receipt.verified_at || ''}
+                      </p>
+                      {selectedRun.closure.deployment_receipt.reason && (
+                        <p className="text-[11.5px]">{selectedRun.closure.deployment_receipt.reason}</p>
+                      )}
                     </div>
                   )}
                 </div>

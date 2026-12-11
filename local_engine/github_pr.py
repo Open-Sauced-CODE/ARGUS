@@ -629,25 +629,87 @@ def push_and_open_draft_pr(
                 )
                 if cp.returncode == 0:
                     urls = re.findall(r"https://\S+", _out(cp))
+                    pr_url = urls[-1] if urls else None
+                    pr_num: Optional[int] = None
+                    if pr_url:
+                        m_num = re.search(r"/pull/(\d+)", pr_url)
+                        if m_num:
+                            pr_num = int(m_num.group(1))
+                    # Read back PR details via gh CLI to verify draft=true, head, base, and changed files
+                    view_ref = str(pr_num) if pr_num else branch
+                    vp = _run(
+                        [
+                            gh_bin,
+                            "pr",
+                            "view",
+                            view_ref,
+                            "--json",
+                            "number,url,state,isDraft,headRefName,headRefOid,baseRefName,files",
+                        ],
+                        cwd=root,
+                        timeout=30,
+                    )
+                    if vp.returncode != 0:
+                        return {
+                            "ok": False,
+                            "branch": branch,
+                            "commit": commit,
+                            "base_branch": base_branch,
+                            "base_sha": base_sha,
+                            "pushed": True,
+                            "branch_pushed": True,
+                            "pr_number": pr_num,
+                            "pr_url": pr_url,
+                            "compare_url": compare_url,
+                            "repo_owner": owner,
+                            "repo_name": repo,
+                            "delivery_uncertain": True,
+                            "error": f"PR created via gh CLI ({pr_url or branch}) but read-back verification failed: {_err(vp)}",
+                        }
+                    vdata = json.loads(_out(vp) or "{}")
+                    pr_num = int(vdata.get("number") or pr_num or 0) or None
+                    pr_url = vdata.get("url") or pr_url
+                    is_draft = bool(vdata.get("isDraft"))
+                    head_ref = vdata.get("headRefName")
+                    head_sha = vdata.get("headRefOid")
+                    base_ref = vdata.get("baseRefName")
+                    remote_files = sorted(str(f.get("path")) for f in (vdata.get("files") or []) if f.get("path"))
+                    gh_problems: List[str] = []
+                    if not is_draft:
+                        gh_problems.append("PR is not marked draft=true")
+                    if base_ref != base_branch:
+                        gh_problems.append(f"PR base is {base_ref!r}, expected {base_branch!r}")
+                    if head_ref != branch:
+                        gh_problems.append(f"PR head ref is {head_ref!r}, expected {branch!r}")
+                    if head_sha != commit:
+                        gh_problems.append(f"PR head SHA is {head_sha!r}, expected {commit!r}")
+                    if remote_files != sorted(set(expected_files)):
+                        gh_problems.append(f"PR changed files {remote_files} != approved {sorted(set(expected_files))}")
                     return {
-                        "ok": True,
+                        "ok": not gh_problems,
                         "branch": branch,
                         "commit": commit,
                         "base_branch": base_branch,
                         "base_sha": base_sha,
                         "pushed": True,
                         "branch_pushed": True,
-                        "pr_number": None,
-                        "pr_url": urls[-1] if urls else None,
+                        "pr_number": pr_num,
+                        "pr_url": pr_url,
                         "compare_url": compare_url,
-                        "draft": True,
-                        "changed_files": sorted(set(expected_files)),
+                        "draft": is_draft,
+                        "head_sha": head_sha or commit,
+                        "base_ref": base_ref or base_branch,
+                        "changed_files": remote_files or sorted(set(expected_files)),
                         "repo_owner": owner,
                         "repo_name": repo,
                         "reconciled": False,
                         "delivery_uncertain": False,
-                        "message": f"Draft PR opened via gh CLI: {urls[-1] if urls else branch}",
-                        "error": None,
+                        "message": (
+                            f"Draft PR #{pr_num} opened and verified via gh CLI: {pr_url}"
+                            if not gh_problems
+                            else f"gh CLI PR #{pr_num} failed verification: {'; '.join(gh_problems)}"
+                        ),
+                        "error": "; ".join(gh_problems) if gh_problems else None,
                     }
         return {
             "ok": False,
@@ -828,6 +890,8 @@ def verify_pr_branch_source_rescan(
             }
 
         scan_dir = (clone_dir / subpath.strip("/\\")).resolve() if subpath else clone_dir.resolve()
+        if not scan_dir.is_relative_to(clone_dir.resolve()):
+            raise ValueError(f"Subpath {subpath!r} escapes cloned repository root.")
         scan_res = scan_terraform_directory(
             scan_dir,
             approved_regions=approved_regions or ["ap-south-1", "ap-south-2"],

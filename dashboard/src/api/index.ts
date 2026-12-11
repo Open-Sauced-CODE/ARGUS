@@ -1363,6 +1363,7 @@ export async function listWorkflowRunsApi(): Promise<{
   runs: WorkflowRun[];
   workspace_id: string;
   is_simulated: boolean;
+  ollama_policy_enabled?: boolean;
 }> {
   return apiJson('/api/workflows/runs', { label: 'Workflow runs' });
 }

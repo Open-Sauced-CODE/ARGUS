@@ -755,49 +755,56 @@ def _draft_repair_candidate(
             rule_id=rule_id,
             resource_type=str(finding.get("resource_type") or "AWSS3Bucket"),
         )
-        o_status = ollama_status_override if ollama_status_override is not None else check_ollama_status()
-        sft_ready = bool(o_status.get("running") and o_status.get("argus_sft_ready"))
-        if sft_ready:
-            model_digest = _get_ollama_model_digest(APPROVED_OLLAMA_MODEL, o_status)
-            try:
-                if ollama_generator is not None:
-                    candidates = ollama_generator(sanitized, APPROVED_OLLAMA_MODEL)
-                else:
-                    from remediate.local_model import generate as t1_generate
-
-                    candidates = t1_generate(sanitized, n=1, model=APPROVED_OLLAMA_MODEL)
-            except Exception as exc:
-                candidates = []
-                fallback_reason = f"Ollama invocation failed ({type(exc).__name__}); fell back to deterministic T0 template."
-            model_metadata = {
-                "model_name": APPROVED_OLLAMA_MODEL,
-                "model_digest": model_digest,
-                "prompt_version": PROMPT_VERSION,
-                "tool_version": TOOL_VERSION,
-                "projection_policy": PROJECTION_POLICY,
-                "rag_corpus_version": rag_trace.get("corpus_version") if rag_trace else None,
-                "rag_doc_ids": [d["doc_id"] for d in (rag_trace or {}).get("admitted") or []],
-            }
-            valid_candidate = None
-            for cand in candidates or []:
-                if isinstance(cand, dict) and s3_contract.permits_patch(sanitized, cand):
-                    valid_candidate = cand
-                    break
-            if valid_candidate is not None:
-                patch_ir = valid_candidate
-                tier_used = "T1"
-                generator_model = APPROVED_OLLAMA_MODEL
-            else:
-                if not fallback_reason:
-                    fallback_reason = (
-                        f"Ollama {APPROVED_OLLAMA_MODEL} produced no contract-valid Patch-IR; "
-                        "fell back to deterministic T0 template."
-                    )
-        else:
+        ollama_policy_enabled = os.environ.get("ARGUS_OLLAMA_ENABLED", "1").strip() != "0"
+        if not ollama_policy_enabled:
             fallback_reason = (
-                f"Approved local model {APPROVED_OLLAMA_MODEL} is unavailable; "
-                "used deterministic T0 template (no unapproved model substitution)."
+                "Ollama disabled by operator configuration (ARGUS_OLLAMA_ENABLED=0); "
+                "used deterministic T0 template."
             )
+        else:
+            o_status = ollama_status_override if ollama_status_override is not None else check_ollama_status()
+            sft_ready = bool(o_status.get("running") and o_status.get("argus_sft_ready"))
+            if sft_ready:
+                model_digest = _get_ollama_model_digest(APPROVED_OLLAMA_MODEL, o_status)
+                try:
+                    if ollama_generator is not None:
+                        candidates = ollama_generator(sanitized, APPROVED_OLLAMA_MODEL)
+                    else:
+                        from remediate.local_model import generate as t1_generate
+
+                        candidates = t1_generate(sanitized, n=1, model=APPROVED_OLLAMA_MODEL)
+                except Exception as exc:
+                    candidates = []
+                    fallback_reason = f"Ollama invocation failed ({type(exc).__name__}); fell back to deterministic T0 template."
+                model_metadata = {
+                    "model_name": APPROVED_OLLAMA_MODEL,
+                    "model_digest": model_digest,
+                    "prompt_version": PROMPT_VERSION,
+                    "tool_version": TOOL_VERSION,
+                    "projection_policy": PROJECTION_POLICY,
+                    "rag_corpus_version": rag_trace.get("corpus_version") if rag_trace else None,
+                    "rag_doc_ids": [d["doc_id"] for d in (rag_trace or {}).get("admitted") or []],
+                }
+                valid_candidate = None
+                for cand in candidates or []:
+                    if isinstance(cand, dict) and s3_contract.permits_patch(sanitized, cand):
+                        valid_candidate = cand
+                        break
+                if valid_candidate is not None:
+                    patch_ir = valid_candidate
+                    tier_used = "T1"
+                    generator_model = APPROVED_OLLAMA_MODEL
+                else:
+                    if not fallback_reason:
+                        fallback_reason = (
+                            f"Ollama {APPROVED_OLLAMA_MODEL} produced no contract-valid Patch-IR; "
+                            "fell back to deterministic T0 template."
+                        )
+            else:
+                fallback_reason = (
+                    f"Approved local model {APPROVED_OLLAMA_MODEL} is unavailable; "
+                    "used deterministic T0 template (no unapproved model substitution)."
+                )
 
     if patch_ir is None:
         from remediate.templates import match as t0_match
@@ -1012,7 +1019,19 @@ def run_independent_verifier(
                 ob_copy["detail"] = "; ".join(reasons) or "Public access block check failed."
         elif oid == "preserve_approved_read":
             # Modeled simulation: IAM role/policy access in same account is preserved by S3 PAB
-            # UNLESS the reader relies on public ACL / anonymous bucket policy or unmodeled condition.
+            # UNLESS the reader relies on public ACL / anonymous bucket policy or unmodeled condition,
+            # OR any required approved reader principal lacks a modeled CAN_ACCESS edge in the graph.
+            modeled_reader_names = {
+                str(r.get("principal"))
+                for r in (investigation.get("reader_principals") or [])
+                if r.get("principal")
+            }
+            required_readers = [
+                str(p)
+                for p in (ob_copy.get("principals") or ([ob_copy.get("principal")] if ob_copy.get("principal") else []))
+                if p
+            ]
+            missing_readers = [p for p in required_readers if p not in modeled_reader_names]
             if flags.get("has_public_policy_or_acl"):
                 ob_copy["status"] = "fail"
                 ob_copy["basis"] = "modeled"
@@ -1022,20 +1041,21 @@ def run_independent_verifier(
                 )
                 protected_ok = False
                 reasons.append("Protected read obligation failed: public ACL/policy dependency detected.")
-            elif not (investigation.get("reader_principals")):
+            elif not modeled_reader_names or missing_readers:
+                missing_lbl = ", ".join(missing_readers) if missing_readers else str(ob_copy.get("principal") or "reader")
                 ob_copy["status"] = "unresolved"
                 ob_copy["basis"] = "modeled"
                 ob_copy["detail"] = (
-                    f"Named reader {ob_copy.get('principal')} has no modeled IAM CAN_ACCESS edge in the scan graph; "
+                    f"Named reader {missing_lbl} has no modeled IAM CAN_ACCESS edge in the scan graph; "
                     "cannot simulate continuity."
                 )
                 protected_ok = False
-                reasons.append("Protected read obligation unresolved: reader not modeled in graph.")
+                reasons.append(f"Protected read obligation unresolved: {missing_lbl} not modeled in graph.")
             else:
                 ob_copy["status"] = "pass"
                 ob_copy["basis"] = "modeled"
                 ob_copy["detail"] = (
-                    f"Modeled check: {ob_copy.get('principal')} reads via IAM policy edge (CAN_ACCESS); "
+                    f"Modeled check: {', '.join(required_readers) or ob_copy.get('principal')} reads via IAM policy edge (CAN_ACCESS); "
                     "diff modifies only aws_s3_bucket_public_access_block and leaves IAM policies untouched."
                 )
         elif oid == "cross_account_effective_access":
@@ -1109,6 +1129,7 @@ class WorkflowCoordinator:
         execution_profile: str = "rules_only",
         idempotency_key: Optional[str] = None,
         advisory_rows: Optional[List[Dict[str, Any]]] = None,
+        worker_timeout_sec: float = 30.0,
     ) -> Tuple[Dict[str, Any], bool]:
         """Create a workflow run and immediately execute parallel Investigation & Source/Ownership workers."""
         if execution_profile not in ("rules_only", "ollama"):
@@ -1178,10 +1199,13 @@ class WorkflowCoordinator:
             return run, False
 
         run_id = run["run_id"]
-        t_inv = self.store.create_task(run_id, node_id="investigation", expected_run_revision=run["revision"], lease_owner="investigation-worker")
-        t_src = self.store.create_task(run_id, node_id="source_ownership", expected_run_revision=run["revision"], lease_owner="source-ownership-worker")
+        lease_secs = max(1, int(round(float(worker_timeout_sec))))
+        t_inv = self.store.create_task(run_id, node_id="investigation", expected_run_revision=run["revision"], lease_owner="investigation-worker", lease_seconds=lease_secs)
+        t_src = self.store.create_task(run_id, node_id="source_ownership", expected_run_revision=run["revision"], lease_owner="source-ownership-worker", lease_seconds=lease_secs)
 
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="argus-wf") as pool:
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="argus-wf")
+        timed_out = False
+        try:
             f_inv = pool.submit(
                 run_investigation_worker,
                 finding=finding,
@@ -1205,13 +1229,21 @@ class WorkflowCoordinator:
             inv_out: Optional[Dict[str, Any]] = None
             src_out: Optional[Dict[str, Any]] = None
             try:
-                inv_out = f_inv.result(timeout=30)
+                inv_out = f_inv.result(timeout=worker_timeout_sec)
             except Exception as exc:
-                inv_err = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, TimeoutError):
+                    timed_out = True
+                    f_inv.cancel()
+                inv_err = f"{type(exc).__name__}: {exc or 'worker timed out'}"
             try:
-                src_out = f_src.result(timeout=30)
+                src_out = f_src.result(timeout=worker_timeout_sec)
             except Exception as exc:
-                src_err = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, TimeoutError):
+                    timed_out = True
+                    f_src.cancel()
+                src_err = f"{type(exc).__name__}: {exc or 'worker timed out'}"
+        finally:
+            pool.shutdown(wait=not timed_out, cancel_futures=True)
 
         if inv_err or src_err:
             if inv_err:
@@ -1328,13 +1360,38 @@ class WorkflowCoordinator:
             raise ValueError("Actor name is required for an owner decision.")
 
         run = self.store.get_run(run_id, workspace_id=workspace_id)
-        if run["status"] == "cancelled":
-            raise WorkflowConflictError("Workflow run is cancelled.")
+        if run["status"] in ("cancelled", "branch_pushed", "draft_pr_opened", "source_verified", "deployment_verified"):
+            raise WorkflowConflictError(
+                f"Cannot modify owner intent while workflow run is in status {run['status']!r}; start a new workflow run for a new decision."
+            )
         if int(run["revision"]) != int(expected_revision):
             raise WorkflowConflictError(f"Stale workflow revision: expected {expected_revision}, actual {run['revision']}.")
 
-        join_summary = run.get("join_summary") or {}
+        join_summary = copy.deepcopy(run.get("join_summary") or {})
         q = join_summary.get("owner_question") or {}
+        pinned_principal = str(principal).strip() if principal is not None and str(principal).strip() else q.get("principal")
+        if pinned_principal:
+            obs_list = list(join_summary.get("obligations") or [])
+            found_read_ob = False
+            for ob in obs_list:
+                if ob.get("id") == "preserve_approved_read":
+                    ob["principal"] = pinned_principal
+                    ob["principals"] = [pinned_principal]
+                    ob["description"] = f"Preserve authenticated read access for approved service reader(s): {pinned_principal}."
+                    found_read_ob = True
+            if not found_read_ob:
+                obs_list.insert(
+                    1 if obs_list else 0,
+                    {
+                        "id": "preserve_approved_read",
+                        "kind": "protected_read",
+                        "principal": pinned_principal,
+                        "principals": [pinned_principal],
+                        "description": f"Preserve authenticated read access for approved service reader(s): {pinned_principal}.",
+                        "status": "pending",
+                    },
+                )
+            join_summary["obligations"] = obs_list
         expires_at = (datetime.now(timezone.utc) + timedelta(days=max(1, int(expiry_days)))).isoformat(timespec="seconds").replace("+00:00", "Z")
         owner_record = {
             "decision": decision,
@@ -1502,9 +1559,15 @@ class WorkflowCoordinator:
         if not (run.get("verification") or {}).get("eligible_for_pr"):
             raise WorkflowConflictError("Verification gate did not mark this candidate eligible for PR publication.")
 
-        dest = destination_repo or (
+        resolved_dest = (
             f"{art['repo_owner']}/{art['repo_name']}" if art.get("repo_owner") and art.get("repo_name") else (art.get("repo_url") or "local-branch")
         )
+        if destination_repo and art.get("repo_owner") and art.get("repo_name"):
+            if destination_repo.strip().lower() != f"{art['repo_owner']}/{art['repo_name']}".lower():
+                raise PermissionError(
+                    f"Destination {destination_repo!r} does not match scanned repository {art['repo_owner']}/{art['repo_name']}."
+                )
+        dest = destination_repo.strip() if destination_repo else resolved_dest
         approval = {
             "reviewer": str(reviewer).strip() or "reviewer",
             "reviewer_role": reviewer_role,
@@ -1621,14 +1684,22 @@ class WorkflowCoordinator:
                 f"Base branch {base_branch} moved from {approved_base_sha[:12]} to {current_base['base_sha'][:12]}; proposal marked stale."
             )
 
-        # Check destination repository allowlist
+        # Check destination repository allowlist & approved destination
         expected_owner = art.get("repo_owner")
         expected_repo = art.get("repo_name")
+        approved_dest = str(approval.get("destination") or "").strip()
+        if approved_dest and "/" in approved_dest and "://" not in approved_dest and expected_owner and expected_repo:
+            if approved_dest.lower() != f"{expected_owner}/{expected_repo}".lower():
+                raise PermissionError(
+                    f"Approved destination {approved_dest!r} does not match repository {expected_owner}/{expected_repo}."
+                )
         if allowlisted_repo:
             if "/" in allowlisted_repo:
                 ao, ar = allowlisted_repo.split("/", 1)
                 if (expected_owner and expected_owner.lower() != ao.lower()) or (expected_repo and expected_repo.lower() != ar.lower()):
                     raise PermissionError(f"Destination {expected_owner}/{expected_repo} does not match allowlisted repository {allowlisted_repo}.")
+                if approved_dest and "/" in approved_dest and "://" not in approved_dest and approved_dest.lower() != allowlisted_repo.lower():
+                    raise PermissionError(f"Approved destination {approved_dest!r} does not match allowlisted repository {allowlisted_repo}.")
                 expected_owner, expected_repo = ao, ar
 
         branch = f"argus/wf-{run_id.replace('wfr-', '')[:8]}-{art['diff_hash'][:8]}"
@@ -1816,7 +1887,12 @@ class WorkflowCoordinator:
         pub = run.get("publication") or {}
         art = run.get("diff_artifact") or {}
         finding = run["finding_snapshot"]
-        source = repo_source or art.get("repo_url") or art.get("repo_root")
+        if repo_source:
+            source = repo_source
+        elif pub.get("pushed"):
+            source = art.get("repo_url") or art.get("repo_root")
+        else:
+            source = art.get("repo_root") or art.get("repo_url")
         if not source:
             raise WorkflowConflictError("No repository source available to re-scan the PR branch.")
 
