@@ -37,6 +37,9 @@ REPO_ROOT = Path(_MEIPASS).resolve() if _MEIPASS else Path(__file__).resolve().p
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from local_engine.review import digest, finding_identity, proposal_digest
+from local_engine.advisory import AdvisoryStore, assess_assets, now_utc
+
 
 def get_runtime_mode() -> str:
     mode = os.getenv("ARGUS_RUNTIME_MODE", "cloud_showcase").strip().lower()
@@ -201,11 +204,31 @@ except Exception:
     open_pull_request = None
 
 try:
-    from local_engine.paths import get_data_dir, get_deploy_dir, get_or_create_external_id
+    from local_engine.paths import get_data_dir, get_deploy_dir, get_or_create_external_id, get_state_db_path
 except Exception:
     get_data_dir = None
     get_deploy_dir = None
     get_or_create_external_id = None
+    get_state_db_path = None
+
+try:
+    from local_engine.workflow_store import (
+        WorkflowConflictError,
+        WorkflowNotFoundError,
+        WorkflowStore,
+        WorkspaceAccessError,
+    )
+    from local_engine.workflow_engine import WorkflowCoordinator
+    from local_engine.github_pr import inspect_repo_revision as _inspect_repo_revision
+    WORKFLOW_AVAILABLE = True
+except Exception:
+    WorkflowConflictError = ValueError
+    WorkflowNotFoundError = KeyError
+    WorkspaceAccessError = PermissionError
+    WorkflowStore = None
+    WorkflowCoordinator = None
+    _inspect_repo_revision = None
+    WORKFLOW_AVAILABLE = False
 
 BUILTIN_SCENARIOS = {
     "encryption": {
@@ -1315,15 +1338,7 @@ _REMEDIATED_STATUSES = ("PATCH_EXPORTED", "PR_OPENED", "BRANCH_CREATED")
 
 def _finding_match_keys(finding: Dict[str, Any]) -> List[Tuple[str, str, str]]:
     """Keys used to recognise "the same finding" across two scans (rule + resource)."""
-    rule = str(finding.get("rule_id") or "")
-    keys: List[Tuple[str, str, str]] = []
-    addr = finding.get("resource_address")
-    if addr:
-        keys.append(("addr", rule, str(addr)))
-    name = finding.get("resource_name") or finding.get("resource_id")
-    if name:
-        keys.append(("name", rule, str(name)))
-    return keys
+    return [("identity", str(finding.get("rule_id") or ""), digest(finding_identity(finding)))]
 
 
 try:
@@ -1380,12 +1395,21 @@ def carry_over_findings(
         acted = human or remediated
         keys = _finding_match_keys(pf)
         match = next((index[k] for k in keys if k in index), None)
+        legacy_alias = not pf.get("canonical_resource_id") and any(
+            new.get("canonical_resource_id") and new.get("rule_id") == pf.get("rule_id")
+            and new.get("source_file") == pf.get("source_file")
+            and new.get("resource_name") == pf.get("resource_name") for new in new_findings
+        )
         if match is not None:
+            if proposal_digest(match) != proposal_digest(pf):
+                continue
             if human:
                 match["auto_apply_status"] = pf["auto_apply_status"]
                 match["status"] = pf.get("status") or pf["auto_apply_status"]
                 if pf.get("approved_at"):
                     match["approved_at"] = pf["approved_at"]
+                if pf.get("approved_proposal"):
+                    match["approved_proposal"] = pf["approved_proposal"]
             if pf.get("remediation_status") and pf.get("remediation_status") != "VERIFIED":
                 match["remediation_status"] = pf["remediation_status"]
                 if pf.get("remediation"):
@@ -1396,7 +1420,9 @@ def carry_over_findings(
         if any(k in seen for k in keys):
             continue
         seen.update(keys)
-        if _absence_is_evidence is not None:
+        if legacy_alias:
+            ok, why = False, "legacy resource identity needs reconciliation against current inventory"
+        elif _absence_is_evidence is not None:
             ok, why = _absence_is_evidence(coverage, pf, previous_root=prev_root)
         else:
             ok, why = False, "coverage checks are unavailable in this build"
@@ -1410,6 +1436,9 @@ def carry_over_findings(
                 v["verified_at"] = verified_at
                 v["verified_by_scan_id"] = scan_id
                 v["verification_evidence"] = why
+                v["verification_basis"] = ("configuration_observed" if (coverage or {}).get("source_type") == "aws"
+                                           else "iac_configuration_observed")
+                v["deployment_attributed"] = False
                 v["compliance_rule_id"] = pf.get("compliance_rule_id") or rule_of.get(str(pf.get("finding_id")))
                 verified.append(v)
             continue
@@ -1490,6 +1519,7 @@ def finding_lifecycle(f: Dict[str, Any]) -> Dict[str, Any]:
 
 def _with_lifecycle(f: Dict[str, Any]) -> Dict[str, Any]:
     out = copy.deepcopy(f)
+    out["review_digest"] = proposal_digest(f)
     out["lifecycle"] = finding_lifecycle(f)
     return out
 
@@ -1595,6 +1625,7 @@ class StateManager:
         self.remediation_ctx: Dict[str, Any] = {}
         self.trust_records: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self.last_iam_guard: Optional[Dict[str, Any]] = None
+        self._wf_cache: Dict[str, Any] = {}
         self._init_scan_meta()
         self.store = persist_store
         if self.store is None and get_runtime_mode() == "local_agent" and LOCAL_ENGINE_AVAILABLE and LocalStateStore:
@@ -1625,6 +1656,7 @@ class StateManager:
                 self.last_iam_guard = saved.get("last_iam_guard")
                 self.scan_key = saved.get("scan_key")
                 self.coverage = saved.get("coverage")
+                self.repo_meta = saved.get("repo_meta")
                 self.last_scan = saved.get("last_scan") or self._derive_last_scan()
                 self.recalculate()
                 return
@@ -1641,6 +1673,32 @@ class StateManager:
         self.last_scan: Optional[Dict[str, Any]] = None
         self.scan_key: Optional[str] = None
         self.coverage: Optional[Dict[str, Any]] = None
+        self.repo_meta: Optional[Dict[str, Any]] = None
+
+    def current_workspace_id(self) -> str:
+        if get_runtime_mode() != "local_agent":
+            return "showcase"
+        if self.scan_key:
+            return digest(self.scan_key)
+        return "local-uninitialized"
+
+    def workflow_coordinator(self) -> Optional[Any]:
+        if not WORKFLOW_AVAILABLE or WorkflowStore is None or WorkflowCoordinator is None:
+            return None
+        db_path = None
+        if self.store is not None and hasattr(self.store, "db_path"):
+            db_path = Path(self.store.db_path)
+        elif get_state_db_path is not None:
+            db_path = Path(get_state_db_path())
+        if db_path is None:
+            return None
+        key = str(db_path)
+        with self._lock:
+            coord = self._wf_cache.get(key)
+            if coord is None:
+                coord = WorkflowCoordinator(WorkflowStore(db_path))
+                self._wf_cache[key] = coord
+            return coord
 
     def _derive_last_scan(self) -> Optional[Dict[str, Any]]:
         """Older saved workspaces have no last_scan block; rebuild it from the scan fields."""
@@ -1680,6 +1738,7 @@ class StateManager:
                             "last_iam_guard": self.last_iam_guard,
                             "scan_key": self.scan_key,
                             "coverage": self.coverage,
+                            "repo_meta": self.repo_meta,
                         },
                         source_mode=getattr(self, "source_mode", "demo_seed"),
                     )
@@ -1892,6 +1951,7 @@ class StateManager:
                 "privacy_receipt_id", "trust_record_id", "autonomy", "certified", "escalated")
         item = {k: copy.deepcopy(f.get(k)) for k in keys}
         item["route"] = f.get("route") or ("escalated" if f.get("escalated") else "queued")
+        item["review_digest"] = proposal_digest(f)
         item["p_hat"] = f.get("m2_confidence")
         item["privacy_receipt"] = copy.deepcopy(rcpt)
         return item
@@ -1957,6 +2017,9 @@ class StateManager:
             return None, "Phase 7 pipeline unavailable in this build"
         with self._lock:
             ctx = dict(self.remediation_ctx)
+            scan_at_start = self.scan_id
+            original = next((f for f in self.findings if f["finding_id"] == finding_id), None)
+            previous_digest = proposal_digest(original) if original else None
         raw = (ctx.get("raw_findings") or {}).get(finding_id)
         if raw is None:
             return None, "This finding has no scanner record in this session: run the scan again, then retry"
@@ -1966,6 +2029,9 @@ class StateManager:
         with self._lock:
             for i, f in enumerate(self.findings):
                 if f.get("finding_id") == finding_id:
+                    if self.scan_id != scan_at_start or previous_digest != proposal_digest(f) or self.remediation_ctx != ctx:
+                        return None, "The scan or proposal changed during drafting. Refresh and retry."
+                    entry["review_context"] = copy.deepcopy(f.get("review_context"))
                     # The new draft replaces the reviewed one, so an earlier approval or export does not carry over.
                     prior_review = f.get("remediation_status") or (
                         f.get("auto_apply_status") if f.get("auto_apply_status") in ("APPROVED", "APPLIED") else None
@@ -1973,7 +2039,7 @@ class StateManager:
                     self.findings[i] = entry
                     break
             else:
-                self.findings.append(entry)
+                return None, "The reviewed finding is no longer present. Refresh the workspace."
             self.receipts = [r for r in self.receipts if r.get("receipt_id") != rcpt["receipt_id"]] + [rcpt]
             self.recalculate()
             self._persist()
@@ -2096,6 +2162,7 @@ class StateManager:
             for f in new_findings:
                 if isinstance(f, dict):
                     f.setdefault("remediation_status", None)
+                    f["review_context"] = {**(f.get("review_context") or {}), "workspace": digest(scan_key)}
             new_scan_id = payload.get("scan_id", f"scan-local-{int(time.time())}")
             new_coverage = payload.get("coverage") if isinstance(payload.get("coverage"), dict) else None
             stats: Dict[str, Any] = {"carried_over": 0, "newly_verified": 0, "not_rechecked": 0}
@@ -2151,6 +2218,7 @@ class StateManager:
             self.regions = [str(r) for r in (payload.get("regions") or [region]) if r]
             self.crown_jewel_source = payload.get("crown_jewel_source")
             self.scan_key = scan_key
+            self.repo_meta = copy.deepcopy(payload.get("repo_meta")) if payload.get("repo_meta") else None
             self.last_scan = {
                 "scan_id": self.scan_id,
                 "scanned_at": self.scanned_time,
@@ -2158,6 +2226,9 @@ class StateManager:
                 "target": str(payload.get("target", "")),
                 "account_ids": list(self.account_ids),
                 "regions": list(self.regions),
+                "commit": (self.repo_meta or {}).get("commit_full") or (self.repo_meta or {}).get("commit"),
+                "repo_url": (self.repo_meta or {}).get("repo_url"),
+                "branch": (self.repo_meta or {}).get("branch"),
             }
             stats["verified_count"] = len(self.verified_findings)
             nodes_n = len(self.graph.get("nodes", []))
@@ -2320,11 +2391,17 @@ class StateManager:
                 self.tenant["dpdp_score"] = overall
                 self.tenant["dpdpScore"] = overall
 
-    def approve_finding(self, finding_id: str) -> Optional[Dict[str, Any]]:
+    def approve_finding(self, finding_id: str, reviewed: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
             target = None
             for f in self.findings:
                 if f["finding_id"] == finding_id:
+                    current = proposal_digest(f)
+                    if f.get("coverage_state") == "not_rechecked" or (reviewed is not None and reviewed != current):
+                        raise ValueError("Evidence or proposal changed. Refresh the finding before approval.")
+                    if self.has_live_scan() and reviewed != current:
+                        raise ValueError("Send the review_digest from the finding you reviewed.")
+                    f["approved_proposal"] = current
                     # Approval records a human decision. ARGUS never deploys the change itself, so the
                     # finding stays open until a re-scan confirms the fix.
                     f["auto_apply_status"] = "APPROVED"
@@ -2337,6 +2414,7 @@ class StateManager:
                 self._persist()
         if target:
             self.audit_append("human_approved", {"trust_record_id": target.get("trust_record_id"),
+                                                 "proposal_digest": target["approved_proposal"],
                                                  "route": target.get("route"), "gate_status": target.get("gate_status"),
                                                  "patch_sha": (target.get("change_plan") or {}).get("patch_sha")},
                               finding_id=finding_id, actor="reviewer")
@@ -2685,6 +2763,7 @@ def _normalize_scan_params(kind: str, payload: Dict[str, Any]) -> Dict[str, Any]
             "region": regions[0] if regions and not payload.get("region") else region,
             "regions": regions,
             "targets": targets,
+            "assetAdvisories": payload.get("assetAdvisories") is True,
             "orgName": org,
         }
     raise ValueError(f"Unknown scan source: {kind}")
@@ -2820,6 +2899,7 @@ def _execute_scan(
 
     Raises on failure (callers map exceptions to HTTP errors or to a failed job).
     """
+    scan_started = now_utc()
     unavailable = _scanner_unavailable_message(kind)
     if unavailable:
         raise ScanUnavailableError(unavailable)
@@ -2848,6 +2928,21 @@ def _execute_scan(
     if kind == "terraform":
         emit("parse", 0.05)
         scan_res = scan_terraform_directory(params["directory"], approved_regions=[region])
+        try:
+            from local_engine.remediation import find_git_root as _find_git_root
+
+            g_root = _find_git_root(Path(params["directory"]))
+            if g_root and _inspect_repo_revision is not None:
+                insp = _inspect_repo_revision(g_root)
+                extra_summary = {
+                    "repo_root": insp["repo_root"],
+                    "repo_url": insp.get("remote_url"),
+                    "branch": insp.get("branch"),
+                    "commit": insp["head_sha"][:7],
+                    "commit_full": insp["head_sha"],
+                }
+        except Exception:
+            pass
     elif kind == "tfplan":
         emit("parse", 0.05)
         plan_input: Any = params.get("planJson") if params.get("planJson") is not None else params.get("planPath")
@@ -2862,10 +2957,12 @@ def _execute_scan(
         scan_res = scan_terraform_directory(cloned["scan_dir"], approved_regions=[region])
         github_org = f"GitHub ({Path(str(cloned.get('clone_dir') or params['repoUrl'])).name.rsplit('-', 1)[0]})"
         extra_summary = {
+            "repo_root": cloned.get("clone_dir"),
             "repo_url": cloned.get("repo_url", params["repoUrl"]),
             "branch": cloned.get("branch"),
             "subpath": cloned.get("subpath"),
             "commit": cloned.get("commit"),
+            "commit_full": cloned.get("commit_full") or cloned.get("commit"),
         }
     elif kind == "aws":
         emit("auth_check", 0.01)
@@ -2877,6 +2974,7 @@ def _execute_scan(
             "region": region,
             "regions": params.get("regions") or None,
             "targets": None,
+            "asset_advisories": params.get("assetAdvisories") is True,
             "on_progress": scanner_cb,
         }
         if targets:
@@ -2967,6 +3065,12 @@ def _execute_scan(
     )
     pipeline_res["account_ids"] = list(pipeline_res.get("account_ids") or scan_accounts)
     pipeline_res["regions"] = list(pipeline_res.get("regions") or scan_regions or [region])
+    if extra_summary.get("repo_root") or extra_summary.get("repo_url"):
+        pipeline_res["repo_meta"] = {
+            k: extra_summary.get(k)
+            for k in ("repo_root", "repo_url", "branch", "subpath", "commit", "commit_full")
+            if extra_summary.get(k) is not None
+        }
     if kind == "github":
         pipeline_res.setdefault("target", scan_res.get("target", ""))
 
@@ -2994,6 +3098,9 @@ def _execute_scan(
         scan_key=key,
         rescan_of=rescan_of,
     )
+    if kind == "aws" and isinstance(STATE.store, LocalStateStore):
+        assets = [dict(r, scope_scan=scan_id) for r in pipeline_res["inventory"]]
+        AdvisoryStore(STATE.store.db_path).reconcile(digest(key), assets, scan_id, scan_started)
     STATE.save_scan_params(kind, params)
     try:
         STATE.record_remediation(pipeline_res, remediation_ctx)
@@ -3699,7 +3806,9 @@ def execute_pipeline_scenario(scenario_key: str) -> Dict[str, Any]:
     STATE.receipts.insert(0, full_receipt)
 
     # Persist live finding to STATE so dashboard approvals, compliance, & overview reflect it
-    is_escalated = (gate_outcome == "ESCALATED")
+    is_escalated = sc["rule_id"] == "cis.iam_no_full_admin" or gate_outcome == "ESCALATED" or any(
+        op.get("op") == "escalate" for op in (generated_patch or {}).get("ops", []) if isinstance(op, dict)
+    )
     m2_certified = False
     if LOCAL_ENGINE_AVAILABLE and get_m2_status is not None:
         try:
@@ -4413,6 +4522,33 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _advisory_request(self, payload=None):
+        if not self._require_local_agent():
+            return
+        with STATE._lock:
+            if not STATE.store or STATE.source_mode != "aws" or not STATE.scan_key:
+                status = HTTPStatus.CONFLICT if payload is not None else HTTPStatus.OK
+                self.send_json({"error": "Run a read-only AWS scan with local storage first.", "rows": [],
+                                "scan_id": None}, status=status)
+                return
+            store = AdvisoryStore(STATE.store.db_path)
+            workspace = digest(STATE.scan_key)
+            inventory = [dict(r, scope_scan=STATE.scan_id) for r in STATE.inventory]
+            if payload is not None:
+                if payload.get("scan_id") != STATE.scan_id:
+                    self.send_json({"error": "Inventory changed. Refresh before importing."}, status=HTTPStatus.CONFLICT)
+                    return
+                try:
+                    result = store.import_records(workspace, inventory, payload.get("records"))
+                except ValueError as exc:
+                    self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+            else:
+                result = {}
+            rows = assess_assets(inventory, store.latest(workspace))
+            response = dict(result, rows=rows, scan_id=STATE.scan_id, scanned_at=STATE.scanned_time)
+        self.send_json(response)
+
     def _handle_get(self):
         parsed = urlparse(self.path)
         url_path = parsed.path.rstrip("/") or "/"
@@ -4529,6 +4665,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": f"Scan not found: {scan_id}", "code": "SCAN_NOT_FOUND"}, status=HTTPStatus.NOT_FOUND)
                 return
             self.send_json(status_payload)
+            return
+
+        if url_path == "/api/advisories":
+            self._advisory_request()
             return
 
         if url_path == "/api/inventory":
@@ -4724,6 +4864,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             self.send_json(STATE.tenant)
             return
 
+        if url_path.startswith("/api/workflows"):
+            self._handle_workflow_get(url_path, query)
+            return
+
         # ----------------- PREVIEWS / DEMO HTML -----------------
         if url_path.startswith("/previews/"):
             prev_file = (PREVIEWS_DIR / url_path.replace("/previews/", "").strip()).resolve()
@@ -4792,6 +4936,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
         if not isinstance(payload, dict):
             payload = {}
 
+        if url_path == "/api/advisories/import":
+            self._advisory_request(payload)
+            return
+
         # 0. Phase 7: run one finding through the tiered pipeline again
         if url_path.startswith("/api/findings/") and url_path.endswith("/remediate"):
             if not self._require_local_agent():
@@ -4843,7 +4991,11 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             # format: /api/approvals/<id>/approve
             if len(parts) >= 4:
                 finding_id = unquote(parts[3])
-                updated = STATE.approve_finding(finding_id)
+                try:
+                    updated = STATE.approve_finding(finding_id, payload.get("review_digest"))
+                except ValueError as exc:
+                    self.send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+                    return
                 if updated:
                     self.send_json({
                         "success": True,
@@ -4929,12 +5081,21 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             if not target:
                 self.send_json({"error": "Finding not found"}, status=HTTPStatus.NOT_FOUND)
                 return
+            reviewed_digest = payload.get("review_digest")
+            if reviewed_digest is not None:
+                if reviewed_digest != proposal_digest(target):
+                    self.send_json(
+                        {"error": "Proposal or evidence changed since review. Refresh before opening a PR."},
+                        status=HTTPStatus.CONFLICT,
+                    )
+                    return
             if open_pull_request is None:
                 self.send_json({"error": "Pull request helper unavailable in this build"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             push = _as_bool(payload.get("push", True))
+            draft = _as_bool(payload.get("draft", True))
             try:
-                res = open_pull_request(target, push=push) or {}
+                res = _call_with_supported_kwargs(open_pull_request, target, push=push, draft=draft)[0] or {}
             except Exception as exc:
                 self.send_json({"error": f"Could not open a pull request: {exc}", "finding_id": finding_id}, status=HTTPStatus.BAD_REQUEST)
                 return
@@ -5159,7 +5320,373 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             self.send_json({"selected": selected, "cancelled": selected is None})
             return
 
+        if url_path.startswith("/api/workflows"):
+            self._handle_workflow_post(url_path, payload)
+            return
+
         self.send_json({"error": "Not Found"}, status=HTTPStatus.NOT_FOUND)
+
+    def _simulated_showcase_workflow_runs(self) -> List[Dict[str, Any]]:
+        """Clearly labeled fictional showcase workflow scenario (no customer data, models, or git writes)."""
+        return [
+            {
+                "run_id": "wfr-showcase-payroll-001",
+                "workspace_id": "showcase",
+                "scan_id": STATE.scan_id,
+                "source_revision": "showcase-fictional-rev1",
+                "finding_id": "F-b42cc0f7",
+                "rule_id": "dpdp.rule6_public_exposure",
+                "resource_id": "BUCKET_1",
+                "resource_name": "swasthya-citizen-health-records",
+                "resource_address": "aws_s3_bucket.medical_records",
+                "template_id": "s3-pab-remediation",
+                "template_version": 1,
+                "status": "ready_for_review",
+                "revision": 3,
+                "is_simulated": True,
+                "execution_profile": "simulated",
+                "created_at": "2026-12-11T09:00:00Z",
+                "updated_at": "2026-12-11T09:01:00Z",
+                "investigation": {
+                    "worker": "investigation",
+                    "status": "completed",
+                    "observations": [
+                        {
+                            "id": "obs-sim-1",
+                            "kind": "config_evidence",
+                            "citation": "showcase:medical_records",
+                            "detail": "Fictional sample bucket has Public Access Block flags set to false.",
+                        }
+                    ],
+                    "model_relationships": [
+                        {
+                            "source_label": "prod-read-role",
+                            "etype": "CAN_ACCESS",
+                            "target_id": "arn:aws:s3:::customer-data",
+                            "evidence_kind": "modeled",
+                        }
+                    ],
+                    "unknowns": ["Showcase scenario is fictional and read-only; no repository or AWS account is connected."],
+                },
+                "source_ownership": {
+                    "worker": "source_ownership",
+                    "status": "completed",
+                    "authority_status": "resolved",
+                    "environment": "showcase",
+                    "accountable_owner": "fictional-data-owner@example.invalid",
+                    "code_reviewers": ["@fictional-platform"],
+                    "codeowners_authority": "code_reviewer_only",
+                    "intended_access": "private",
+                    "approved_service_readers": ["prod-read-role"],
+                },
+                "owner_decision": {
+                    "decision": "confirmed",
+                    "actor": "fictional-data-owner@example.invalid",
+                    "role": "data_owner",
+                    "intended_access": "private",
+                    "principal": "prod-read-role",
+                    "environment": "showcase",
+                    "decided_at": "2026-12-11T09:00:30Z",
+                },
+                "obligations": [
+                    {"id": "deny_public_access", "status": "pass", "basis": "modeled", "description": "Block public ACLs and policies (fictional preview)."},
+                    {"id": "preserve_approved_read", "status": "pass", "basis": "modeled", "principal": "prod-read-role", "description": "Preserve IAM reader prod-read-role (fictional preview)."},
+                    {"id": "deployment_continuity", "status": "pending", "basis": "live_required", "description": "Deployment verification is disabled in the public showcase."},
+                ],
+                "candidate": {
+                    "abstained": False,
+                    "tier_used": "T0",
+                    "generator_model": "showcase_preview",
+                },
+                "verification": {
+                    "passed": True,
+                    "eligible_for_pr": False,
+                    "outcome": "pass",
+                    "checks": {"showcase_preview": True},
+                    "reasons": ["Public showcase is read-only; connect a local engine to publish a real draft PR."],
+                },
+                "diff_artifact": {
+                    "diff_text": INITIAL_FINDINGS[0]["diff"]["after"],
+                    "diff_hash": "showcase-fictional-diff",
+                    "tracked_files": ["showcase/medical_records.tf"],
+                    "base_branch": "main",
+                    "base_sha": "showcase-fictional-rev1",
+                },
+                "timeline": [
+                    {"at": "2026-12-11T09:00:00Z", "revision": 1, "event": "run_created", "detail": "Fictional showcase workflow preview."},
+                    {"at": "2026-12-11T09:00:30Z", "revision": 2, "event": "owner_decision_recorded", "detail": "Fictional owner confirmed private access."},
+                    {"at": "2026-12-11T09:01:00Z", "revision": 3, "event": "verification_completed", "detail": "Fictional preview ready; writes disabled in showcase mode."},
+                ],
+                "tasks": [],
+                "effects": [],
+                "evidence_refs": [],
+            }
+        ]
+
+    def _workflow_idempotency_key(self, payload: Dict[str, Any]) -> Optional[str]:
+        hdr = (self.headers.get("Idempotency-Key") or "").strip()
+        if hdr:
+            return hdr[:128]
+        val = payload.get("idempotency_key")
+        return str(val).strip()[:128] if val else None
+
+    def _handle_workflow_get(self, url_path: str, query: Dict[str, List[str]]) -> None:
+        if get_runtime_mode() != "local_agent":
+            sim_runs = self._simulated_showcase_workflow_runs()
+            if url_path == "/api/workflows/templates":
+                from local_engine.workflow_store import DEFAULT_TEMPLATE_V1
+
+                self.send_json({"templates": [{"template_id": "s3-pab-remediation", "version": 1, "definition": DEFAULT_TEMPLATE_V1, "status": "published"}], "is_simulated": True})
+                return
+            if url_path == "/api/workflows/runs":
+                self.send_json({"runs": sim_runs, "workspace_id": "showcase", "is_simulated": True})
+                return
+            if url_path.startswith("/api/workflows/runs/"):
+                run_id = unquote(url_path[len("/api/workflows/runs/") :]).strip("/")
+                hit = next((r for r in sim_runs if r["run_id"] == run_id), None)
+                if hit:
+                    self.send_json(hit)
+                else:
+                    self.send_json({"error": "Simulated workflow run not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+
+        coord = STATE.workflow_coordinator()
+        if coord is None:
+            self.send_json({"error": "Workflow engine unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        ws_id = STATE.current_workspace_id()
+        requested_ws = (query.get("workspace_id") or [None])[0]
+        if requested_ws and requested_ws != ws_id:
+            self.send_json({"error": "Workspace access denied", "code": "WORKSPACE_FORBIDDEN"}, status=HTTPStatus.FORBIDDEN)
+            return
+
+        if url_path == "/api/workflows/templates":
+            self.send_json({"templates": coord.store.list_templates(), "workspace_id": ws_id})
+            return
+
+        if url_path == "/api/workflows/runs":
+            status_f = (query.get("status") or [None])[0]
+            finding_f = (query.get("finding_id") or [None])[0]
+            runs = coord.store.list_runs(workspace_id=ws_id, status=status_f, finding_id=finding_f)
+            self.send_json({"runs": runs, "workspace_id": ws_id, "is_simulated": False})
+            return
+
+        if url_path.startswith("/api/workflows/runs/"):
+            rest = url_path[len("/api/workflows/runs/") :].strip("/")
+            parts = rest.split("/")
+            run_id = unquote(parts[0])
+            try:
+                if len(parts) == 3 and parts[1] == "evidence":
+                    ev_id = unquote(parts[2])
+                    ev = coord.store.get_evidence(run_id, ev_id, workspace_id=ws_id)
+                    self.send_json(ev)
+                    return
+                if len(parts) == 1:
+                    run = coord.store.get_run(run_id, workspace_id=ws_id)
+                    self.send_json(run)
+                    return
+            except WorkspaceAccessError as exc:
+                self.send_json({"error": str(exc), "code": "WORKSPACE_FORBIDDEN"}, status=HTTPStatus.FORBIDDEN)
+                return
+            except WorkflowNotFoundError as exc:
+                self.send_json({"error": str(exc), "code": "NOT_FOUND"}, status=HTTPStatus.NOT_FOUND)
+                return
+
+        self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+    def _handle_workflow_post(self, url_path: str, payload: Dict[str, Any]) -> None:
+        if not self._require_local_agent():
+            return
+        coord = STATE.workflow_coordinator()
+        if coord is None:
+            self.send_json({"error": "Workflow engine unavailable"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        ws_id = STATE.current_workspace_id()
+        requested_ws = payload.get("workspace_id")
+        if requested_ws and requested_ws != ws_id:
+            self.send_json({"error": "Workspace access denied", "code": "WORKSPACE_FORBIDDEN"}, status=HTTPStatus.FORBIDDEN)
+            return
+        idem_key = self._workflow_idempotency_key(payload)
+
+        if url_path == "/api/workflows/templates/publish":
+            tid = str(payload.get("template_id") or "s3-pab-remediation")
+            defn = payload.get("definition")
+            if not isinstance(defn, dict):
+                self.send_json({"error": "definition object is required"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                tpl = coord.store.publish_template_version(tid, defn)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self.send_json({"success": True, "template": tpl}, status=HTTPStatus.CREATED)
+            return
+
+        if url_path == "/api/workflows/runs":
+            finding_id = str(payload.get("finding_id") or "").strip()
+            if not finding_id:
+                self.send_json({"error": "finding_id is required"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if not STATE.has_live_scan():
+                self.send_json({"error": "Run a scan before starting a remediation workflow."}, status=HTTPStatus.CONFLICT)
+                return
+            finding = STATE.get_finding(finding_id)
+            if not finding:
+                self.send_json({"error": f"Finding {finding_id!r} not found in current scan."}, status=HTTPStatus.NOT_FOUND)
+                return
+            raw_ctx = (STATE.remediation_ctx or {}).get("raw_findings") or {}
+            raw = raw_ctx.get(finding_id) or {}
+            merged_finding = dict(raw)
+            merged_finding.update(finding)
+            if raw.get("attributes"):
+                merged_finding["attributes"] = dict(raw["attributes"])
+            profile = str(payload.get("execution_profile") or "rules_only").strip()
+            advisory_rows = None
+            if STATE.source_mode == "aws" and isinstance(STATE.store, LocalStateStore):
+                try:
+                    adv_store = AdvisoryStore(STATE.store.db_path)
+                    advisory_rows = assess_assets(STATE.inventory, adv_store.latest(ws_id))
+                except Exception:
+                    advisory_rows = None
+            try:
+                run, created = coord.start_run(
+                    workspace_id=ws_id,
+                    finding=merged_finding,
+                    scan_id=STATE.scan_id,
+                    source_revision=(STATE.repo_meta or {}).get("commit_full") or (STATE.repo_meta or {}).get("commit") or STATE.scan_id,
+                    graph=STATE.graph,
+                    inventory=STATE.inventory,
+                    coverage=STATE.coverage,
+                    repo_meta=STATE.repo_meta,
+                    execution_profile=profile,
+                    idempotency_key=idem_key,
+                    advisory_rows=advisory_rows,
+                )
+            except WorkflowConflictError as exc:
+                self.send_json({"error": str(exc), "code": "CONFLICT"}, status=HTTPStatus.CONFLICT)
+                return
+            STATE.audit_append("workflow_run_started", {"run_id": run["run_id"], "template_version": run["template_version"], "created": created}, finding_id=finding_id, actor="operator")
+            self.send_json({"success": True, "created": created, "run": run}, status=HTTPStatus.CREATED if created else HTTPStatus.OK)
+            return
+
+        if not url_path.startswith("/api/workflows/runs/"):
+            self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+
+        rest = url_path[len("/api/workflows/runs/") :].strip("/")
+        parts = rest.split("/")
+        if len(parts) != 2:
+            self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+        run_id, action = unquote(parts[0]), parts[1]
+
+        try:
+            cached = coord.store.check_idempotency(run_id, action, idem_key, payload)
+            if cached is not None:
+                code, resp = cached
+                self.send_json(resp, status=code)
+                return
+        except WorkflowConflictError as exc:
+            self.send_json({"error": str(exc), "code": "IDEMPOTENCY_MISMATCH"}, status=HTTPStatus.CONFLICT)
+            return
+
+        try:
+            current_run = coord.store.get_run(run_id, workspace_id=ws_id)
+            expected_rev = int(payload.get("expected_revision", current_run["revision"]))
+            if action == "owner-decision":
+                run = coord.submit_owner_decision(
+                    run_id=run_id,
+                    workspace_id=ws_id,
+                    expected_revision=expected_rev,
+                    decision=str(payload.get("decision") or ""),
+                    actor=str(payload.get("actor") or ""),
+                    role=str(payload.get("role") or "data_owner"),
+                    intended_access=payload.get("intended_access"),
+                    principal=payload.get("principal"),
+                    environment=payload.get("environment"),
+                    expiry_days=int(payload.get("expiry_days") or 30),
+                    rationale=str(payload.get("rationale") or ""),
+                    execution_profile=payload.get("execution_profile"),
+                    graph_ctx=(STATE.remediation_ctx or {}).get("graph_ctx"),
+                )
+            elif action == "review-approve":
+                run = coord.approve_review(
+                    run_id=run_id,
+                    workspace_id=ws_id,
+                    expected_revision=expected_rev,
+                    reviewer=str(payload.get("reviewer") or "security-reviewer"),
+                    reviewer_role=str(payload.get("reviewer_role") or "security_reviewer"),
+                    diff_hash=str(payload.get("diff_hash") or ""),
+                    proposal_digest_val=str(payload.get("proposal_digest") or ""),
+                    destination_repo=payload.get("destination_repo"),
+                )
+            elif action == "publish":
+                run = coord.publish_draft(
+                    run_id=run_id,
+                    workspace_id=ws_id,
+                    expected_revision=expected_rev,
+                    reviewer=str(payload.get("reviewer") or "security-reviewer"),
+                    reviewer_role=str(payload.get("reviewer_role") or "security_reviewer"),
+                    publish_mode=str(payload.get("publish_mode") or "draft_pr"),
+                    allowlisted_repo=payload.get("allowlisted_repo"),
+                    api_base=payload.get("api_base"),
+                    revoked_reviewers=set(payload.get("revoked_reviewers") or []),
+                )
+                pub = run.get("publication") or {}
+                rem_st = "PR_OPENED" if pub.get("pr_url") else ("BRANCH_CREATED" if pub.get("branch") else "PATCH_EXPORTED")
+                STATE.set_remediation_status(run["finding_id"], rem_st, pub)
+                STATE.audit_append(f"workflow_{rem_st.lower()}", {"run_id": run_id, "branch": pub.get("branch"), "pr_url": pub.get("pr_url"), "commit_sha": pub.get("commit_sha")}, finding_id=run["finding_id"], actor=str(payload.get("reviewer") or "security-reviewer"))
+            elif action == "verify-source":
+                run = coord.verify_source_commit(
+                    run_id=run_id,
+                    workspace_id=ws_id,
+                    expected_revision=expected_rev,
+                    repo_source=payload.get("repo_source"),
+                    subpath=payload.get("subpath") or (STATE.repo_meta or {}).get("subpath"),
+                )
+                STATE.audit_append("workflow_source_verified", {"run_id": run_id, "source_verified": (run.get("closure") or {}).get("source_verified")}, finding_id=run["finding_id"], actor="argus-verifier")
+            elif action == "verify-deployment":
+                run = coord.verify_deployment(
+                    run_id=run_id,
+                    workspace_id=ws_id,
+                    expected_revision=expected_rev,
+                    deployed_commit=payload.get("deployed_commit"),
+                    provider_read=payload.get("provider_read"),
+                    simulated=_as_bool(payload.get("simulated", False)),
+                    actor=str(payload.get("actor") or "operator"),
+                )
+            elif action == "cancel":
+                run = coord.cancel_run(
+                    run_id=run_id,
+                    workspace_id=ws_id,
+                    expected_revision=expected_rev,
+                    actor=str(payload.get("actor") or "operator"),
+                    reason=str(payload.get("reason") or "Cancelled by operator"),
+                )
+            else:
+                self.send_json({"error": f"Unknown workflow action {action!r}"}, status=HTTPStatus.NOT_FOUND)
+                return
+        except WorkspaceAccessError as exc:
+            self.send_json({"error": str(exc), "code": "WORKSPACE_FORBIDDEN"}, status=HTTPStatus.FORBIDDEN)
+            return
+        except WorkflowNotFoundError as exc:
+            self.send_json({"error": str(exc), "code": "NOT_FOUND"}, status=HTTPStatus.NOT_FOUND)
+            return
+        except PermissionError as exc:
+            self.send_json({"error": str(exc), "code": "FORBIDDEN"}, status=HTTPStatus.FORBIDDEN)
+            return
+        except WorkflowConflictError as exc:
+            self.send_json({"error": str(exc), "code": "CONFLICT"}, status=HTTPStatus.CONFLICT)
+            return
+        except ValueError as exc:
+            self.send_json({"error": str(exc), "code": "BAD_REQUEST"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        resp_body = {"success": True, "run": run}
+        coord.store.save_idempotency(run_id, action, idem_key, payload, HTTPStatus.OK, resp_body)
+        self.send_json(resp_body)
 
 
 def run_server(host: Optional[str] = None, port: int = 8000):
