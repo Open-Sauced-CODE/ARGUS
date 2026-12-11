@@ -25,12 +25,14 @@ import {
 import {
   approveWorkflowReviewApi,
   cancelWorkflowRunApi,
+  checkWorkflowGitHubBaseApi,
   getFindings,
   getWorkflowEvidenceApi,
   getWorkflowRunApi,
   isLocalBackend,
   listWorkflowRunsApi,
   publishWorkflowDraftApi,
+  scanGithubRepoApi,
   startWorkflowRunApi,
   submitWorkflowOwnerDecisionApi,
   syncWorkflowPrApi,
@@ -38,7 +40,7 @@ import {
   verifyWorkflowDeploymentApi,
   verifyWorkflowSourceApi,
 } from '../api';
-import { iamFindings, WorkflowRun } from '../types';
+import { iamFindings, WorkflowRun, WorkflowTraceStep } from '../types';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useFindingsStore } from '../store/findingsStore';
 import { FooterTitleBlock } from '../components/layout/FooterTitleBlock';
@@ -77,6 +79,78 @@ function StatusPill({ status }: { status: string }) {
   );
 }
 
+function AgentRunActivity({ run, running }: { run: WorkflowRun; running: boolean }) {
+  const phases: Array<{ agent: string; steps: WorkflowTraceStep[] }> = [];
+  const trace = run.agent_trace ?? [];
+  for (const step of trace) {
+    const agent = step.step_id.startsWith('repair_model_') ? 'Repair Drafter' : step.agent;
+    const previous = phases[phases.length - 1];
+    if (previous?.agent === agent) previous.steps.push(step);
+    else phases.push({ agent, steps: [step] });
+  }
+  const active = [...trace].reverse().find(step => step.status === 'in_progress');
+  const investigationModel = run.investigation?.model_review?.model;
+  const repairModel = run.candidate?.tier_used === 'T1' ? run.candidate.generator_model : null;
+  if (!phases.length) return null;
+
+  return (
+    <section aria-labelledby="agent-run-activity" className="border border-ink-border bg-paper rounded-panel overflow-hidden">
+      <div className="flex flex-wrap justify-between gap-3 border-b border-ink-border px-4 py-3">
+        <h3 id="agent-run-activity" className="flex items-center gap-2 text-sm font-semibold text-ink">
+          <Sparkles className="h-4 w-4 text-peacock" aria-hidden="true" />
+          Agent orchestration &amp; thinking trace
+        </h3>
+        <p role="status" className="text-xs text-ink-muted">
+          {running ? (active ? `${active.agent} is working` : 'Waiting for the next step')
+            : run.status === 'awaiting_owner' ? 'Waiting for owner decision'
+            : run.status === 'ready_for_review' ? 'Waiting for diff review'
+            : `${trace.length} recorded steps`}
+        </p>
+        {run.status === 'ready_for_review' && (
+          <a href="#workflow-candidate" className="text-xs font-semibold text-peacock hover:underline">Review the frozen diff</a>
+        )}
+        {(investigationModel || repairModel || run.candidate?.fallback_reason) && (
+          <div className="flex w-full flex-wrap gap-x-4 gap-y-1 text-[12px] text-ink-muted">
+            {investigationModel && <span>Investigation model <code className="text-ink">{investigationModel}</code></span>}
+            {repairModel && <span>Repair model <code className="text-ink">{repairModel}</code></span>}
+            {run.candidate?.fallback_reason && <span>{run.candidate.fallback_reason}</span>}
+          </div>
+        )}
+      </div>
+      <ol className="divide-y divide-ink-border/60">
+        {phases.map(({ agent, steps }) => (
+          <li key={steps[0].step_id}>
+            <details open className="group px-4 py-3">
+              <summary className="flex list-none cursor-pointer items-center gap-2 text-[13px] font-semibold text-ink [&::-webkit-details-marker]:hidden">
+                <ChevronRight className="h-3.5 w-3.5 text-ink-muted group-open:rotate-90" aria-hidden="true" />
+                {agent}
+              </summary>
+              <ol className="mt-2 space-y-2 border-l border-ink-border pl-3 ml-1.5">
+                {steps.map(step => {
+                  const pending = step.status === 'in_progress' && running;
+                  const complete = step.status === 'completed';
+                  const bad = ['blocked', 'failed', 'unresolved'].includes(step.status);
+                  const Icon = pending ? Loader2 : complete ? CheckCircle2 : bad ? AlertTriangle : Clock;
+                  return (
+                    <li key={step.step_id} className={`rounded-control border px-3 py-2 ${pending ? 'border-peacock/40 bg-peacock/5' : 'border-ink-border/60 bg-mist/30'}`}>
+                      <div className="flex items-start gap-2 text-[12px]">
+                        <Icon aria-hidden="true" className={`h-3.5 w-3.5 flex-none mt-0.5 ${pending ? 'text-peacock motion-safe:animate-spin' : complete ? 'text-verdigris' : bad ? 'text-garnet' : 'text-ink-muted'}`} />
+                        <span className="sr-only">{pending ? 'Running' : complete ? 'Completed' : bad ? step.status : 'Pending'}</span>
+                        <span className="font-medium text-ink">{step.thought || step.title}</span>
+                      </div>
+                      {step.observation && <p className="mt-1 pl-5 break-words text-[11.5px] text-ink-muted">{step.observation}</p>}
+                    </li>
+                  );
+                })}
+              </ol>
+            </details>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 export const WorkflowsPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const { runtimeTarget, serverHealth, workspaceRevision, lastScan, tenant } = useWorkspaceStore();
@@ -97,14 +171,16 @@ export const WorkflowsPage: React.FC = () => {
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
+  const [githubBase, setGitHubBase] = useState<{
+    runId: string;
+    result: Awaited<ReturnType<typeof checkWorkflowGitHubBaseApi>>;
+  } | null>(null);
 
   // Start run controls
   const [startFindingId, setStartFindingId] = useState<string>(initialFindingParam);
   const [profileChoice, setProfileChoice] = useState<'rules_only' | 'ollama' | null>(null);
   const lastSyncedOwner = useRef('');
   const lastSyncedReview = useRef('');
-  const candidateSection = useRef<HTMLDivElement>(null);
-  const previousRun = useRef<{ id: string; status: string } | null>(null);
   const [ollamaPolicyEnabled, setOllamaPolicyEnabled] = useState(true);
   const [ollamaReady, setOllamaReady] = useState(false);
   const [reasoningModel, setReasoningModel] = useState<string | null>(null);
@@ -182,14 +258,6 @@ export const WorkflowsPage: React.FC = () => {
         detail.source_ownership?.code_reviewers?.[0]?.replace(/^@/, '') || 'security-reviewer');
       setAllowlistedRepo(mapping.repo_owner && mapping.repo_name ? mapping.repo_owner + '/' + mapping.repo_name : '');
     }
-    if (detail.status === 'ready_for_review' && previousRun.current?.id === detail.run_id &&
-        previousRun.current.status === 'drafting') {
-      candidateSection.current?.scrollIntoView({
-        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
-        block: 'start',
-      });
-    }
-    previousRun.current = { id: detail.run_id, status: detail.status };
   }, [selectedRun, selectedRunId]);
 
   useEffect(() => {
@@ -213,8 +281,9 @@ export const WorkflowsPage: React.FC = () => {
   }, [selectedRunId, runtimeTarget, workspaceRevision]);
 
   const pollingRun = selectedRun?.run_id === selectedRunId ? selectedRun : null;
+  const publishing = actionBusy === 'publish_draft_pr' || actionBusy === 'publish_local_branch';
   const isRunThinking = Boolean(pollingRun && !pollingRun.is_simulated &&
-    ['queued', 'investigating', 'drafting'].includes(pollingRun.status));
+    (publishing || ['queued', 'investigating', 'drafting'].includes(pollingRun.status)));
 
   useEffect(() => {
     if (!isRunThinking || !selectedRunId) return;
@@ -225,21 +294,21 @@ export const WorkflowsPage: React.FC = () => {
         const fresh = await getWorkflowRunApi(selectedRunId);
         if (cancelled) return;
         setSelectedRun(current => current?.run_id === fresh.run_id && current.revision > fresh.revision ? current : fresh);
-        if (!['queued', 'investigating', 'drafting'].includes(fresh.status)) {
+        if (!publishing && !['queued', 'investigating', 'drafting'].includes(fresh.status)) {
           await loadRuns();
           return;
         }
       } catch {
         // A transient connection failure is retried without changing the selected run.
       }
-      if (!cancelled) timer = window.setTimeout(poll, 400);
+      if (!cancelled) timer = window.setTimeout(poll, 220);
     }
-    timer = window.setTimeout(poll, 400);
+    timer = window.setTimeout(poll, 220);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [isRunThinking, selectedRunId, loadRuns]);
+  }, [isRunThinking, publishing, selectedRunId, loadRuns]);
 
   useEffect(() => {
     if (initialFindingParam) {
@@ -350,6 +419,57 @@ export const WorkflowsPage: React.FC = () => {
     }
   };
 
+  const handleCheckGitHubBase = async () => {
+    if (!selectedRun) return;
+    setActionBusy('github_base');
+    setActionErr(null);
+    try {
+      setGitHubBase({ runId: selectedRun.run_id, result: await checkWorkflowGitHubBaseApi(selectedRun.run_id) });
+    } catch (err: any) {
+      setActionErr(err?.message || 'Could not read the GitHub base branch.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleScanGitHubBase = async () => {
+    const artifact = selectedRun?.diff_artifact;
+    if (!selectedRun || !artifact?.repo_owner || !artifact.repo_name) return;
+    setActionBusy('scan_github_base');
+    setActionErr(null);
+    setActionMsg(null);
+    const branch = artifact.base_branch || selectedRun.repo_meta?.base_branch || 'main';
+    try {
+      await scanGithubRepoApi({
+        repoUrl: /^ssh:\/\/|^git@github\.com:/i.test(artifact.repo_url ?? '') && artifact.repo_url
+          ? artifact.repo_url
+          : `https://github.com/${encodeURIComponent(artifact.repo_owner)}/${encodeURIComponent(artifact.repo_name)}.git`,
+        branch,
+        subpath: selectedRun.repo_meta?.subpath || undefined,
+        region: tenant.region,
+      });
+      const matches = useFindingsStore.getState().findings.filter(f => f.rule_id === selectedRun.rule_id &&
+        (selectedRun.resource_address ? f.resource_address === selectedRun.resource_address : f.resource_id === selectedRun.resource_id) &&
+        (!selectedRun.resource_name || f.resource_name === selectedRun.resource_name));
+      setSelectedRun(null);
+      setStartFindingId(matches.length === 1 ? matches[0].finding_id : '');
+      setSearchParams(prev => {
+        const next = new URLSearchParams(prev);
+        next.delete('run');
+        next.delete('finding');
+        if (matches.length === 1) next.set('finding', matches[0].finding_id);
+        return next;
+      }, { replace: true });
+      setActionMsg(matches.length === 1
+        ? `Scanned GitHub ${branch}. The matching finding is selected for a fresh workflow.`
+        : `Scanned GitHub ${branch}. Select a finding from the refreshed scan.`);
+    } catch (err: any) {
+      setActionErr(err?.message || 'Could not scan the GitHub base branch.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
   const handlePublish = async (mode: 'draft_pr' | 'local_branch' | 'patch_export') => {
     if (!selectedRun) return;
     setActionBusy(`publish_${mode}`);
@@ -364,7 +484,9 @@ export const WorkflowsPage: React.FC = () => {
         allowlisted_repo: allowlistedRepo || undefined,
       });
       setSelectedRun(res.run);
-      setActionMsg(
+      if (res.run.publication?.error && !res.run.publication.pr_url) {
+        setActionErr(res.run.publication.error);
+      } else setActionMsg(
         res.run.publication?.pr_url
           ? `Draft PR opened: ${res.run.publication.pr_url}`
           : res.run.publication?.branch
@@ -375,7 +497,10 @@ export const WorkflowsPage: React.FC = () => {
     } catch (err: any) {
       setActionErr(err?.message || 'Publication failed.');
       const fresh = await getWorkflowRunApi(selectedRun.run_id).catch(() => null);
-      if (fresh) setSelectedRun(current => current?.run_id === fresh.run_id ? fresh : current);
+      if (fresh) {
+        setSelectedRun(current => current?.run_id === fresh.run_id ? fresh : current);
+        setRuns(current => current.map(run => run.run_id === fresh.run_id ? fresh : run));
+      }
     } finally {
       setActionBusy(null);
     }
@@ -520,6 +645,11 @@ export const WorkflowsPage: React.FC = () => {
 
   const bucketNodeId = selectedRun?.investigation?.affected_resource?.bucket_node_id || '';
   const resourceName = selectedRun?.resource_name || selectedRun?.investigation?.affected_resource?.resource_name || '';
+  const checkedBase = githubBase && githubBase.runId === selectedRun?.run_id ? githubBase.result : null;
+  const ownsGitHubDestination = Boolean(selectedRun?.diff_artifact?.repo_owner && selectedRun.diff_artifact.repo_name);
+  const staleReason = [...(selectedRun?.timeline ?? [])].reverse().find(
+    event => event.event === 'base_commit_drifted' || event.event === 'proposal_stale'
+  );
 
   return (
     <div className="w-full space-y-6">
@@ -675,7 +805,7 @@ export const WorkflowsPage: React.FC = () => {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[11.5px] text-ink font-semibold truncate">{r.run_id}</span>
-                      <StatusPill status={r.status} />
+                      <StatusPill status={active ? selectedRun?.status ?? r.status : r.status} />
                     </div>
                     <p className="text-[13px] font-medium text-ink truncate">
                       {r.resource_name || r.finding_id}
@@ -775,8 +905,19 @@ export const WorkflowsPage: React.FC = () => {
                 )}
 
                 {selectedRun.status === 'stale' && (
-                  <div role="status" className="p-2.5 bg-garnet/10 border border-garnet/30 rounded-control text-[12px] text-garnet">
-                    Proposal marked stale because the base commit or artifact digest changed after review. Re-confirm owner intent below or start a fresh run from the latest scan.
+                  <div role="status" className="p-2.5 bg-garnet/10 border border-garnet/30 rounded-control text-[12px] text-garnet space-y-1">
+                    <p className="font-semibold">Publication blocked</p>
+                    <p>{staleReason?.detail || 'The reviewed base commit or diff changed.'}</p>
+                    <p>{staleReason?.event === 'base_commit_drifted'
+                      ? 'Scan the current destination branch, start a fresh run, and approve its diff before opening a draft PR.'
+                      : 'Refresh the proposal and review the new diff before dispatch.'}</p>
+                    {ownsGitHubDestination && staleReason?.event === 'base_commit_drifted' && (
+                      <button type="button" onClick={handleScanGitHubBase} disabled={actionBusy !== null}
+                        className="inline-flex items-center gap-1.5 rounded-control border border-garnet/30 bg-paper px-3 py-1.5 font-semibold disabled:opacity-50">
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {actionBusy === 'scan_github_base' ? 'Scanning GitHub...' : 'Scan GitHub base'}
+                      </button>
+                    )}
                   </div>
                 )}
                 {selectedRun.status === 'failed' && selectedRun.worker_error && (
@@ -795,15 +936,20 @@ export const WorkflowsPage: React.FC = () => {
                   <div className={`p-2.5 rounded-control border text-[12px] ${selectedRun.publication?.pr_url ? 'border-peacock/40 bg-peacock/5' : 'border-ink-border/60 bg-mist/40'}`}>
                     <div className="font-semibold text-ink flex items-center gap-1.5">
                       <GitPullRequest className="w-3.5 h-3.5 text-peacock" />
-                      <span>Draft PR opened</span>
+                      <span>{selectedRun.publication?.pr_url ? 'Draft PR opened' : 'Draft PR'}</span>
                     </div>
                     <p className="text-[11px] text-ink-muted mt-0.5">
                       {selectedRun.publication?.pr_url
                         ? `PR #${selectedRun.publication.pr_number || ''} (${selectedRun.publication.draft ? 'draft=true' : 'open'})`
+                        : selectedRun.status === 'stale'
+                        ? 'Blocked by stale proposal'
                         : selectedRun.publication?.branch_pushed
-                        ? 'Branch pushed (awaiting PR)'
+                        ? 'Branch pushed. Draft PR pending.'
                         : 'Pending review & dispatch'}
                     </p>
+                    {selectedRun.publication?.error && !selectedRun.publication.pr_url && (
+                      <p className="mt-1 text-[11px] text-garnet">{selectedRun.publication.error}</p>
+                    )}
                   </div>
                   <div className={`p-2.5 rounded-control border text-[12px] ${selectedRun.closure?.source_verified ? 'border-verdigris/40 bg-verdigris/5' : 'border-ink-border/60 bg-mist/40'}`}>
                     <div className="font-semibold text-ink flex items-center gap-1.5">
@@ -832,85 +978,12 @@ export const WorkflowsPage: React.FC = () => {
                     </p>
                   </div>
                 </div>
+
               </div>
 
-              {/* Live Agent Orchestration & Thinking Trace */}
-              {(selectedRun.agent_trace || []).length > 0 && (
-                <div
-                  aria-label="Agent orchestration thinking trace"
-                  className="p-4 border border-ink-border rounded-panel bg-paper space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-[13.5px] font-semibold text-ink flex items-center gap-2">
-                      {isRunThinking ? (
-                        <Loader2 className="w-4 h-4 text-peacock animate-spin" />
-                      ) : (
-                        <Sparkles className="w-4 h-4 text-peacock" />
-                      )}
-                      <span>Agent orchestration &amp; thinking trace</span>
-                    </h3>
-                    <span className="font-mono text-[11px] text-ink-muted">
-                      {isRunThinking ? 'Live steps streaming...' : `${(selectedRun.agent_trace || []).length} steps traced · safe structured output`}
-                    </span>
-                  </div>
+              <AgentRunActivity run={selectedRun} running={isRunThinking} />
 
-                  <div className="space-y-2">
-                    {(selectedRun.agent_trace || []).map((step) => {
-                      const active = step.status === 'in_progress';
-                      const done = step.status === 'completed';
-                      const bad = step.status === 'failed' || step.status === 'blocked';
-                      return (
-                        <div
-                          key={step.step_id}
-                          className={`p-3 rounded-control border transition-colors ${
-                            active
-                              ? 'border-peacock bg-peacock/5'
-                              : bad
-                              ? 'border-garnet/30 bg-garnet/5'
-                              : done
-                              ? 'border-ink-border/60 bg-mist/25'
-                              : 'border-saffron/40 bg-saffron/10'
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              {active ? (
-                                <Loader2 className="w-3.5 h-3.5 text-peacock animate-spin flex-shrink-0" />
-                              ) : done ? (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-verdigris flex-shrink-0" />
-                              ) : bad ? (
-                                <AlertTriangle className="w-3.5 h-3.5 text-garnet flex-shrink-0" />
-                              ) : (
-                                <Clock className="w-3.5 h-3.5 text-ink-muted flex-shrink-0" />
-                              )}
-                              <span className="px-1.5 py-0.5 rounded bg-paper border border-ink-border/70 font-mono text-[10.5px] font-semibold text-peacock">
-                                {step.agent}
-                              </span>
-                              <span className="text-[12.5px] font-semibold text-ink">{step.title}</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              {step.tool && (
-                                <span className="font-mono text-[10px] text-ink-faint px-1.5 py-0.5 rounded bg-paper border border-ink-border/50">
-                                  {step.tool}
-                                </span>
-                              )}
-                              <StatusPill status={step.status} />
-                            </div>
-                          </div>
-                          <p className="text-[12px] text-ink mt-1.5 pl-5">{step.thought}</p>
-                          {step.observation && (
-                            <p className="text-[11.5px] text-ink-muted font-mono mt-1 pl-5">
-                              → {step.observation}
-                            </p>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* 1. Parallel Specialist Workers */}
+              {/* Investigation and source evidence */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="p-4 border border-ink-border rounded-panel bg-paper space-y-2.5">
                   <div className="flex items-center justify-between">
@@ -1052,7 +1125,7 @@ export const WorkflowsPage: React.FC = () => {
                   (selectedRun.status === 'queued' || selectedRun.status === 'investigating') && (
                     <div className="flex items-center gap-2 p-2.5 rounded-control border border-peacock/30 bg-peacock/5 text-[12px] text-peacock">
                       <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
-                      <span>Waiting for parallel investigation &amp; source/ownership workers to finish joining evidence...</span>
+                      <span>Waiting for the investigation and ownership checks to finish.</span>
                     </div>
                   )}
 
@@ -1145,7 +1218,7 @@ export const WorkflowsPage: React.FC = () => {
 
               {/* 3. Side-by-Side Obligations, Exact Diff & Independent Verification */}
               {(selectedRun.obligations || selectedRun.candidate || selectedRun.diff_artifact) && (
-                <div ref={candidateSection} className="p-4 border border-ink-border rounded-panel bg-paper space-y-4">
+                <div id="workflow-candidate" className="scroll-mt-20 p-4 border border-ink-border rounded-panel bg-paper space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-[13.5px] font-semibold text-ink flex items-center gap-2">
                       <Cpu className="w-4 h-4 text-peacock" />
@@ -1288,6 +1361,29 @@ export const WorkflowsPage: React.FC = () => {
                     </label>
                   </div>
 
+                  {ownsGitHubDestination && (canApprove || canPublish) && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-control border border-ink-border bg-mist/30 p-2.5 text-xs">
+                      <span className="font-medium text-ink">GitHub {selectedRun.diff_artifact?.base_branch || 'main'}</span>
+                      {checkedBase && (
+                        <span role="status" className={checkedBase.matches ? 'text-verdigris' : 'text-garnet'}>
+                          {checkedBase.matches
+                            ? `GitHub matches the reviewed commit ${checkedBase.pinned_sha.slice(0, 12)}.`
+                            : `Scanned ${checkedBase.pinned_sha.slice(0, 12)}. GitHub is at ${checkedBase.remote_sha.slice(0, 12)}.`}
+                        </span>
+                      )}
+                      <button type="button" disabled={actionBusy !== null} onClick={handleCheckGitHubBase}
+                        className="font-semibold text-peacock hover:underline disabled:opacity-50">
+                        {actionBusy === 'github_base' ? 'Checking GitHub...' : 'Check GitHub base'}
+                      </button>
+                      {checkedBase?.matches === false && (
+                        <button type="button" disabled={actionBusy !== null} onClick={handleScanGitHubBase}
+                          className="font-semibold text-peacock hover:underline disabled:opacity-50">
+                          {actionBusy === 'scan_github_base' ? 'Scanning GitHub...' : 'Scan GitHub base'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center gap-2.5">
                     {canApprove && (
                       <button
@@ -1303,7 +1399,7 @@ export const WorkflowsPage: React.FC = () => {
 
                     <button
                       type="button"
-                      disabled={!canPublish || actionBusy !== null}
+                      disabled={!canPublish || checkedBase?.matches === false || actionBusy !== null}
                       onClick={() => handlePublish('draft_pr')}
                       title={!canPublish ? 'Requires passing verification and frozen diff approval first' : 'Push isolated branch and open real GitHub Draft PR'}
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-control bg-forest text-paper text-xs font-semibold hover:opacity-95 disabled:opacity-40"

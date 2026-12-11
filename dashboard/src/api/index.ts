@@ -1376,6 +1376,13 @@ export async function getWorkflowRunApi(runId: string): Promise<WorkflowRun> {
   });
 }
 
+export async function checkWorkflowGitHubBaseApi(runId: string) {
+  return apiJson<{ base_branch: string; pinned_sha: string; remote_sha: string; matches: boolean }>(
+    `/api/workflows/runs/${encodeURIComponent(runId)}/github-base`,
+    { label: 'GitHub base check' },
+  );
+}
+
 export async function getWorkflowEvidenceApi(runId: string, evidenceId: string): Promise<any> {
   return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}`, {
     label: 'Workflow evidence',
@@ -1487,7 +1494,7 @@ export async function verifyWorkflowSourceApi(
 
 export async function syncWorkflowPrApi(
   runId: string,
-  payload?: { expected_revision?: number; repo_source?: string; subpath?: string; api_base?: string }
+  payload?: { expected_revision?: number; repo_source?: string; subpath?: string }
 ): Promise<{ success: boolean; run: WorkflowRun; pr_status?: Record<string, any> }> {
   const res = await apiJson<{ success: boolean; run: WorkflowRun; pr_status?: Record<string, any> }>(
     `/api/workflows/runs/${encodeURIComponent(runId)}/sync-pr`,

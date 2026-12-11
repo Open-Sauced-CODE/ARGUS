@@ -16,6 +16,14 @@ SPECIALIST_MODEL = "argus-m1-sft"
 APPROVED_REASONERS = {PRIMARY_MODEL, "gemma4:e2b", "llama3.2:3b"}
 MAX_STEPS = 4
 RUNTIME_VERSION = "workflow-agent-v1"
+ACTION_LABELS = {
+    "query_graph_neighbors": "Checked graph relationships and modeled readers",
+    "read_ownership_context": "Checked tracked source and owner authority",
+    "open_policy_context": "Checked the repair contract and owner-approved inputs",
+    "evidence_reviewed": "Scoped evidence reviewed",
+    "needs_review": "Flagged evidence for human review",
+    "abstain": "Deferred this repair for human review",
+}
 
 
 def reasoning_model(status: dict[str, Any] | None = None) -> str | None:
@@ -82,7 +90,7 @@ def consult(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Local agent deadline exceeded")
-        trace(step, "in_progress", f"Waiting for {model} to choose a bounded action.")
+        trace(step, "in_progress", f"{model} is evaluating the evidence available at this step.")
         available = [name for name in inspections if name not in used]
         if step == MAX_STEPS:
             permitted = list(decisions)
@@ -99,6 +107,9 @@ def consult(
             action = reply.get("action")
             if set(reply) != {"action"} or not isinstance(action, str) or action not in permitted:
                 raise ValueError("Ollama returned an unsupported action")
+        except OSError:
+            trace(step, "failed", f"Could not complete this request to {model}.")
+            raise
         except (ValueError, KeyError, TypeError):
             trace(step, "failed", "The response did not match the action contract.")
             if corrected or step == MAX_STEPS:
@@ -110,11 +121,11 @@ def consult(
             })
             continue
         if action in decisions:
-            trace(step, "completed", f"Model selected {action}.")
+            trace(step, "completed", ACTION_LABELS.get(action, f"Selected repair: {action.replace('_', ' ')}."))
             return action
         used.add(action)
         observation = inspections[action]()
-        trace(step, "completed", f"Inspected {action}.")
+        trace(step, "completed", ACTION_LABELS.get(action, f"Inspected {action.replace('_', ' ')}."))
         messages.extend([
             {"role": "assistant", "content": json.dumps(reply)},
             {"role": "user", "content": json.dumps({"inspection": action, "observation": observation})},

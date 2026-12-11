@@ -148,9 +148,10 @@ def resolve_base_commit(
     base_branch: Optional[str] = None,
     *,
     remote: str = "origin",
-    fetch: bool = False,
+    remote_only: bool = False,
+    remote_location: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resolve the immutable base commit SHA for `base_branch` without modifying the working tree."""
+    """Resolve the base SHA from the live remote or the local branch, without changing refs."""
     root = Path(repo_root).resolve()
     info = inspect_repo_revision(root, remote=remote)
     target_branch = (base_branch or info.get("branch") or "").strip()
@@ -161,14 +162,21 @@ def resolve_base_commit(
         else:
             target_branch = "main"
 
-    if fetch and info.get("remote_url"):
-        _git(root, "fetch", remote, f"refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}", timeout=PUSH_TIMEOUT)
+    if remote_only:
+        if not info.get("remote_url"):
+            raise RuntimeError("Connect a GitHub repository before opening a draft pull request.")
+        ref = f"refs/heads/{target_branch}"
+        try:
+            cp = _git(root, "ls-remote", "--exit-code", "--heads", "--", remote_location or remote, ref,
+                      timeout=GIT_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Timed out reading GitHub base branch {target_branch!r}. Check the connection and retry.") from exc
+        match = re.fullmatch(r"([0-9a-f]{40,64})\s+" + re.escape(ref), _out(cp))
+        if cp.returncode != 0 or not match:
+            raise RuntimeError(f"Could not read GitHub base branch {target_branch!r}. Check the branch, connection, and Git credentials.")
+        return {**info, "base_branch": target_branch, "base_sha": match[1]}
 
-    refs_order = (
-        (f"refs/remotes/{remote}/{target_branch}", f"refs/heads/{target_branch}", "HEAD")
-        if fetch
-        else (f"refs/heads/{target_branch}", f"refs/remotes/{remote}/{target_branch}", "HEAD")
-    )
+    refs_order = (f"refs/heads/{target_branch}", f"refs/remotes/{remote}/{target_branch}", "HEAD")
     base_sha = None
     for ref in refs_order:
         cp = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
@@ -183,6 +191,21 @@ def resolve_base_commit(
         "base_branch": target_branch,
         "base_sha": base_sha,
     }
+
+
+def read_publish_base(repo_root: Path, base_branch: str, *, api_base: Optional[str] = None) -> Dict[str, Any]:
+    """Check the branch in the same repository that would receive the PR branch."""
+    push_url = _git(repo_root, "remote", "get-url", "--push", "origin")
+    fetch_url = _git(repo_root, "remote", "get-url", "origin")
+    fetch_repo = github_repo_from_remote(_out(fetch_url))
+    push_repo = github_repo_from_remote(_out(push_url))
+    if not api_base and (
+        not fetch_repo or not push_repo or tuple(map(str.lower, fetch_repo)) != tuple(map(str.lower, push_repo))
+    ):
+        raise RuntimeError("The GitHub fetch and push destinations must point to the same repository.")
+    # An injected API used with a local bare Git repository may use a separate push URL.
+    remote_location = _out(push_url) if api_base and push_url.returncode == 0 else None
+    return resolve_base_commit(repo_root, base_branch, remote_only=True, remote_location=remote_location)
 
 
 def _patch_files_from_diff(patch_text: str) -> List[str]:

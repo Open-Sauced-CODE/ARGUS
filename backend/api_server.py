@@ -5613,6 +5613,10 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
             parts = rest.split("/")
             run_id = unquote(parts[0])
             try:
+                if len(parts) == 2 and parts[1] == "github-base":
+                    run = coord.store.get_run(run_id, workspace_id=ws_id)
+                    self.send_json(coord.github_base_status(run, api_base=os.environ.get("ARGUS_GITHUB_API_URL")))
+                    return
                 if len(parts) == 3 and parts[1] == "evidence":
                     ev_id = unquote(parts[2])
                     ev = coord.store.get_evidence(run_id, ev_id, workspace_id=ws_id)
@@ -5627,6 +5631,9 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 return
             except WorkflowNotFoundError as exc:
                 self.send_json({"error": str(exc), "code": "NOT_FOUND"}, status=HTTPStatus.NOT_FOUND)
+                return
+            except WorkflowConflictError as exc:
+                self.send_json({"error": str(exc), "code": "CONFLICT"}, status=HTTPStatus.CONFLICT)
                 return
 
         self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -5810,7 +5817,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                     reviewer_role=str(payload.get("reviewer_role") or "security_reviewer"),
                     publish_mode=str(payload.get("publish_mode") or "draft_pr"),
                     allowlisted_repo=payload.get("allowlisted_repo"),
-                    api_base=payload.get("api_base"),
+                    api_base=os.environ.get("ARGUS_GITHUB_API_URL"),
                     revoked_reviewers=set(payload.get("revoked_reviewers") or []),
                 )
                 pub = run.get("publication") or {}
@@ -5831,7 +5838,7 @@ class ArgusAppHandler(SimpleHTTPRequestHandler):
                 run, pr_sync_info = coord.sync_pr_status(
                     run_id=run_id,
                     workspace_id=ws_id,
-                    api_base=payload.get("api_base"),
+                    api_base=os.environ.get("ARGUS_GITHUB_API_URL"),
                     repo_source=payload.get("repo_source"),
                     subpath=payload.get("subpath") or (STATE.repo_meta or {}).get("subpath"),
                 )

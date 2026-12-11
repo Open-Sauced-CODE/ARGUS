@@ -19,6 +19,7 @@ from local_engine.github_pr import (
     inspect_repo_revision,
     prepare_isolated_commit,
     push_and_open_draft_pr,
+    read_publish_base,
     resolve_base_commit,
     strip_patch_header,
     verify_pr_branch_source_rescan,
@@ -843,6 +844,8 @@ def _draft_repair_candidate(
             sft_ready = bool(o_status.get("running") and o_status.get("argus_sft_ready"))
             if sft_ready:
                 model_digest = _get_ollama_model_digest(APPROVED_OLLAMA_MODEL, o_status)
+                trace = model_trace or (lambda *_: None)
+                trace(1, "in_progress", f"{APPROVED_OLLAMA_MODEL} is drafting a Public Access Block repair from the scoped inputs.")
                 try:
                     if ollama_generator is not None:
                         candidates = ollama_generator(sanitized, APPROVED_OLLAMA_MODEL)
@@ -871,12 +874,14 @@ def _draft_repair_candidate(
                     patch_ir = valid_candidate
                     tier_used = "T1"
                     generator_model = APPROVED_OLLAMA_MODEL
+                    trace(1, "completed", f"{APPROVED_OLLAMA_MODEL} returned a proposal that passed the repair contract.")
                 else:
                     if not fallback_reason:
                         fallback_reason = (
                             f"Ollama {APPROVED_OLLAMA_MODEL} produced no contract-valid Patch-IR; "
                             "fell back to deterministic T0 template."
                         )
+                    trace(1, "unresolved", fallback_reason)
             else:
                 fallback_reason = (
                     f"Approved local model {APPROVED_OLLAMA_MODEL} is unavailable; "
@@ -1271,7 +1276,7 @@ class WorkflowCoordinator:
         async_mode: bool = False,
         step_delay_sec: float = 0.0,
     ) -> Tuple[Dict[str, Any], bool]:
-        """Create a workflow run and execute parallel Investigation & Source/Ownership workers."""
+        """Create a workflow run and execute Investigation and Source/Ownership in sequence."""
         if execution_profile not in ("rules_only", "ollama"):
             execution_profile = "rules_only"
 
@@ -1314,6 +1319,7 @@ class WorkflowCoordinator:
                     "repo_url": repo_url,
                     "base_branch": base_branch or "main",
                     "base_sha": base_sha,
+                    "subpath": repo_info.get("subpath"),
                 },
                 "finding_snapshot": {
                     "finding_id": finding["finding_id"],
@@ -1333,13 +1339,13 @@ class WorkflowCoordinator:
                     {
                         "step_id": "coord_scope",
                         "agent": "Coordinator",
-                        "title": "Pin workspace revision & spawn read-only workers",
+                        "title": "Pin workspace revision",
                         "status": "completed",
                         "thought": (
                             f"Pinned {finding['rule_id']} on {res_label} to revision {pinned_rev[:12]} "
                             f"({node_count} graph nodes, {edge_count} edges, {len(inventory or [])} inventory resources)."
                         ),
-                        "observation": f"Profile={execution_profile}; dispatching parallel read-only branches.",
+                        "observation": f"Profile={execution_profile}; starting the investigation.",
                         "tool": "workflow_store.create_run",
                         "started_at": _now_iso(),
                         "updated_at": _now_iso(),
@@ -1367,24 +1373,12 @@ class WorkflowCoordinator:
             workspace_id,
             step_id="investigation",
             agent="Investigation Worker",
-            title="Inspect graph edges, IAM readers & exposure posture",
+            title="Inspect graph relationships",
             status="in_progress",
             thought=f"Traversing {edge_count} modeled graph edges reaching {res_label} and parsing resource attributes...",
             tool="run_investigation_worker",
             status_override="investigating" if async_mode else None,
         )
-        self._trace(
-            run_id,
-            workspace_id,
-            step_id="source_ownership",
-            agent="Source & Ownership Worker",
-            title="Resolve git commit provenance, CODEOWNERS & data authority",
-            status="in_progress",
-            thought=f"Verifying tracked source path ({Path(str(src_file)).name if src_file else 'none'}) at commit {pinned_rev[:12]} and scanning manifests...",
-            tool="run_source_ownership_worker",
-            status_override="investigating" if async_mode else None,
-        )
-
         if async_mode:
             t = threading.Thread(
                 target=self._execute_workers_and_join_safe,
@@ -1439,14 +1433,14 @@ class WorkflowCoordinator:
                 ws,
                 step_id="evidence_join",
                 agent="Coordinator",
-                title="Parallel branch execution failed",
+                title="Investigation workflow failed",
                 status="failed",
                 thought=f"Background worker execution encountered an error: {exc}",
                 tool="coordinator",
             )
             try:
                 latest = self.store.get_run(run["run_id"], workspace_id=ws)
-                if latest["status"] == "drafting" and latest["revision"] == run["revision"]:
+                if latest["status"] == "investigating" and latest["revision"] == run["revision"]:
                     self.store.transition_run(
                         run["run_id"],
                         workspace_id=ws,
@@ -1480,163 +1474,75 @@ class WorkflowCoordinator:
         if step_delay_sec > 0:
             time.sleep(step_delay_sec)
         lease_secs = max(1, int(round(float(worker_timeout_sec))))
-        t_inv = self.store.create_task(run_id, node_id="investigation", expected_run_revision=run["revision"], lease_owner="investigation-worker", lease_seconds=lease_secs)
-        t_src = self.store.create_task(run_id, node_id="source_ownership", expected_run_revision=run["revision"], lease_owner="source-ownership-worker", lease_seconds=lease_secs)
-
-        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="argus-wf")
+        workers = (
+            (
+                "investigation", "Investigation Worker", "Inspect graph relationships",
+                "Inspecting resource exposure, modeled readers, and scanner evidence.",
+                run_investigation_worker,
+                dict(finding=finding, graph=graph, inventory=inventory, source_revision=pinned_rev,
+                     coverage=coverage, advisory_rows=advisory_rows),
+            ),
+            (
+                "source_ownership", "Source & Ownership Worker", "Find the tracked file and accountable owner",
+                f"Checking source and ownership metadata at {pinned_rev[:12]}.",
+                run_source_ownership_worker,
+                dict(finding=finding, inventory=inventory, repo_root=repo_root, base_branch=base_branch or "main",
+                     base_sha=base_sha, repo_url=repo_url),
+            ),
+        )
+        results: Dict[str, Any] = {}
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="argus-wf")
+        # A timed-out synchronous worker can finish in its thread, but its result is never admitted.
         timed_out = False
         try:
-            f_inv = pool.submit(
-                run_investigation_worker,
-                finding=finding,
-                graph=graph,
-                inventory=inventory,
-                source_revision=pinned_rev,
-                coverage=coverage,
-                advisory_rows=advisory_rows,
-            )
-            f_src = pool.submit(
-                run_source_ownership_worker,
-                finding=finding,
-                inventory=inventory,
-                repo_root=repo_root,
-                base_branch=base_branch or "main",
-                base_sha=base_sha,
-                repo_url=repo_url,
-            )
-            inv_err: Optional[str] = None
-            src_err: Optional[str] = None
-            inv_out: Optional[Dict[str, Any]] = None
-            src_out: Optional[Dict[str, Any]] = None
-            try:
-                inv_out = f_inv.result(timeout=worker_timeout_sec)
-            except Exception as exc:
-                if isinstance(exc, TimeoutError):
-                    timed_out = True
-                    f_inv.cancel()
-                inv_err = f"{type(exc).__name__}: {exc or 'worker timed out'}"
-            try:
-                src_out = f_src.result(timeout=worker_timeout_sec)
-            except Exception as exc:
-                if isinstance(exc, TimeoutError):
-                    timed_out = True
-                    f_src.cancel()
-                src_err = f"{type(exc).__name__}: {exc or 'worker timed out'}"
+            for node, agent, title, task_summary, worker, arguments in workers:
+                self._trace(run_id, workspace_id, step_id=node, agent=agent, title=title,
+                            status="in_progress", thought=task_summary, tool=worker.__name__)
+                task = self.store.create_task(run_id, node_id=node, expected_run_revision=run["revision"],
+                                              lease_owner=agent, lease_seconds=lease_secs)
+                if node != "investigation" and step_delay_sec > 0:
+                    time.sleep(step_delay_sec)
+                future = pool.submit(worker, **arguments)
+                try:
+                    result = future.result(timeout=worker_timeout_sec)
+                except Exception as exc:
+                    timed_out = isinstance(exc, TimeoutError)
+                    future.cancel()
+                    error = f"{type(exc).__name__}: {exc or 'worker timed out'}"
+                    result = {"worker": node, "status": "failed", "error": error, "timeout_reason": error}
+                    self.store.complete_task(task["task_id"], expected_run_revision=run["revision"],
+                                             status="failed", result=result)
+                    self._trace(run_id, workspace_id, step_id=node, agent=agent, title=title,
+                                status="failed", thought=error, tool=worker.__name__)
+                    return self.store.transition_run(
+                        run_id, workspace_id=workspace_id, expected_revision=run["revision"], new_status="failed",
+                        patch_state={**results, node: result, "worker_error": f"{node}: {error}"},
+                        timeline_event={"event": "workers_failed", "detail": f"{node}: {error}"},
+                    )
+                accepted, reason = self.store.complete_task(
+                    task["task_id"], expected_run_revision=run["revision"], status=result["status"], result=result,
+                )
+                if not accepted:
+                    raise WorkflowConflictError(f"Worker result rejected ({reason}).")
+                results[node] = result
+                if node == "investigation":
+                    readers = [r["principal"] for r in result.get("reader_principals", []) if r.get("principal")]
+                    resource = finding.get("resource_name") or finding["finding_id"]
+                    summary = (f"For {resource}, collected {len(result.get('observations') or [])} observation(s) and "
+                               f"{len(result.get('model_relationships') or [])} graph relationship(s).")
+                    observation = f"Modeled readers: {', '.join(readers) or 'none'}."
+                else:
+                    path = (result.get("source_mapping") or {}).get("rel_path") or "unmapped"
+                    summary = f"Source: {path}. Authority: {result.get('authority_status') or 'unresolved'}."
+                    observation = f"Accountable owner: {result.get('accountable_owner') or 'missing'}."
+                self._trace(run_id, workspace_id, step_id=node, agent=agent, title=title,
+                            status="completed" if result["status"] == "completed" else "unresolved",
+                            thought=summary, observation=observation, tool=worker.__name__)
         finally:
             pool.shutdown(wait=not timed_out, cancel_futures=True)
 
-        if inv_err or src_err:
-            if inv_err:
-                self.store.complete_task(
-                    t_inv["task_id"],
-                    expected_run_revision=run["revision"],
-                    status="failed",
-                    result={"worker": "investigation", "status": "failed", "timeout_reason": inv_err, "error": inv_err},
-                )
-            else:
-                self.store.complete_task(
-                    t_inv["task_id"],
-                    expected_run_revision=run["revision"],
-                    status=inv_out["status"],
-                    result=inv_out,
-                )
-            if src_err:
-                self.store.complete_task(
-                    t_src["task_id"],
-                    expected_run_revision=run["revision"],
-                    status="failed",
-                    result={"worker": "source_ownership", "status": "failed", "timeout_reason": src_err, "error": src_err},
-                )
-            else:
-                self.store.complete_task(
-                    t_src["task_id"],
-                    expected_run_revision=run["revision"],
-                    status=src_out["status"],
-                    result=src_out,
-                )
-            detail_err = "; ".join(x for x in (inv_err and f"investigation: {inv_err}", src_err and f"source_ownership: {src_err}") if x)
-            failed_run = self.store.transition_run(
-                run_id,
-                workspace_id=workspace_id,
-                expected_revision=run["revision"],
-                new_status="failed",
-                patch_state={
-                    "investigation": inv_out or {"worker": "investigation", "status": "failed", "timeout_reason": inv_err},
-                    "source_ownership": src_out or {"worker": "source_ownership", "status": "failed", "timeout_reason": src_err},
-                    "worker_error": detail_err,
-                },
-                timeline_event={"event": "workers_failed", "detail": detail_err},
-            )
-            self._trace(
-                run_id,
-                workspace_id,
-                step_id="investigation",
-                agent="Investigation Worker",
-                title="Inspect graph edges, IAM readers & exposure posture",
-                status="failed" if inv_err else "completed",
-                thought=inv_err or f"Collected {len((inv_out or {}).get('observations') or [])} observation(s).",
-                tool="run_investigation_worker",
-            )
-            self._trace(
-                run_id,
-                workspace_id,
-                step_id="source_ownership",
-                agent="Source & Ownership Worker",
-                title="Resolve git commit provenance, CODEOWNERS & data authority",
-                status="failed" if src_err else "completed",
-                thought=src_err or f"Mapped {(src_out or {}).get('source_mapping', {}).get('rel_path') or 'source'}.",
-                tool="run_source_ownership_worker",
-            )
-            return failed_run
-
-        ok1, msg1 = self.store.complete_task(t_inv["task_id"], expected_run_revision=run["revision"], status=inv_out["status"], result=inv_out)
-        ok2, msg2 = self.store.complete_task(t_src["task_id"], expected_run_revision=run["revision"], status=src_out["status"], result=src_out)
-        if not (ok1 and ok2):
-            raise WorkflowConflictError(f"Parallel worker join rejected stale/cancelled result ({msg1}, {msg2}).")
-
-        reader_names = [r.get("principal") for r in (inv_out.get("reader_principals") or []) if r.get("principal")]
-        self._trace(
-            run_id,
-            workspace_id,
-            step_id="investigation",
-            agent="Investigation Worker",
-            title="Inspect graph edges, IAM readers & exposure posture",
-            status="completed",
-            thought=(
-                f"Evaluated {len(inv_out.get('observations') or [])} observation(s) and "
-                f"{len(inv_out.get('model_relationships') or [])} modeled graph edge(s) for "
-                f"{finding.get('resource_name') or finding['finding_id']}."
-            ),
-            observation=(
-                f"IAM reader(s): {', '.join(reader_names) if reader_names else 'none modeled'}; "
-                f"cross_account={bool((inv_out.get('flags') or {}).get('cross_account_detected'))}, "
-                f"intended_public={bool((inv_out.get('flags') or {}).get('intended_public'))}."
-            ),
-            tool="run_investigation_worker",
-        )
-        if step_delay_sec > 0:
-            time.sleep(step_delay_sec)
-
-        rel_p = (src_out.get("source_mapping") or {}).get("rel_path") or finding.get("source_file") or "unmapped"
-        dups = src_out.get("duplicate_candidates") or []
-        self._trace(
-            run_id,
-            workspace_id,
-            step_id="source_ownership",
-            agent="Source & Ownership Worker",
-            title="Resolve git commit provenance, CODEOWNERS & data authority",
-            status="completed" if src_out.get("status") == "completed" else "unresolved",
-            thought=(
-                f"Mapped {finding.get('resource_address') or finding.get('resource_name')} -> {rel_p} "
-                f"(env={src_out.get('environment') or 'unspecified'}, authority={src_out.get('authority_status')})."
-            ),
-            observation=(
-                f"Accountable owner: {src_out.get('accountable_owner') or 'missing'}; "
-                f"CODEOWNERS reviewers: {', '.join(src_out.get('code_reviewers') or []) or 'none'}"
-                + (f"; {len(dups)} sibling resource(s) disambiguated." if dups else ".")
-            ),
-            tool="run_source_ownership_worker",
-        )
+        inv_out = results["investigation"]
+        src_out = results["source_ownership"]
 
         if run.get("execution_profile") == "ollama" and (model := agent_llm.reasoning_model()):
             def trace_investigation(step: int, status: str, summary: str) -> None:
@@ -1668,6 +1574,11 @@ class WorkflowCoordinator:
                 inv_out["model_review"] = {"model": model, "result": advisory}
             except (OSError, ValueError, KeyError, TypeError):
                 trace_investigation(5, "unresolved", "Local reasoning unavailable. Deterministic evidence remains in use.")
+        elif run.get("execution_profile") == "ollama":
+            self._trace(run_id, workspace_id, step_id="investigation_model_unavailable", agent="Local Investigation Agent",
+                        title="Inspect scoped evidence", status="unresolved",
+                        thought="The configured local reasoner was unavailable. The investigation used deterministic evidence.",
+                        tool="local_ollama")
 
         self._trace(
             run_id,
@@ -1738,7 +1649,7 @@ class WorkflowCoordinator:
             },
             timeline_event={
                 "event": "branches_joined",
-                "detail": "Parallel investigation and source/ownership checks joined; awaiting owner intent confirmation.",
+                "detail": "Investigation and source/ownership checks joined; awaiting owner intent confirmation.",
             },
         )
         return updated
@@ -2186,6 +2097,30 @@ class WorkflowCoordinator:
             },
         )
 
+    def github_base_status(self, run: Dict[str, Any], *, api_base: Optional[str] = None) -> Dict[str, Any]:
+        artifact = run.get("diff_artifact") or {}
+        meta = run.get("repo_meta") or {}
+        repo_root = artifact.get("repo_root") or meta.get("repo_root")
+        branch = artifact.get("base_branch") or meta.get("base_branch") or "main"
+        pinned = artifact.get("base_sha") or meta.get("base_sha")
+        approved_repo = github_repo_from_remote(artifact.get("repo_url") or meta.get("repo_url") or "")
+        if not repo_root or not approved_repo or not pinned:
+            raise WorkflowConflictError("A pinned GitHub source is required to check the draft PR base.")
+        try:
+            remote = read_publish_base(Path(repo_root), branch, api_base=api_base)
+        except (RuntimeError, OSError, TimeoutError) as exc:
+            raise WorkflowConflictError(str(exc)) from exc
+        if (remote.get("repo_owner") or "").lower() != approved_repo[0].lower() or (
+            remote.get("repo_name") or ""
+        ).lower() != approved_repo[1].lower():
+            raise WorkflowConflictError("The checkout remote has changed since the scan. Reconnect the approved repository.")
+        return {
+            "base_branch": branch,
+            "pinned_sha": pinned,
+            "remote_sha": remote["base_sha"],
+            "matches": pinned == remote["base_sha"],
+        }
+
     def publish_draft(
         self,
         *,
@@ -2261,26 +2196,6 @@ class WorkflowCoordinator:
         base_branch = art.get("base_branch") or "main"
         approved_base_sha = art.get("base_sha")
 
-        # Recheck base commit has not drifted!
-        should_fetch = publish_mode == "draft_pr" and (
-            not api_base or str(art.get("repo_url") or "").startswith("file://")
-        )
-        current_base = resolve_base_commit(repo_root, base_branch=base_branch, fetch=should_fetch)
-        if approved_base_sha and current_base["base_sha"] != approved_base_sha:
-            self.store.transition_run(
-                run_id,
-                workspace_id=workspace_id,
-                expected_revision=run["revision"],
-                new_status="stale",
-                timeline_event={
-                    "event": "base_commit_drifted",
-                    "detail": f"Base {base_branch} moved from {approved_base_sha[:12]} to {current_base['base_sha'][:12]}.",
-                },
-            )
-            raise WorkflowConflictError(
-                f"Base branch {base_branch} moved from {approved_base_sha[:12]} to {current_base['base_sha'][:12]}; proposal marked stale."
-            )
-
         # Check destination repository allowlist & approved destination
         expected_owner = art.get("repo_owner")
         expected_repo = art.get("repo_name")
@@ -2298,6 +2213,39 @@ class WorkflowCoordinator:
                 if approved_dest and "/" in approved_dest and "://" not in approved_dest and approved_dest.lower() != allowlisted_repo.lower():
                     raise PermissionError(f"Approved destination {approved_dest!r} does not match allowlisted repository {allowlisted_repo}.")
                 expected_owner, expected_repo = ao, ar
+
+        if publish_mode == "draft_pr":
+            self._trace(run_id, workspace_id, step_id="publish_base", agent="Scoped Publisher",
+                        title="Check the live GitHub base", status="in_progress",
+                        thought=f"Reading the current commit for {base_branch}.", tool="read_publish_base")
+            try:
+                current_base_sha = self.github_base_status(run, api_base=api_base)["remote_sha"]
+            except WorkflowConflictError as exc:
+                self._trace(run_id, workspace_id, step_id="publish_base", agent="Scoped Publisher",
+                            title="Check the live GitHub base", status="failed", thought=str(exc),
+                            tool="read_publish_base")
+                raise
+            matches = current_base_sha == approved_base_sha
+            self._trace(run_id, workspace_id, step_id="publish_base", agent="Scoped Publisher",
+                        title="Check the live GitHub base", status="completed" if matches else "blocked",
+                        thought=(f"GitHub {base_branch} is at {current_base_sha[:12]}. "
+                                 f"Reviewed commit is {(approved_base_sha or '')[:12]}."), tool="read_publish_base")
+        else:
+            current_base_sha = resolve_base_commit(repo_root, base_branch=base_branch)["base_sha"]
+        if approved_base_sha and current_base_sha != approved_base_sha:
+            detail = (f"Reviewed {base_branch} at {approved_base_sha[:12]}; "
+                      f"{'GitHub' if publish_mode == 'draft_pr' else 'local'} base is {current_base_sha[:12]}.")
+            self.store.transition_run(
+                run_id,
+                workspace_id=workspace_id,
+                expected_revision=run["revision"],
+                new_status="stale",
+                timeline_event={
+                    "event": "base_commit_drifted",
+                    "detail": detail,
+                },
+            )
+            raise WorkflowConflictError(f"{detail} Proposal marked stale. Scan the current destination branch and review a new diff.")
 
         branch = f"argus/wf-{run_id.replace('wfr-', '')[:8]}-{art['diff_hash'][:8]}"
         dispatch_key = f"{run_id}:{art['diff_hash']}:{publish_mode}"
@@ -2336,6 +2284,9 @@ class WorkflowCoordinator:
                                 "Review the Terraform plan, backup and recovery before applying."])
         body = "\n".join(body_lines)
 
+        self._trace(run_id, workspace_id, step_id="publish_pr", agent="Scoped Publisher",
+                    title="Publish the approved diff", status="in_progress",
+                    thought="Preparing an isolated commit from the frozen diff.", tool="prepare_isolated_commit")
         commit_res = prepare_isolated_commit(
             repo_root,
             base_sha=approved_base_sha,
@@ -2345,6 +2296,9 @@ class WorkflowCoordinator:
             commit_message=f"{title}\n\n{body}",
         )
         if not commit_res.get("ok"):
+            self._trace(run_id, workspace_id, step_id="publish_pr", agent="Scoped Publisher",
+                        title="Publish the approved diff", status="failed",
+                        thought=commit_res.get("error") or "Isolated commit preparation failed.", tool="prepare_isolated_commit")
             self.store.record_effect(
                 run_id=run_id,
                 workspace_id=workspace_id,
@@ -2357,6 +2311,10 @@ class WorkflowCoordinator:
             raise WorkflowConflictError(commit_res.get("error") or "Isolated commit preparation failed.")
 
         push = publish_mode == "draft_pr"
+        if push:
+            self._trace(run_id, workspace_id, step_id="publish_pr", agent="Scoped Publisher",
+                        title="Publish the approved diff", status="in_progress",
+                        thought=f"Pushing {branch} and checking GitHub for the draft PR.", tool="push_and_open_draft_pr")
         pr_res = push_and_open_draft_pr(
             repo_root,
             branch=branch,
@@ -2385,6 +2343,9 @@ class WorkflowCoordinator:
             next_status = "branch_pushed"
         else:
             eff_status = "failed"
+            self._trace(run_id, workspace_id, step_id="publish_pr", agent="Scoped Publisher",
+                        title="Publish the approved diff", status="failed",
+                        thought=pr_res.get("error") or "Publication failed.", tool="push_and_open_draft_pr")
             self.store.record_effect(
                 run_id=run_id,
                 workspace_id=workspace_id,
@@ -2426,7 +2387,7 @@ class WorkflowCoordinator:
             receipt=pub_receipt,
         )
         try:
-            res = self.store.transition_run(
+            self.store.transition_run(
                 run_id,
                 workspace_id=workspace_id,
                 expected_revision=run["revision"],
@@ -2442,17 +2403,17 @@ class WorkflowCoordinator:
                 workspace_id,
                 step_id="publish_pr",
                 agent="Scoped Publisher",
-                title="Push isolated commit & open GitHub Draft PR",
-                status="completed",
+                title="Publish the approved diff",
+                status="unresolved" if pub_receipt["error"] else "completed",
                 thought=(
                     f"Created isolated commit {commit_res['commit'][:12]} on {branch} and opened draft PR #{pr_res.get('pr_number')}."
                     if pr_res.get("pr_url")
-                    else f"Prepared branch {branch} at commit {commit_res['commit'][:12]}."
+                    else pub_receipt["error"] or f"Prepared branch {branch} at commit {commit_res['commit'][:12]}."
                 ),
                 observation=pr_res.get("pr_url") or pr_res.get("message") or f"branch={branch}",
                 tool="push_and_open_draft_pr",
             )
-            return res
+            return self.store.get_run(run_id, workspace_id=workspace_id)
         except WorkflowConflictError:
             latest = self.store.get_run(run_id, workspace_id=workspace_id)
             if latest.get("status") == "cancelled":

@@ -191,21 +191,21 @@ Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
 
 ## 4. Five-Minute Demonstration Walkthrough
 
-1. **Connect & Scan (`D:\Argus-Demo_Org` at `0bcfa3d`, or any customer Terraform repo)**
+1. **Connect & scan the GitHub base branch**
    - Open `http://127.0.0.1:8743/connections` (or **New scan -> GitHub / Local Terraform**).
-   - Scan `D:\Argus-Demo_Org` (region `ap-south-1`). ARGUS confirms already-merged PR `#1` (`northstar-payroll-staging`) and PR `#2` (`northstar-public-portal-assets`) have `0` PAB findings, while detecting **11 findings across 58 resources** (`northstar-invoices-staging` S3 PAB + logging, `northstar-partner-settlement-staging` cross-account PAB, `northstar-analytics-events-staging` encryption/logging, `northstar-analytics-bastion-staging` open SSH/Postgres SG, and `analytics-batch-wildcard-policy` IAM `*/*` admin). Compliant `northstar-payroll-prod` and `northstar-compliance-vault-prod` show `0` findings.
+   - To open a GitHub draft PR, scan `https://github.com/Open-Sauced-CODE/Argus-Demo_Org.git` on `main` (region `ap-south-1`). The scan uses the published commit. For **Create local branch** or **Export .patch**, the local Terraform checkout also works.
 2. **Inspect Layered Attack Map (`/map`)**
    - Open **Attack map** (`/map`) to see the non-overlapping left-to-right layered DAG layout with spaced nodes, smooth Bezier curves, clean role/status labels, and **Layers** group/expand toggle.
    - Click **Shortest path** to highlight active attack paths across modeled entry points and crown jewels without false warnings, or locate `arn:aws:s3:::northstar-invoices-staging` with its modeled `invoice-generator-worker` reader edge.
 3. **Launch Workflow & Watch Live Agent Thinking Trace (`/workflows`)**
    - Open **Approvals** -> click **Run agent workflow** on `cis.s3_public_access_block` for `northstar-invoices-staging` (or start on any finding from any connected repository).
-   - Choose `Rules-only (T0 deterministic template)` (or `Local Ollama (argus-m1-sft)`) and click **Run workflow**.
-   - Watch **Agent orchestration & thinking trace** stream live (`in_progress` -> `completed`) as the **Coordinator**, **Investigation Worker**, and **Source & Ownership Worker** inspect the workspace dynamically, auto-populating accountable owner `priya.sharma@northstar-payroll.example` (`invoice-generator-worker`).
+   - Choose **Hybrid AI Agents** with local Ollama or **Rules-only** for deterministic S3 Public Access Block repair. Qwen reviews scoped evidence in Hybrid mode. `argus-m1-sft` drafts Public Access Block repairs when available. Qwen also drafts supported general repairs, including S3 encryption.
+   - Watch **Agent orchestration & thinking trace** as the coordinator, investigation worker, and source and ownership worker run in order. Open an agent to see its checks, observations, and decisions. The workflow pauses for the accountable owner and then for the reviewer.
 4. **Show Blocked / Abstained Companion Case**
    - Start a companion run on `northstar-partner-settlement-staging` (`unsupported_condition` cross-account policy `444455556666`). Confirm ARGUS transitions to **Escalated / Abstained** with **Open GitHub Draft PR** disabled.
 5. **Owner Decision, Frozen Diff Review, & Draft PR**
    - Return to `northstar-invoices-staging`, confirm **Intended access = Private** with protected reader `invoice-generator-worker`, and click **Record owner decision**. Watch **Repair Drafter** and **Independent Verifier** trace through Patch-IR synthesis and OPA verification.
-   - Inspect **3. Candidate repair, independent obligations & exact diff**, select role `security_reviewer`, approve the frozen diff (`review-approve` moves it out of Pending Approvals), and publish a Draft PR (or use **Create local branch** / **Export .patch** to demo safely without pushing another remote PR).
+   - Inspect the candidate and select **Check GitHub base**. If the commits differ, use **Scan GitHub base**, start a fresh run, and review its new diff. If they match, approve the frozen diff as `security_reviewer` and select **Open GitHub Draft PR**. Dispatch checks the live base again. ARGUS displays any GitHub error and offers a retry if the branch was pushed and draft creation is pending.
 6. **Verify PR Branch, Sync Merge Status, & Move to Fixed**
    - Click **Verify PR branch (re-scan)** to confirm the PR commit clears the rule in an isolated clean clone (`Source verified`).
    - Once a PR is merged on GitHub, click **Check PR Merge Status** (`POST /api/workflows/runs/<id>/sync-pr`). ARGUS verifies the merged `main` branch cleanly, removes the resolved finding from Open Problems (`/` & `/compliance`) and Pending Approvals (`/approvals`), and records it under **Fixed** (`/approvals?tab=verified`).

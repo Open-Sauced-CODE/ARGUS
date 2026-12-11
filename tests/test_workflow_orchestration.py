@@ -894,7 +894,7 @@ def test_scope_stale_revocation_lease_and_post_cancel_guards(tmp_path, monkeypat
         proposal_digest_val=run_reintent["diff_artifact"]["proposal_digest"],
     )
 
-    # Base branch drift marks run stale
+    # Base branch drift marks a local publication stale.
     (repo_dir / "README.md").write_text("base drift\n", encoding="utf-8")
     _git(repo_dir, "add", "README.md")
     _git(repo_dir, "commit", "-m", "Base branch moved")
@@ -911,6 +911,30 @@ def test_scope_stale_revocation_lease_and_post_cancel_guards(tmp_path, monkeypat
         repo_dir, base_sha=base_sha, patch_text=bad_patch, expected_files=["README.md"], branch="argus/bad", commit_message="bad"
     )
     assert not res_bad["ok"] and "out-of-scope" in res_bad["error"].lower()
+
+
+@needs_git
+def test_github_base_check_refuses_local_only_commit_and_unavailable_origin(tmp_path):
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "main.tf").write_text("# pinned source\n", encoding="utf-8")
+    bare_dir = tmp_path / "remote.git"
+    url = "https://github.com/example/infrastructure.git"
+    published = _init_git_repo(repo_dir, bare_dir, remote_url_alias=url)
+    _git(repo_dir, "commit", "--allow-empty", "-m", "Local-only fixture")
+    local = _git(repo_dir, "rev-parse", "HEAD").stdout.strip()
+    coord = WorkflowCoordinator(WorkflowStore(tmp_path / "wf.sqlite"))
+    run = {"repo_meta": {"repo_root": str(repo_dir), "repo_url": url, "base_branch": "main", "base_sha": local}}
+    test_api = "http://127.0.0.1:1"
+
+    assert coord.github_base_status(run, api_base=test_api) == {
+        "base_branch": "main", "pinned_sha": local, "remote_sha": published, "matches": False,
+    }
+    _git(repo_dir, "push", "origin", "main")
+    assert coord.github_base_status(run, api_base=test_api)["matches"] is True
+    _git(repo_dir, "remote", "set-url", "--push", "origin", str(tmp_path / "unreachable.git"))
+    with pytest.raises(WorkflowConflictError, match="Could not read GitHub base branch"):
+        coord.github_base_status(run, api_base=test_api)
 
 
 @needs_git
@@ -1237,7 +1261,7 @@ resource "aws_iam_role_policy_attachment" "svc_attach" {
         encoding="utf-8",
     )
     bare_dir = tmp_path / "alt_remote.git"
-    base_sha = _init_git_repo(root, bare_dir)
+    base_sha = _init_git_repo(root, bare_dir, remote_url_alias="https://github.com/Helvetia/ledger.git")
     scan_res, pipe, merged, graph_ctx = _scan_to_coordinator_inputs(root)
     f_var = next(f for f in merged if f["resource_name"] == "helvetia-ledger-exports-qa" and f["rule_id"] == "cis.s3_public_access_block")
 
@@ -1257,10 +1281,18 @@ resource "aws_iam_role_policy_attachment" "svc_attach" {
         diff_hash=run["diff_artifact"]["diff_hash"],
         proposal_digest_val=run["diff_artifact"]["proposal_digest"],
     )
-    run = coord.publish_draft(
-        run_id=run["run_id"], workspace_id="ws-alt", expected_revision=run["revision"],
-        reviewer="sec-lead", reviewer_role="security_lead", publish_mode="draft_pr",
-    )
+    gh_state = _FakeGitHubState(bare_dir, fail_first_post=False)
+    server, api_url = _start_fake_github(gh_state)
+    try:
+        run = coord.publish_draft(
+            run_id=run["run_id"], workspace_id="ws-alt", expected_revision=run["revision"],
+            reviewer="sec-lead", reviewer_role="security_lead", publish_mode="draft_pr", api_base=api_url,
+            token="test-token-only",
+        )
+        assert run["status"] == "draft_pr_opened"
+    finally:
+        server.shutdown()
+        server.server_close()
     run = coord.verify_source_commit(
         run_id=run["run_id"], workspace_id="ws-alt", expected_revision=run["revision"], repo_source=str(bare_dir),
     )
@@ -1359,6 +1391,7 @@ resource "aws_iam_role_policy_attachment" "recon_attach" {
     gh_state = _FakeGitHubState(bare_dir, fail_first_post=False)
     gh_srv, gh_url = _start_fake_github(gh_state)
     monkeypatch.setenv("ARGUS_GITHUB_TOKEN", "test-token-only")
+    monkeypatch.setenv("ARGUS_GITHUB_API_URL", gh_url)
     old_store = STATE.store
     old_wf_cache = dict(STATE._wf_cache)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), ArgusAppHandler)
@@ -1396,7 +1429,8 @@ resource "aws_iam_role_policy_attachment" "recon_attach" {
             time.sleep(0.05)
         assert run["status"] == "awaiting_owner"
         trace_ids = [s["step_id"] for s in (run.get("agent_trace") or [])]
-        assert {"coord_scope", "investigation", "source_ownership", "evidence_join"} <= set(trace_ids)
+        assert trace_ids[:4] == ["coord_scope", "investigation", "source_ownership", "evidence_join"]
+        assert run["agent_trace"][1]["updated_at"] <= run["agent_trace"][2]["started_at"]
         assert any("kaveri" in (s.get("thought") or "").lower() for s in run["agent_trace"])
         assert not any("northstar" in json.dumps(s).lower() for s in run["agent_trace"])
 
@@ -1443,6 +1477,10 @@ resource "aws_iam_role_policy_attachment" "recon_attach" {
         assert code == 200
         run = app_resp["run"]
 
+        code, live_base = _api(base, f"/api/workflows/runs/{run['run_id']}/github-base")
+        assert code == 200 and live_base["matches"] is True
+        assert live_base["remote_sha"] == run["source_revision"]
+
         # Ensure approval queue no longer treats it as NEEDS_APPROVAL
         _, q_after_app = _api(base, "/api/approval-queue")
         assert all(i["finding_id"] != fid for i in q_after_app.get("items") or [])
@@ -1457,7 +1495,6 @@ resource "aws_iam_role_policy_attachment" "recon_attach" {
                 "reviewer_role": "security_reviewer",
                 "publish_mode": "draft_pr",
                 "allowlisted_repo": "KaveriFin/kaveri-infra",
-                "api_base": gh_url,
             },
         )
         assert code == 200
@@ -1480,7 +1517,7 @@ resource "aws_iam_role_policy_attachment" "recon_attach" {
             base,
             f"/api/workflows/runs/{run['run_id']}/sync-pr",
             "POST",
-            {"expected_revision": run["revision"], "api_base": gh_url, "repo_source": str(bare_dir)},
+            {"expected_revision": run["revision"], "repo_source": str(bare_dir)},
         )
         assert code == 200
         synced = sync_resp["run"]

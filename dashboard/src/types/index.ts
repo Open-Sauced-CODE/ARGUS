@@ -1002,6 +1002,7 @@ export interface WorkflowRun {
     repo_url?: string | null;
     base_branch?: string | null;
     base_sha?: string | null;
+    subpath?: string | null;
   };
   finding_snapshot?: Record<string, any>;
   investigation?: {
@@ -1014,6 +1015,7 @@ export interface WorkflowRun {
     plausible_interpretations?: string[];
     unknowns?: string[];
     evidence_id?: string;
+    model_review?: { model: string; result: string };
   };
   source_ownership?: {
     worker: string;
