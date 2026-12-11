@@ -4,12 +4,12 @@ import { Filter, ChevronDown } from 'lucide-react';
 
 // ---- Kind display config (extensible, neutral fallback) ----
 const KIND_CONFIG: Record<string, { label: string; color: string }> = {
-  user:   { label: 'IAM user',    color: '#F9FAF8' },
-  role:   { label: 'IAM role',    color: '#4C6EA8' },
-  key:    { label: 'Access key',  color: '#2E9C82' },
-  sg:     { label: 'Security group', color: '#E2992A' },
-  bucket: { label: 'S3 bucket',  color: '#B58A3C' },
-  stmt:   { label: 'Policy stmt', color: '#BE3144' },
+  user:   { label: 'IAM user',    color: '#34746f' },
+  role:   { label: 'IAM role',    color: '#4c6599' },
+  key:    { label: 'Access key',  color: '#34746f' },
+  sg:     { label: 'Security group', color: '#a4642d' },
+  bucket: { label: 'S3 bucket',  color: '#9a6e24' },
+  stmt:   { label: 'Policy statement', color: '#865581' },
   admin:  { label: 'Admin',       color: '#BE3144' },
 };
 const KIND_FALLBACK_COLOR = '#1B5058';
@@ -61,20 +61,21 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
 
   return (
     <aside
-      className="absolute left-4 top-4 bottom-4 w-56 rounded-panel bg-peacock-dark/90 border border-contour/60 shadow-soft text-paper text-[13px] flex flex-col overflow-hidden z-20"
+      className="graph-filter-panel flex flex-col overflow-hidden text-[13px]"
+      id="graph-filter-panel"
       aria-label="Graph filters"
     >
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-contour/50">
+      <div className="flex items-center justify-between px-4 py-3 border-b border-ink-border/50">
         <div className="flex items-center gap-2 font-medium">
-          <Filter strokeWidth={1.5} className="w-3.5 h-3.5 text-paper/70" />
+          <Filter strokeWidth={1.5} className="w-3.5 h-3.5 text-ink-muted" />
           <span>Filters</span>
         </div>
         {isDirty && (
           <button
             type="button"
             onClick={onReset}
-            className="text-[11px] text-saffron hover:text-saffron/80 transition-colors"
+            className="text-[11px] text-saffron-dark hover:text-saffron-dark/80 transition-colors"
           >
             Reset
           </button>
@@ -83,14 +84,14 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
 
       <div className="flex-1 overflow-y-auto">
         {/* ---- Node kinds ---- */}
-        <div className="border-b border-contour/30">
+        <div className="border-b border-ink-border/30">
           <button
             type="button"
-            className="w-full flex items-center justify-between px-4 py-2.5 text-paper/80 hover:text-paper transition-colors"
+            className="w-full flex items-center justify-between px-4 py-2.5 text-ink hover:text-ink transition-colors"
             onClick={() => setKindsOpen((o) => !o)}
             aria-expanded={kindsOpen}
           >
-            <span className="font-medium text-[12px] uppercase tracking-wide text-paper/60">
+            <span className="font-medium text-[12px] uppercase tracking-wide text-ink-muted">
               Node kinds
             </span>
             <ChevronDown
@@ -133,7 +134,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                       className="w-2 h-2 rounded-full flex-shrink-0"
                       style={{ background: cfg.color }}
                     />
-                    <span className={`transition-colors ${checked ? 'text-paper' : 'text-paper/50'}`}>
+                    <span className={`transition-colors ${checked ? 'text-ink' : 'text-ink-muted'}`}>
                       {cfg.label}
                     </span>
                   </label>
@@ -144,14 +145,14 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
         </div>
 
         {/* ---- Edge types ---- */}
-        <div className="border-b border-contour/30">
+        <div className="border-b border-ink-border/30">
           <button
             type="button"
-            className="w-full flex items-center justify-between px-4 py-2.5 text-paper/80 hover:text-paper transition-colors"
+            className="w-full flex items-center justify-between px-4 py-2.5 text-ink hover:text-ink transition-colors"
             onClick={() => setEtypesOpen((o) => !o)}
             aria-expanded={etypesOpen}
           >
-            <span className="font-medium text-[12px] uppercase tracking-wide text-paper/60">
+            <span className="font-medium text-[12px] uppercase tracking-wide text-ink-muted">
               Edge types
             </span>
             <ChevronDown
@@ -185,7 +186,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                         </svg>
                       )}
                     </span>
-                    <span className={`transition-colors ${checked ? 'text-paper' : 'text-paper/50'}`}>
+                    <span className={`transition-colors ${checked ? 'text-ink' : 'text-ink-muted'}`}>
                       {cfg.label}
                     </span>
                   </label>
@@ -199,11 +200,11 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
         <div>
           <button
             type="button"
-            className="w-full flex items-center justify-between px-4 py-2.5 text-paper/80 hover:text-paper transition-colors"
+            className="w-full flex items-center justify-between px-4 py-2.5 text-ink hover:text-ink transition-colors"
             onClick={() => setPathsOpen((o) => !o)}
             aria-expanded={pathsOpen}
           >
-            <span className="font-medium text-[12px] uppercase tracking-wide text-paper/60">
+            <span className="font-medium text-[12px] uppercase tracking-wide text-ink-muted">
               Paths
             </span>
             <ChevronDown
@@ -230,7 +231,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                   )}
                 </span>
                 <span className="w-4 h-0.5 bg-garnet flex-shrink-0 rounded" />
-                <span className={showAttackPath ? 'text-paper' : 'text-paper/50'}>Attack path</span>
+                <span className={showAttackPath ? 'text-ink' : 'text-ink-muted'}>Attack path</span>
               </label>
 
               {/* Residual path toggle */}
@@ -239,7 +240,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                 <span
                   className="w-3.5 h-3.5 rounded-sm border flex items-center justify-center flex-shrink-0 transition-colors"
                   style={{
-                    borderColor: showResidual ? '#52B2A0' : 'rgba(249,250,248,0.3)',
+                    borderColor: showResidual ? '#268575' : 'rgba(249,250,248,0.3)',
                     background: showResidual ? '#52B2A033' : 'transparent',
                   }}
                 >
@@ -249,8 +250,8 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
                     </svg>
                   )}
                 </span>
-                <span className="w-4 h-0.5 flex-shrink-0 rounded" style={{ background: '#52B2A0' }} />
-                <span className={showResidual ? 'text-paper' : 'text-paper/50'}>Residual path</span>
+                <span className="w-4 h-0.5 flex-shrink-0 rounded" style={{ background: '#268575' }} />
+                <span className={showResidual ? 'text-ink' : 'text-ink-muted'}>Residual path</span>
               </label>
             </div>
           )}
@@ -258,7 +259,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
       </div>
 
       {/* Footer: node count */}
-      <div className="px-4 py-2.5 border-t border-contour/40 text-[11px] text-paper/50 font-mono">
+      <div className="px-4 py-2.5 border-t border-ink-border/40 text-[11px] text-ink-muted font-mono">
         {allKinds.length} kinds · {allEtypes.length} edge types
       </div>
     </aside>

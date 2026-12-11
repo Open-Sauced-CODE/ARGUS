@@ -80,8 +80,6 @@ export const AppLayout: React.FC = () => {
     ).length
   );
 
-  const isFullBleed = location.pathname === '/map';
-
   return (
     <div className="console-shell flex h-screen bg-mist text-ink overflow-hidden">
       {/* Left Navigation Rail */}
@@ -96,15 +94,9 @@ export const AppLayout: React.FC = () => {
         <HeaderBar />
 
         {/* Page Container */}
-        {isFullBleed ? (
-          <main className="flex-1 min-h-0 overflow-hidden">
-            <Outlet key={runtimeTarget} />
-          </main>
-        ) : (
-          <main className="flex-1 console-page w-full mx-auto overflow-y-auto">
-            <Outlet key={runtimeTarget} />
-          </main>
-        )}
+        <main className="flex-1 min-h-0 console-page w-full mx-auto overflow-y-auto">
+          <Outlet key={runtimeTarget} />
+        </main>
       </div>
 
       {/* Interactive Startup Tutorial Walkthrough (Floating non-blocking card) */}

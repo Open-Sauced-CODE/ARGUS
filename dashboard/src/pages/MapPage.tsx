@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useLiveData } from '../hooks/useLiveData';
 import { LocalDataNotice } from '../components/common/LocalDataNotice';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { getInitialGraph, getInitialInterdiction, getInterdiction, getGraph, isLocalBackend } from '../api';
 import { iamNodes, iamEdges, iamRem, NodeKind, EdgeType, GraphPayload } from '../types';
 import { useBudgetStore } from '../store/budgetStore';
@@ -9,11 +9,10 @@ import { useWorkspaceStore } from '../store/workspaceStore';
 import { AttackGraphCanvas } from '../components/graph/AttackGraphCanvas';
 import { FilterSidebar } from '../components/map/FilterSidebar';
 import { NodeDetailPanel } from '../components/map/NodeDetailPanel';
-import { GitFork, Activity } from 'lucide-react';
+import { ChevronRight, GitFork, List, Network, SlidersHorizontal } from 'lucide-react';
 
 // ---- Shortest path via BFS through directed edges ----
 function bfsShortestPath(
-  _nodes: iamNodes[],
   edges: iamEdges[],
   fromId: string,
   toId: string
@@ -73,41 +72,12 @@ const StatsBar: React.FC<StatsBarProps> = ({ nodes, edges, interdiction, shortes
   const interdictedEdgeCount = edges.filter((e) => e.isInterdicted).length;
 
   return (
-    <div className="h-10 border-b border-ink-border/40 bg-peacock/95 px-4 flex items-center gap-6 text-[12px] font-tabular text-paper/80 flex-shrink-0">
-      <div className="flex items-center gap-1.5">
-        <Activity strokeWidth={1.5} className="w-3.5 h-3.5 text-paper/50" />
-        <span className="text-paper/50">Graph</span>
-        <span className="font-medium text-paper">{nodes.length} nodes</span>
-        <span className="text-paper/30">·</span>
-        <span className="font-medium text-paper">{edges.length} edges</span>
-      </div>
-      <div className="w-px h-4 bg-contour/60" />
-      <div className="flex items-center gap-1.5">
-        <span className="w-2 h-0.5 bg-garnet inline-block rounded" />
-        <span>{attackNodes} on attack path</span>
-        <span className="text-paper/30 ml-1">·</span>
-        <span className="text-[10px] text-garnet ml-0.5">✂ {interdictedEdgeCount} cut</span>
-      </div>
-      <div className="w-px h-4 bg-contour/60" />
-      <div className="flex items-center gap-1.5">
-        <span className="text-paper/50">Residual likelihood</span>
-        <span
-          className="font-semibold"
-          style={{ color: interdiction.residual_likelihood > 0.8 ? '#BE3144' : interdiction.residual_likelihood > 0.6 ? '#E2992A' : '#2E9C82' }}
-        >
-          {(interdiction.residual_likelihood * 100).toFixed(1)}%
-        </span>
-        <span className="text-paper/30">(budget K={interdiction.budget})</span>
-      </div>
-      {shortestPathLength !== null && (
-        <>
-          <div className="w-px h-4 bg-contour/60" />
-          <div className="flex items-center gap-1.5">
-            <GitFork strokeWidth={1.5} className="w-3.5 h-3.5 text-lapis" />
-            <span className="text-lapis font-medium">Shortest path: {shortestPathLength} hops</span>
-          </div>
-        </>
-      )}
+    <div className="graph-stats" aria-label="Graph statistics">
+      <span><b>{nodes.length}</b> nodes <span aria-hidden="true">·</span> <b>{edges.length}</b> relationships</span>
+      <span><i className="graph-legend-line attack" /> <b>{attackNodes}</b> nodes on attack paths</span>
+      <span><b>{interdictedEdgeCount}</b> interdicted</span>
+      <span>Modeled residual exposure <b>{(interdiction.residual_likelihood * 100).toFixed(1)}%</b> <span>(K={interdiction.budget})</span></span>
+      {shortestPathLength !== null && <span><b>{shortestPathLength}</b> shortest-path hops</span>}
     </div>
   );
 };
@@ -190,13 +160,25 @@ export const MapPage: React.FC = () => {
   const crownJewelNode = useMemo(() => allNodes.find((n) => n.isCrownJewel), [allNodes]);
 
   const [shortestPathHighlight, setShortestPathHighlight] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [showRelationships, setShowRelationships] = useState(false);
+  const visibleEdges = useMemo(() => {
+    const nodeIds = new Set(allNodes.filter(node => visibleKinds.has(node.kind)).map(node => node.id));
+    return allEdges.filter(edge =>
+      nodeIds.has(edge.source) && nodeIds.has(edge.target) &&
+      visibleEtypes.has(edge.etype) && (showAttackPath || !edge.isAttackPath) &&
+      (showResidual || !edge.residual));
+  }, [allNodes, allEdges, visibleKinds, visibleEtypes, showAttackPath, showResidual]);
+  const nodeLabels = new Map(allNodes.map(node => [node.id, node.label]));
+  const activeFilters = allKinds.length - visibleKinds.size + allEtypes.length - visibleEtypes.size +
+    Number(!showAttackPath) + Number(!showResidual);
 
   const highlightNodeIds = useMemo<Set<string> | undefined>(() => {
     if (!shortestPathHighlight || !entryNode || !crownJewelNode) return undefined;
     const fromId = selectedId && selectedId !== crownJewelNode.id ? selectedId : entryNode.id;
     const toId = crownJewelNode.id;
-    return bfsShortestPath(allNodes, allEdges, fromId, toId) ?? undefined;
-  }, [shortestPathHighlight, selectedId, entryNode, crownJewelNode, allNodes, allEdges]);
+    return bfsShortestPath(visibleEdges, fromId, toId) ?? undefined;
+  }, [shortestPathHighlight, selectedId, entryNode, crownJewelNode, visibleEdges]);
 
   const shortestPathLength = highlightNodeIds ? highlightNodeIds.size - 1 : null;
 
@@ -243,97 +225,94 @@ export const MapPage: React.FC = () => {
   }, [setSearchParams]);
 
   return (
-    <div className="flex flex-col h-full min-h-0">
-      {isLocalBackend() && (loadError || (graphLive.loaded && allNodes.length === 0) || !graphLive.loaded) && (
-        <div className="px-4 py-2 bg-mist border-b border-ink-border/40 flex-shrink-0">
-          <LocalDataNotice
-            loading={graphLive.loading || interLive.loading}
-            loaded={graphLive.loaded}
-            error={loadError}
-            onRetry={() => {
-              graphLive.reload();
-              interLive.reload();
-            }}
-            subject="attack paths"
-          />
-        </div>
-      )}
-      {/* Stats bar */}
-      <StatsBar
-        nodes={allNodes}
-        edges={allEdges}
-        interdiction={interdiction}
-        shortestPathLength={shortestPathLength}
-      />
-
-      {/* Canvas area — full bleed, fills remaining height */}
-      <div className="relative flex-1 min-h-0 overflow-hidden bg-peacock">
-        {/* The graph canvas — full width and height */}
-        <AttackGraphCanvas
-          nodes={allNodes}
-          edges={allEdges}
-          interdiction={interdiction}
-          selectedId={selectedId}
-          onSelect={handleSelect}
-          compact={false}
-          className="absolute inset-0 rounded-none"
-          height={undefined as unknown as number}
-          visibleKinds={visibleKinds}
-          visibleEtypes={visibleEtypes}
-          showAttackPath={showAttackPath}
-          showResidual={showResidual}
-          highlightNodeIds={highlightNodeIds}
-          insetLeft={256}
-        />
-
-        {/* Filter sidebar — floating left */}
-        <FilterSidebar
-          allKinds={allKinds}
-          allEtypes={allEtypes}
-          visibleKinds={visibleKinds}
-          visibleEtypes={visibleEtypes}
-          showAttackPath={showAttackPath}
-          showResidual={showResidual}
-          onToggleKind={handleToggleKind}
-          onToggleEtype={handleToggleEtype}
-          onToggleAttackPath={() => setShowAttackPath((v) => !v)}
-          onToggleResidual={() => setShowResidual((v) => !v)}
-          onReset={handleResetFilters}
-        />
-
-        {/* Node detail panel — floating right */}
-        {selectedNode && (
-          <NodeDetailPanel
-            node={selectedNode}
-            allEdges={allEdges}
-            allNodes={allNodes}
-            onClose={() => setSelectedId(null)}
-            onSelectNode={handleSelect}
-            localMode={canMarkNodes}
-          />
-        )}
-
-        {/* Shortest-path toggle — floating top-center */}
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30">
-          <button
-            type="button"
-            onClick={() => setShortestPathHighlight((v) => !v)}
-            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-control text-[12px] font-medium border transition-all shadow-soft ${
-              shortestPathHighlight
-                ? 'bg-lapis/90 border-lapis/80 text-paper'
-                : 'bg-peacock-dark/85 border-contour/60 text-paper/70 hover:text-paper hover:border-lapis/60'
-            }`}
-          >
-            <GitFork strokeWidth={1.5} className="w-3.5 h-3.5" />
-            Shortest path
-            {shortestPathHighlight && highlightNodeIds && (
-              <span className="ml-1 font-mono text-paper/80">
-                {highlightNodeIds.size - 1} hops
-              </span>
-            )}
-          </button>
+    <div className="board graph-explorer">
+      <div className="crumb"><Link to="/">Workspace</Link><ChevronRight /> Attack Map</div>
+      <div className="board-heading">
+        <div>
+          <h1>Attack Map</h1>
+          <p className="board-sub">Trace modeled relationships from entry points to protected assets.</p>
         </div>
       </div>
+
+      {isLocalBackend() && (loadError || !allNodes.length || !graphLive.loaded) && (
+        <LocalDataNotice
+          loading={graphLive.loading || interLive.loading}
+          loaded={graphLive.loaded}
+          error={loadError}
+          onRetry={() => { graphLive.reload(); interLive.reload(); }}
+          subject="attack paths"
+        />
+      )}
+
+      <section className="workspace-panel graph-workspace" aria-label="Attack path visualization">
+        <div className="panel-heading graph-toolbar">
+          <span><Network size={17}/> Attack path visualization</span>
+          <div className="graph-actions">
+            <button className="console-btn" type="button" aria-expanded={filtersOpen}
+              aria-controls="graph-filter-panel" onClick={() => setFiltersOpen(open => !open)}>
+              <SlidersHorizontal size={15}/> Filters {activeFilters > 0 && <b>{activeFilters}</b>}
+            </button>
+            <button className="console-btn" type="button" aria-pressed={shortestPathHighlight}
+              title="Highlight the shortest modeled path, including relationships marked for interdiction"
+              onClick={() => setShortestPathHighlight(active => !active)}>
+              <GitFork size={15}/> Shortest path
+            </button>
+            <button className="console-btn" type="button" aria-pressed={showRelationships}
+              onClick={() => setShowRelationships(active => !active)}>
+              {showRelationships ? <Network size={15}/> : <List size={15}/>}
+              {showRelationships ? 'Graph' : 'Relationships'}
+            </button>
+          </div>
+        </div>
+        <StatsBar nodes={allNodes} edges={allEdges} interdiction={interdiction}
+          shortestPathLength={shortestPathLength}/>
+        {shortestPathHighlight && !highlightNodeIds && (
+          <p className="graph-status" role="status">No modeled path to a crown jewel under these filters.</p>
+        )}
+        <div className="graph-workspace-body">
+          {filtersOpen && (
+            <FilterSidebar
+              allKinds={allKinds} allEtypes={allEtypes}
+              visibleKinds={visibleKinds} visibleEtypes={visibleEtypes}
+              showAttackPath={showAttackPath} showResidual={showResidual}
+              onToggleKind={handleToggleKind} onToggleEtype={handleToggleEtype}
+              onToggleAttackPath={() => setShowAttackPath(v => !v)}
+              onToggleResidual={() => setShowResidual(v => !v)}
+              onReset={handleResetFilters}
+            />
+          )}
+          <div className="graph-viewport">
+            {showRelationships ? (
+              <div className="board-table-wrap graph-relationship-list">
+                <table className="board-table">
+                  <thead><tr><th>Source</th><th>Relationship</th><th>Target</th><th>Path status</th></tr></thead>
+                  <tbody>{visibleEdges.map((edge, index) => (
+                    <tr key={index}>
+                      <td><button className="resource-name" onClick={() => handleSelect(edge.source)}>{nodeLabels.get(edge.source)}</button></td>
+                      <td>{edge.etype.toLowerCase().replace(/_/g, ' ')}</td>
+                      <td><button className="resource-name" onClick={() => handleSelect(edge.target)}>{nodeLabels.get(edge.target)}</button></td>
+                      <td>{edge.isInterdicted ? 'Interdicted' : edge.isAttackPath ? 'Attack path' : edge.residual ? 'Residual path' : 'Modeled'}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+                {!visibleEdges.length && <p className="empty-note">No relationships in this view.</p>}
+              </div>
+            ) : (
+              <AttackGraphCanvas
+                nodes={allNodes} edges={allEdges} interdiction={interdiction}
+                selectedId={selectedId} onSelect={handleSelect} compact={false}
+                visibleKinds={visibleKinds} visibleEtypes={visibleEtypes}
+                showAttackPath={showAttackPath} showResidual={showResidual}
+                highlightNodeIds={highlightNodeIds}
+              />
+            )}
+          </div>
+          {selectedNode && (
+            <NodeDetailPanel node={selectedNode} allEdges={allEdges} allNodes={allNodes}
+              onClose={() => handleSelect(null)} onSelectNode={handleSelect} localMode={canMarkNodes}/>
+          )}
+        </div>
+      </section>
     </div>
   );
 };

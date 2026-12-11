@@ -83,10 +83,10 @@ const TriStateToggle: React.FC<{
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between">
-        <span className="text-paper/70 text-[12px]">Mark as {label.toLowerCase()}</span>
-        <span className="text-[11px] text-paper/50">{stateText}</span>
+        <span className="text-ink-muted text-[12px]">Mark as {label.toLowerCase()}</span>
+        <span className="text-[11px] text-ink-muted">{stateText}</span>
       </div>
-      <div className="inline-flex rounded-control border border-contour/60 overflow-hidden" role="group" aria-label={`Mark as ${label}`}>
+      <div className="inline-flex rounded-control border border-ink-border/60 overflow-hidden" role="group" aria-label={`Mark as ${label}`}>
         {options.map((o) => {
           const active = value === o.v;
           return (
@@ -98,7 +98,7 @@ const TriStateToggle: React.FC<{
               aria-pressed={active}
               onClick={() => !active && onChange(o.v)}
               className={`px-2.5 py-0.5 text-[11px] transition-colors disabled:opacity-50 ${
-                active ? 'bg-contour/70 text-paper font-semibold' : 'text-paper/60 hover:text-paper hover:bg-contour/30'
+                active ? 'bg-peacock/10 text-peacock font-semibold' : 'text-ink-muted hover:text-ink hover:bg-mist/70'
               }`}
             >
               {o.text}
@@ -180,19 +180,19 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
 
   return (
     <aside
-      className="absolute right-4 top-4 bottom-4 w-72 rounded-panel bg-peacock-dark/90 border border-contour/60 shadow-soft text-paper flex flex-col overflow-hidden z-20"
+      className="graph-node-panel flex flex-col overflow-hidden text-[13px]"
       role="complementary"
       aria-label={`Node detail: ${node.label}`}
     >
       {/* Header */}
-      <div className="flex items-start justify-between px-4 py-3 border-b border-contour/50">
+      <div className="flex items-start justify-between px-4 py-3 border-b border-ink-border/50">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-paper/60 flex-shrink-0">
+          <span className="text-ink-muted flex-shrink-0">
             <KindIcon kind={node.kind} className="w-4 h-4" />
           </span>
           <div className="min-w-0">
-            <p className="font-medium text-[14px] truncate text-paper">{node.label}</p>
-            <p className="text-[11px] text-paper/50 mt-0.5">
+            <p className="font-medium text-[14px] truncate text-ink">{node.label}</p>
+            <p className="text-[11px] text-ink-muted mt-0.5">
               {KIND_LABELS[node.kind] ?? node.kind}
             </p>
           </div>
@@ -201,7 +201,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Close node detail panel"
-          className="text-paper/50 hover:text-paper transition-colors flex-shrink-0 ml-2 mt-0.5"
+          className="text-ink-muted hover:text-ink transition-colors flex-shrink-0 ml-2 mt-0.5"
         >
           <X strokeWidth={1.5} className="w-4 h-4" />
         </button>
@@ -239,11 +239,11 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
               disabled={savingMark || rescan.running || marksUnavailable || !mark}
               onChange={(v) => handleMarkChange('entry', v)}
             />
-            {savingMark && !rescan.status && <p className="text-[11px] text-paper/60">Saving mark...</p>}
+            {savingMark && !rescan.status && <p className="text-[11px] text-ink-muted">Saving mark...</p>}
             {rescan.status && (
               <ScanProgress status={rescan.status} tone="dark" compact title="Re-scan" />
             )}
-            {markNote && <p className="text-[11px] text-paper/60">{markNote}</p>}
+            {markNote && <p className="text-[11px] text-ink-muted">{markNote}</p>}
             {markError && <p className="text-[11px] text-garnet">{markError}</p>}
           </div>
         )}
@@ -251,12 +251,12 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
         {/* Risk score */}
         <div>
           <div className="flex items-center justify-between mb-1.5">
-            <span className="text-paper/70">Risk score</span>
+            <span className="text-ink-muted">Risk score</span>
             <span className="font-tabular font-semibold" style={{ color: rc }}>
               {node.risk} / 100
             </span>
           </div>
-          <div className="h-1.5 rounded-full bg-contour/40 overflow-hidden">
+          <div className="h-1.5 rounded-full bg-mist overflow-hidden">
             <div
               className="h-full rounded-full transition-all duration-500"
               style={{ width: `${node.risk}%`, background: rc }}
@@ -269,14 +269,14 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
 
         {/* ARN / ID */}
         <div>
-          <p className="text-paper/60 text-[11px] mb-1">Resource ID</p>
-          <p className="font-mono text-[11px] text-paper/80 break-all leading-relaxed">{node.id}</p>
+          <p className="text-ink-muted text-[11px] mb-1">Resource ID</p>
+          <p className="font-mono text-[11px] text-ink break-all leading-relaxed">{node.id}</p>
         </div>
 
         {/* Incoming edges */}
         {incoming.length > 0 && (
           <div>
-            <p className="text-paper/60 text-[11px] mb-2">
+            <p className="text-ink-muted text-[11px] mb-2">
               Incoming edges ({incoming.length})
             </p>
             <div className="space-y-1.5">
@@ -287,14 +287,14 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                     key={e.source + '->' + e.target}
                     type="button"
                     onClick={() => onSelectNode(e.source)}
-                    className="w-full text-left flex items-start gap-2 p-2 rounded-control hover:bg-contour/30 transition-colors group"
+                    className="w-full text-left flex items-start gap-2 p-2 rounded-control hover:bg-mist/70 transition-colors group"
                   >
-                    <span className="text-paper/40 mt-0.5 flex-shrink-0">←</span>
+                    <span className="text-ink-muted mt-0.5 flex-shrink-0">←</span>
                     <div className="min-w-0">
-                      <p className="text-paper group-hover:text-paper/90 truncate text-[12px] font-medium">
+                      <p className="text-ink group-hover:text-peacock truncate text-[12px] font-medium">
                         {src?.label ?? e.source}
                       </p>
-                      <p className="text-paper/50 text-[11px]">
+                      <p className="text-ink-muted text-[11px]">
                         {ETYPE_LABELS[e.etype] ?? e.etype}
                         <span className="ml-1.5 font-mono">p={e.p.toFixed(2)}</span>
                       </p>
@@ -315,7 +315,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
         {/* Outgoing edges */}
         {outgoing.length > 0 && (
           <div>
-            <p className="text-paper/60 text-[11px] mb-2">
+            <p className="text-ink-muted text-[11px] mb-2">
               Outgoing edges ({outgoing.length})
             </p>
             <div className="space-y-1.5">
@@ -326,14 +326,14 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                     key={e.source + '->' + e.target}
                     type="button"
                     onClick={() => onSelectNode(e.target)}
-                    className="w-full text-left flex items-start gap-2 p-2 rounded-control hover:bg-contour/30 transition-colors group"
+                    className="w-full text-left flex items-start gap-2 p-2 rounded-control hover:bg-mist/70 transition-colors group"
                   >
-                    <span className="text-paper/40 mt-0.5 flex-shrink-0">→</span>
+                    <span className="text-ink-muted mt-0.5 flex-shrink-0">→</span>
                     <div className="min-w-0">
-                      <p className="text-paper group-hover:text-paper/90 truncate text-[12px] font-medium">
+                      <p className="text-ink group-hover:text-peacock truncate text-[12px] font-medium">
                         {tgt?.label ?? e.target}
                       </p>
-                      <p className="text-paper/50 text-[11px]">
+                      <p className="text-ink-muted text-[11px]">
                         {ETYPE_LABELS[e.etype] ?? e.etype}
                         <span className="ml-1.5 font-mono">p={e.p.toFixed(2)}</span>
                       </p>
@@ -345,7 +345,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
                       <span className="flex-shrink-0 text-[10px] text-garnet mt-0.5" title="Interdicted">✂</span>
                     )}
                     {e.residual && (
-                      <span className="flex-shrink-0 w-1.5 h-1.5 rounded-full mt-1" style={{ background: '#52B2A0' }} title="Residual path" />
+                      <span className="flex-shrink-0 w-1.5 h-1.5 rounded-full mt-1" style={{ background: '#268575' }} title="Residual path" />
                     )}
                   </button>
                 );
@@ -356,7 +356,7 @@ export const NodeDetailPanel: React.FC<NodeDetailPanelProps> = ({
       </div>
 
       {/* Footer */}
-      <div className="px-4 py-2.5 border-t border-contour/40 text-[11px] text-paper/40 font-mono">
+      <div className="px-4 py-2.5 border-t border-ink-border/40 text-[11px] text-ink-muted font-mono">
         {incoming.length} in · {outgoing.length} out
       </div>
     </aside>
