@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_scan_jobs_api import REPO_ROOT, _poll, _request, local_server  # noqa: E402,F401  (fixture re-export)
+from test_scan_jobs_api import REPO_ROOT, _approve, _poll, _request, local_server  # noqa: E402,F401  (fixture re-export)
 
 from backend.api_server import STATE  # noqa: E402
 
@@ -119,7 +119,7 @@ def test_approve_closes_the_queue_item_and_is_audited(scanned):
     base, _tmp, _st = scanned
     code, q = _request(f"{base}/api/approval-queue")
     fid = next(i["finding_id"] for i in q["items"] if i["route"] == "queued")
-    code, _ = _request(f"{base}/api/approvals/{fid}/approve", "POST", {})
+    code, _ = _approve(base, fid)
     assert code == 200
     code, q2 = _request(f"{base}/api/approval-queue")
     assert fid not in {i["finding_id"] for i in q2["items"]}

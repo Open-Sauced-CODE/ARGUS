@@ -170,6 +170,8 @@ def _resolve_bucket_ref(
     by_tf_name: Dict[str, str],
     *,
     by_dir_tf_name: Optional[Dict[Tuple[str, str], str]] = None,
+    by_scope_tf_name: Optional[Dict[Tuple[str, str], str]] = None,
+    scope_prefix: str = "",
     source_dir: str = "",
     tf_vars: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
@@ -181,6 +183,8 @@ def _resolve_bucket_ref(
     m = re.search(r"aws_s3_bucket\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", s)
     if m:
         rname = m.group(1)
+        if scope_prefix and by_scope_tf_name and (scope_prefix, rname) in by_scope_tf_name:
+            return by_scope_tf_name[(scope_prefix, rname)]
         if by_dir_tf_name and (source_dir, rname) in by_dir_tf_name:
             return by_dir_tf_name[(source_dir, rname)]
         return by_tf_name.get(rname, rname)
@@ -597,6 +601,36 @@ def _sf(path: Optional[Path]) -> Optional[str]:
 Block = Tuple[Optional[Path], str, str, Dict[str, Any], str, str]
 
 
+def _parse_module_calls(
+    path: Path,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Extract `module "<name>" { ... }` blocks from one .tf / .tf.json file."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    parsed: Dict[str, Any] = {}
+    if path.suffix == ".json" or path.name.endswith(".tf.json"):
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return []
+    elif HCL2_AVAILABLE and hcl2 is not None:
+        try:
+            parsed = _clean_hcl_obj(hcl2.loads(text))
+        except Exception:
+            return []
+    if not isinstance(parsed, dict):
+        return []
+    mod_block = parsed.get("module", [])
+    mod_dicts = [mod_block] if isinstance(mod_block, dict) else (mod_block if isinstance(mod_block, list) else [])
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    for item in mod_dicts:
+        if not isinstance(item, dict):
+            continue
+        for mname, mattrs in item.items():
+            if isinstance(mattrs, dict):
+                out.append((str(mname), mattrs))
+    return out
+
+
 def _analyze_blocks(
     all_blocks: List[Block],
     raw_data_blocks: List[Tuple[Optional[Path], str, str, Dict[str, Any]]],
@@ -608,6 +642,7 @@ def _analyze_blocks(
     use_opa: bool,
     fallback_source_file: Optional[str],
     finding_prefix: str = "F-TF",
+    block_scopes: Optional[Dict[int, Tuple[Dict[str, str], Dict[str, str]]]] = None,
 ) -> Dict[str, Any]:
     """Map Terraform resource blocks to Rego inputs, attack-graph rows and resource rows.
 
@@ -615,16 +650,25 @@ def _analyze_blocks(
     the block came from a plan without a matching .tf file on disk.
     """
     scan_warnings: List[str] = []
+    scopes = block_scopes or {}
+
+    def _scope(attrs_obj: Any) -> Tuple[Dict[str, str], Dict[str, str]]:
+        return scopes.get(id(attrs_obj), (tf_vars, tf_locals))
 
     # Build data "aws_iam_policy_document" map once tf_vars are complete
     data_policy_docs: Dict[str, Dict[str, Any]] = {}
     for _path, dtype, dname, attrs in raw_data_blocks:
         if dtype == "aws_iam_policy_document":
-            data_policy_docs[dname] = _convert_data_policy_doc(attrs, tf_vars=tf_vars)
+            d_vars, _ = _scope(attrs)
+            doc_val = _convert_data_policy_doc(attrs, tf_vars=d_vars)
+            data_policy_docs[dname] = doc_val
+            if _path is not None:
+                data_policy_docs[f"{_path.parent}:{dname}"] = doc_val
 
     buckets: Dict[str, Dict[str, Any]] = {}
     bucket_by_tf_name: Dict[str, str] = {}
     bucket_by_dir_tf_name: Dict[Tuple[str, str], str] = {}
+    bucket_by_scope_tf_name: Dict[Tuple[str, str], str] = {}
     sgs: Dict[str, Dict[str, Any]] = {}
     users: Dict[str, Dict[str, Any]] = {}
     roles: Dict[str, Dict[str, Any]] = {}
@@ -643,24 +687,34 @@ def _analyze_blocks(
     # address -> {"name", "node_id", "region", ...} for resource rows
     row_info: Dict[str, Dict[str, Any]] = {}
 
+    def _scope_prefix(addr: str) -> str:
+        parts = addr.split(".")
+        # Preserve module.<name>.* prefix so separate module instantiations do not collide
+        if len(parts) >= 4 and parts[0] == "module":
+            return ".".join(parts[:-2])
+        return ""
+
     # Pass 1: primary entities (buckets, SGs, IAM users/roles/policies, RDS, CloudTrail, compute)
     for path, rtype, rname, attrs, snippet, address in all_blocks:
+        b_vars, b_locals = _scope(attrs)
+        sprefix = _scope_prefix(address)
+        scoped_rkey = f"{sprefix}:{rname}" if sprefix else rname
         if rtype == "aws_s3_bucket":
-            bname = _unwrap_str(attrs.get("bucket") or attrs.get("bucket_prefix"), rname, tf_vars, tf_locals)
+            bname = _unwrap_str(attrs.get("bucket") or attrs.get("bucket_prefix"), rname, b_vars, b_locals)
             if not bname or _is_unresolved_expr(bname):
                 bname = rname
             tags = normalize_tags(attrs.get("tags"))
-            tags = {k: _unwrap_str(v, v, tf_vars, tf_locals) for k, v in tags.items()}
+            tags = {k: _unwrap_str(v, v, b_vars, b_locals) for k, v in tags.items()}
             data_class = data_class_from_tags(tags)
             personal_data = (
                 str(tags.get("contains_personal_data", "")).lower() == "true"
                 or data_class in PERSONAL_DATA_CLASSES
                 or any(k in bname.lower() for k in ("pii", "kyc", "patient", "health", "citizen", "customer", "user"))
             )
-            region = _unwrap_str(attrs.get("region"), default_region, tf_vars, tf_locals)
+            region = _unwrap_str(attrs.get("region"), default_region, b_vars, b_locals)
             if not region or _is_unresolved_expr(region):
                 region = default_region
-            inline_acl = _unwrap_str(attrs.get("acl"), "", tf_vars, tf_locals).lower()
+            inline_acl = _unwrap_str(attrs.get("acl"), "", b_vars, b_locals).lower()
             buckets[bname] = {
                 "tf_name": rname,
                 "address": address,
@@ -686,12 +740,14 @@ def _analyze_blocks(
             }
             bucket_by_tf_name[rname] = bname
             bucket_by_dir_tf_name[(str(path.parent) if path else "", rname)] = bname
+            if sprefix:
+                bucket_by_scope_tf_name[(sprefix, rname)] = bname
             row_info[address] = {"name": bname, "node_id": f"arn:aws:s3:::{bname}", "region": region}
 
             # Inline versioning / logging / SSE (Terraform AWS provider v3 style)
             if attrs.get("versioning"):
                 v_list = _as_list(attrs.get("versioning"))
-                if v_list and isinstance(v_list[0], dict) and _unwrap_bool(v_list[0].get("enabled"), False, tf_vars):
+                if v_list and isinstance(v_list[0], dict) and _unwrap_bool(v_list[0].get("enabled"), False, b_vars):
                     buckets[bname]["versioning_status"] = "Enabled"
             if attrs.get("logging"):
                 buckets[bname]["logging_enabled"] = True
@@ -721,22 +777,26 @@ def _analyze_blocks(
             row_info[address] = {"name": sgname, "node_id": sgid}
 
         elif rtype == "aws_iam_user":
-            uname = _unwrap_str(attrs.get("name"), rname, tf_vars, tf_locals)
+            uname = _unwrap_str(attrs.get("name"), rname, b_vars, b_locals)
             if not uname or _is_unresolved_expr(uname):
                 uname = rname
             uarn = f"arn:aws:iam::local:user/{uname}"
-            users[rname] = {"id": uarn, "name": uname, "labels": ["AWSPrincipal", "AWSUser"]}
+            u_rec = {"id": uarn, "name": uname, "labels": ["AWSPrincipal", "AWSUser"]}
+            users[scoped_rkey] = u_rec
+            users.setdefault(rname, u_rec)
             row_info[address] = {"name": uname, "node_id": uarn}
 
         elif rtype == "aws_iam_role":
-            role_name = _unwrap_str(attrs.get("name"), rname, tf_vars, tf_locals)
+            role_name = _unwrap_str(attrs.get("name"), rname, b_vars, b_locals)
             if not role_name or _is_unresolved_expr(role_name):
                 role_name = rname
             rarn = f"arn:aws:iam::local:role/{role_name}"
-            roles[rname] = {"id": rarn, "name": role_name, "labels": ["AWSPrincipal", "AWSRole"]}
+            r_rec = {"id": rarn, "name": role_name, "labels": ["AWSPrincipal", "AWSRole"]}
+            roles[scoped_rkey] = r_rec
+            roles.setdefault(rname, r_rec)
             row_info[address] = {"name": role_name, "node_id": rarn}
             assume_doc = _parse_policy_json(
-                attrs.get("assume_role_policy"), data_docs=data_policy_docs, tf_vars=tf_vars
+                attrs.get("assume_role_policy"), data_docs=data_policy_docs, tf_vars=b_vars
             )
             for stmt in _as_list(assume_doc.get("Statement")):
                 if not isinstance(stmt, dict):
@@ -745,15 +805,15 @@ def _analyze_blocks(
                 if isinstance(princ, dict):
                     aws_p = _as_list(princ.get("AWS"))
                     for p_ref in aws_p:
-                        p_str = _unwrap_str(p_ref, "", tf_vars, tf_locals)
+                        p_str = _unwrap_str(p_ref, "", b_vars, b_locals)
                         if p_str:
                             trusts.append({"rid": rarn, "pid": p_str})
             # Support inline_policy nested blocks on aws_iam_role
             for ip_idx, ip_blk in enumerate(_as_list(attrs.get("inline_policy"))):
                 if not isinstance(ip_blk, dict):
                     continue
-                ip_name = _unwrap_str(ip_blk.get("name"), f"{role_name}-inline-{ip_idx}", tf_vars, tf_locals)
-                ip_doc = _parse_policy_json(ip_blk.get("policy"), data_docs=data_policy_docs, tf_vars=tf_vars)
+                ip_name = _unwrap_str(ip_blk.get("name"), f"{role_name}-inline-{ip_idx}", b_vars, b_locals)
+                ip_doc = _parse_policy_json(ip_blk.get("policy"), data_docs=data_policy_docs, tf_vars=b_vars)
                 polid = f"arn:aws:iam::local:inline-policy/{role_name}/{ip_name}"
                 for sidx, stmt in enumerate(_as_list(ip_doc.get("Statement"))):
                     if not isinstance(stmt, dict):
@@ -775,12 +835,12 @@ def _analyze_blocks(
                     )
 
         elif rtype == "aws_iam_policy":
-            pname = _unwrap_str(attrs.get("name"), rname, tf_vars, tf_locals)
+            pname = _unwrap_str(attrs.get("name"), rname, b_vars, b_locals)
             if not pname or _is_unresolved_expr(pname):
                 pname = rname
             parn = f"arn:aws:iam::local:policy/{pname}"
-            doc = _parse_policy_json(attrs.get("policy"), data_docs=data_policy_docs, tf_vars=tf_vars)
-            policies[rname] = {
+            doc = _parse_policy_json(attrs.get("policy"), data_docs=data_policy_docs, tf_vars=b_vars)
+            p_rec = {
                 "polid": parn,
                 "polname": pname,
                 "doc": doc,
@@ -788,6 +848,8 @@ def _analyze_blocks(
                 "source_file": _sf(path),
                 "hcl_before": snippet,
             }
+            policies[scoped_rkey] = p_rec
+            policies.setdefault(rname, p_rec)
             row_info[address] = {"name": pname, "node_id": parn}
 
         elif rtype == "aws_db_instance":
@@ -842,8 +904,10 @@ def _analyze_blocks(
     user_by_name = {v["name"]: v for v in users.values()}
     policy_by_name = {v["polname"]: v for v in policies.values()}
 
-    def _role_id(raw_ref: Any) -> Optional[str]:
-        key, lit = _ref_key(raw_ref, "aws_iam_role", tf_vars, tf_locals)
+    def _role_id(raw_ref: Any, *, b_vars: Dict[str, str], b_locals: Dict[str, str], sprefix: str = "") -> Optional[str]:
+        key, lit = _ref_key(raw_ref, "aws_iam_role", b_vars, b_locals)
+        if key and sprefix and f"{sprefix}:{key}" in roles:
+            return roles[f"{sprefix}:{key}"]["id"]
         if key and key in roles:
             return roles[key]["id"]
         if lit in role_by_name:
@@ -854,22 +918,52 @@ def _analyze_blocks(
                 return role_by_name[tail]["id"]
         return None
 
+    def _resolve_stmt_resources(
+        raw_res: Any,
+        *,
+        b_vars: Dict[str, str],
+        b_locals: Dict[str, str],
+        sprefix: str,
+        src_dir: str,
+    ) -> List[str]:
+        out: List[str] = []
+        for item in _as_list(raw_res):
+            s = _unwrap_str(item, "", b_vars, b_locals)
+            if "aws_s3_bucket." in s:
+                def _repl_bucket_arn(m: re.Match[str]) -> str:
+                    r_tf = m.group(1)
+                    resolved_b = (
+                        (bucket_by_scope_tf_name.get((sprefix, r_tf)) if sprefix else None)
+                        or bucket_by_dir_tf_name.get((src_dir, r_tf))
+                        or bucket_by_tf_name.get(r_tf)
+                    )
+                    return f"arn:aws:s3:::{resolved_b}" if resolved_b else m.group(0)
+
+                s = re.sub(r"\$\{aws_s3_bucket\.([A-Za-z0-9_-]+)\.arn\}", _repl_bucket_arn, s)
+                s = re.sub(r"\baws_s3_bucket\.([A-Za-z0-9_-]+)\.arn\b", _repl_bucket_arn, s)
+            out.append(s)
+        return out
+
     # Pass 2: companion resources (v4 S3 blocks, ACLs, IAM keys, inline policies, attachments)
     for path, rtype, rname, attrs, snippet, address in all_blocks:
+        b_vars, b_locals = _scope(attrs)
+        sprefix = _scope_prefix(address)
         src_dir = str(path.parent) if path else ""
         if rtype == "aws_s3_bucket_public_access_block":
             bname = _resolve_bucket_ref(
                 attrs.get("bucket"),
                 bucket_by_tf_name,
                 by_dir_tf_name=bucket_by_dir_tf_name,
+                by_scope_tf_name=bucket_by_scope_tf_name,
+                scope_prefix=sprefix,
                 source_dir=src_dir,
-                tf_vars=tf_vars,
+                tf_vars=b_vars,
             )
             if bname and bname in buckets:
-                buckets[bname]["block_public_acls"] = _unwrap_bool(attrs.get("block_public_acls"), False, tf_vars)
-                buckets[bname]["block_public_policy"] = _unwrap_bool(attrs.get("block_public_policy"), False, tf_vars)
-                buckets[bname]["ignore_public_acls"] = _unwrap_bool(attrs.get("ignore_public_acls"), False, tf_vars)
-                buckets[bname]["restrict_public_buckets"] = _unwrap_bool(attrs.get("restrict_public_buckets"), False, tf_vars)
+                buckets[bname]["block_public_acls"] = _unwrap_bool(attrs.get("block_public_acls"), False, b_vars)
+                buckets[bname]["block_public_policy"] = _unwrap_bool(attrs.get("block_public_policy"), False, b_vars)
+                buckets[bname]["ignore_public_acls"] = _unwrap_bool(attrs.get("ignore_public_acls"), False, b_vars)
+                buckets[bname]["restrict_public_buckets"] = _unwrap_bool(attrs.get("restrict_public_buckets"), False, b_vars)
                 buckets[bname]["hcl_before"] = snippet
                 buckets[bname]["source_file"] = _sf(path)
 
@@ -878,10 +972,12 @@ def _analyze_blocks(
                 attrs.get("bucket"),
                 bucket_by_tf_name,
                 by_dir_tf_name=bucket_by_dir_tf_name,
+                by_scope_tf_name=bucket_by_scope_tf_name,
+                scope_prefix=sprefix,
                 source_dir=src_dir,
-                tf_vars=tf_vars,
+                tf_vars=b_vars,
             )
-            acl_val = _unwrap_str(attrs.get("acl"), "", tf_vars).lower()
+            acl_val = _unwrap_str(attrs.get("acl"), "", b_vars).lower()
             acp_txt = json.dumps(attrs.get("access_control_policy") or {})
             is_public_grant = (
                 "AllUsers" in acp_txt or "AuthenticatedUsers" in acp_txt or acl_val in _PUBLIC_ACL_VALUES
@@ -895,8 +991,10 @@ def _analyze_blocks(
                 attrs.get("bucket"),
                 bucket_by_tf_name,
                 by_dir_tf_name=bucket_by_dir_tf_name,
+                by_scope_tf_name=bucket_by_scope_tf_name,
+                scope_prefix=sprefix,
                 source_dir=src_dir,
-                tf_vars=tf_vars,
+                tf_vars=b_vars,
             )
             if bname and bname in buckets:
                 buckets[bname]["default_encryption"] = True
@@ -905,7 +1003,7 @@ def _analyze_blocks(
                     if isinstance(rule, dict):
                         for d in _as_list(rule.get("apply_server_side_encryption_by_default")):
                             if isinstance(d, dict) and d.get("sse_algorithm"):
-                                alg = _unwrap_str(d.get("sse_algorithm"), "AES256", tf_vars)
+                                alg = _unwrap_str(d.get("sse_algorithm"), "AES256", b_vars)
                 buckets[bname]["encryption_algorithm"] = alg
 
         elif rtype == "aws_s3_bucket_versioning":
@@ -913,21 +1011,25 @@ def _analyze_blocks(
                 attrs.get("bucket"),
                 bucket_by_tf_name,
                 by_dir_tf_name=bucket_by_dir_tf_name,
+                by_scope_tf_name=bucket_by_scope_tf_name,
+                scope_prefix=sprefix,
                 source_dir=src_dir,
-                tf_vars=tf_vars,
+                tf_vars=b_vars,
             )
             if bname and bname in buckets:
                 for cfg in _as_list(attrs.get("versioning_configuration")):
                     if isinstance(cfg, dict) and cfg.get("status"):
-                        buckets[bname]["versioning_status"] = _unwrap_str(cfg.get("status"), "Suspended", tf_vars)
+                        buckets[bname]["versioning_status"] = _unwrap_str(cfg.get("status"), "Suspended", b_vars)
 
         elif rtype == "aws_s3_bucket_logging":
             bname = _resolve_bucket_ref(
                 attrs.get("bucket"),
                 bucket_by_tf_name,
                 by_dir_tf_name=bucket_by_dir_tf_name,
+                by_scope_tf_name=bucket_by_scope_tf_name,
+                scope_prefix=sprefix,
                 source_dir=src_dir,
-                tf_vars=tf_vars,
+                tf_vars=b_vars,
             )
             if bname and bname in buckets:
                 buckets[bname]["logging_enabled"] = bool(attrs.get("target_bucket"))
@@ -937,12 +1039,14 @@ def _analyze_blocks(
                 attrs.get("bucket"),
                 bucket_by_tf_name,
                 by_dir_tf_name=bucket_by_dir_tf_name,
+                by_scope_tf_name=bucket_by_scope_tf_name,
+                scope_prefix=sprefix,
                 source_dir=src_dir,
-                tf_vars=tf_vars,
+                tf_vars=b_vars,
             )
             if bname and bname in buckets:
                 for rule in _as_list(attrs.get("rule")):
-                    if isinstance(rule, dict) and str(_unwrap_str(rule.get("status"), "Enabled", tf_vars)).lower() == "enabled":
+                    if isinstance(rule, dict) and str(_unwrap_str(rule.get("status"), "Enabled", b_vars)).lower() == "enabled":
                         if rule.get("expiration"):
                             buckets[bname]["has_lifecycle_expiration"] = True
 
@@ -951,22 +1055,28 @@ def _analyze_blocks(
                 attrs.get("bucket"),
                 bucket_by_tf_name,
                 by_dir_tf_name=bucket_by_dir_tf_name,
+                by_scope_tf_name=bucket_by_scope_tf_name,
+                scope_prefix=sprefix,
                 source_dir=src_dir,
-                tf_vars=tf_vars,
+                tf_vars=b_vars,
             )
-            pdoc = _parse_policy_json(attrs.get("policy"), data_docs=data_policy_docs, tf_vars=tf_vars)
+            pdoc = _parse_policy_json(attrs.get("policy"), data_docs=data_policy_docs, tf_vars=b_vars)
             for stmt in _as_list(pdoc.get("Statement")):
                 if not isinstance(stmt, dict):
                     continue
                 if str(stmt.get("Effect", "")).lower() != "allow":
                     continue
                 princ = stmt.get("Principal")
+                princ_txt = json.dumps(princ or "")
                 is_star = (
                     princ == "*"
                     or (isinstance(princ, dict) and "*" in _as_list(princ.get("AWS")))
                 )
+                is_external_or_cond = bool(stmt.get("Condition")) or bool(re.search(r":\d{12}:", princ_txt))
                 if is_star and not stmt.get("Condition") and bname and bname in buckets:
                     buckets[bname]["policy_hcl"] = snippet
+                elif (is_star or is_external_or_cond) and bname and bname in buckets:
+                    buckets[bname]["external_policy_hcl"] = snippet
 
         elif rtype == "aws_vpc_security_group_ingress_rule":
             sg_ref = _unwrap_str(attrs.get("security_group_id"), rname, tf_vars, tf_locals)
@@ -1016,16 +1126,18 @@ def _analyze_blocks(
                     "node_id": f"KEY:{kid}" if str(status).lower() == "active" else None,
                 }
 
-        elif rtype in ("aws_iam_role_policy", "aws_iam_user_policy"):
-            pname = _unwrap_str(attrs.get("name") or attrs.get("name_prefix"), rname, tf_vars, tf_locals) or rname
-            doc = _parse_policy_json(attrs.get("policy"), data_docs=data_policy_docs, tf_vars=tf_vars)
+        elif rtype == "aws_iam_role_policy" or rtype == "aws_iam_user_policy":
+            pname = _unwrap_str(attrs.get("name") or attrs.get("name_prefix"), rname, b_vars, b_locals) or rname
+            doc = _parse_policy_json(attrs.get("policy"), data_docs=data_policy_docs, tf_vars=b_vars)
             pid = None
             if rtype == "aws_iam_role_policy":
-                pid = _role_id(attrs.get("role"))
+                pid = _role_id(attrs.get("role"), b_vars=b_vars, b_locals=b_locals, sprefix=sprefix)
             else:
-                u_ref = _unwrap_str(attrs.get("user"), "", tf_vars, tf_locals)
+                u_ref = _unwrap_str(attrs.get("user"), "", b_vars, b_locals)
                 um = re.search(r"aws_iam_user\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", u_ref)
-                if um and um.group(1) in users:
+                if um and sprefix and f"{sprefix}:{um.group(1)}" in users:
+                    pid = users[f"{sprefix}:{um.group(1)}"]["id"]
+                elif um and um.group(1) in users:
                     pid = users[um.group(1)]["id"]
                 elif u_ref in user_by_name:
                     pid = user_by_name[u_ref]["id"]
@@ -1044,7 +1156,7 @@ def _analyze_blocks(
                         "stmt_sid": stmt.get("Sid") or f"stmt{idx}",
                         "effect": stmt.get("Effect", "Allow"),
                         "action": _as_list(stmt.get("Action")),
-                        "resource": _as_list(stmt.get("Resource")),
+                        "resource": _resolve_stmt_resources(stmt.get("Resource"), b_vars=b_vars, b_locals=b_locals, sprefix=sprefix, src_dir=src_dir),
                         "source_file": _sf(path),
                         "hcl_before": snippet,
                         "address": address,
@@ -1052,9 +1164,12 @@ def _analyze_blocks(
                 )
 
         elif rtype in ("aws_iam_role_policy_attachment", "aws_iam_user_policy_attachment", "aws_iam_policy_attachment"):
-            pol_ref = _unwrap_str(attrs.get("policy_arn"), "", tf_vars, tf_locals)
+            pol_ref = _unwrap_str(attrs.get("policy_arn"), "", b_vars, b_locals)
             pm = re.search(r"aws_iam_policy\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", pol_ref)
-            pol = policies.get(pm.group(1)) if pm else None
+            pol = (
+                (policies.get(f"{sprefix}:{pm.group(1)}") if (pm and sprefix) else None)
+                or (policies.get(pm.group(1)) if pm else None)
+            )
             if pol is None and ":policy/" in pol_ref and not pol_ref.startswith("arn:aws:iam::aws:"):
                 pol = policy_by_name.get(pol_ref.rsplit("/", 1)[-1])
             target_pids: List[str] = []
@@ -1069,14 +1184,16 @@ def _analyze_blocks(
                 u_refs = _as_list(attrs.get("users"))
 
             for raw_r in r_refs:
-                rid = _role_id(raw_r)
+                rid = _role_id(raw_r, b_vars=b_vars, b_locals=b_locals, sprefix=sprefix)
                 if rid:
                     target_pids.append(rid)
 
             for raw_u in u_refs:
-                u_ref = _unwrap_str(raw_u, "", tf_vars, tf_locals)
+                u_ref = _unwrap_str(raw_u, "", b_vars, b_locals)
                 um = re.search(r"aws_iam_user\.([A-Za-z0-9_-]+)(?:\[[^\]]+\])?\.", u_ref)
-                if um and um.group(1) in users:
+                if um and sprefix and f"{sprefix}:{um.group(1)}" in users:
+                    target_pids.append(users[f"{sprefix}:{um.group(1)}"]["id"])
+                elif um and um.group(1) in users:
                     target_pids.append(users[um.group(1)]["id"])
                 elif u_ref in user_by_name:
                     target_pids.append(user_by_name[u_ref]["id"])
@@ -1095,7 +1212,7 @@ def _analyze_blocks(
                                 "stmt_sid": stmt.get("Sid") or f"stmt{idx}",
                                 "effect": stmt.get("Effect", "Allow"),
                                 "action": _as_list(stmt.get("Action")),
-                                "resource": _as_list(stmt.get("Resource")),
+                                "resource": _resolve_stmt_resources(stmt.get("Resource"), b_vars=b_vars, b_locals=b_locals, sprefix=sprefix, src_dir=src_dir),
                                 "source_file": pol["source_file"],
                                 "hcl_before": pol["hcl_before"],
                                 "address": pol["address"],
@@ -1130,6 +1247,8 @@ def _analyze_blocks(
                 b["hcl_before"] = f"{b['hcl_before']}\n\n{b['acl_hcl']}".strip()
         if b.get("policy_hcl") and b["policy_hcl"] not in b["hcl_before"]:
             b["hcl_before"] = f"{b['hcl_before']}\n\n{b['policy_hcl']}".strip()
+        if b.get("external_policy_hcl") and b["external_policy_hcl"] not in b["hcl_before"]:
+            b["hcl_before"] = f"{b['hcl_before']}\n\n{b['external_policy_hcl']}".strip()
 
     # Also capture unattached IAM policies for Rego auditing
     attached_pol_ids = {s["polid"] for s in statements_graph}
@@ -1318,7 +1437,7 @@ def _analyze_blocks(
                     sg_ids.append(lit)
         prof_key, prof_lit = _ref_key(attrs.get("iam_instance_profile"), "aws_iam_instance_profile", tf_vars, tf_locals)
         prof = profiles.get(prof_key) if prof_key else profile_by_name.get(prof_lit)
-        role_id = _role_id(prof["role_raw"]) if prof else None
+        role_id = _role_id(prof["role_raw"], b_vars=tf_vars, b_locals=tf_locals) if prof else None
         open_sgs = [s for s in sg_ids if s in world_open_sgids]
         exposed = bool(public_ip and open_sgs)
         row_info[inst["address"]] = {
@@ -1348,7 +1467,7 @@ def _analyze_blocks(
             fn["url_auth"] = auth
         row_info[url["address"]] = {"name": fn["name"] if fn else (lit or url["address"]), "details": {"authorization_type": auth}}
     for fn in lambdas.values():
-        role_id = _role_id(fn["role_raw"])
+        role_id = _role_id(fn["role_raw"], b_vars=tf_vars, b_locals=tf_locals)
         public = fn["url_auth"] == "NONE"
         info = row_info.setdefault(fn["address"], {"name": fn["name"]})
         info["details"] = {"function_url_auth_type": fn["url_auth"], "role_node": role_id, "internet_exposed": public}
@@ -1404,9 +1523,10 @@ def _analyze_blocks(
 
     resources: List[Dict[str, Any]] = []
     for path, rtype, rname, attrs, _snippet, address in all_blocks:
+        b_vars, b_locals = _scope(attrs)
         info = row_info.get(address, {})
         tags = normalize_tags(attrs.get("tags"))
-        tags = {k: _unwrap_str(v, v, tf_vars, tf_locals) for k, v in tags.items()}
+        tags = {k: _unwrap_str(v, v, b_vars, b_locals) for k, v in tags.items()}
         resources.append(
             make_resource_row(
                 resource_id=address,
@@ -1485,12 +1605,17 @@ def scan_terraform_directory(
 
     cov = CoverageRecorder("terraform", root=str(root))
 
-    # Collect parsed resources, data blocks, variable defaults, locals, and provider region
-    all_blocks: List[Block] = []
-    raw_data_blocks: List[Tuple[Optional[Path], str, str, Dict[str, Any]]] = []
+    # Collect parsed resources, data blocks, variable defaults, locals, module calls, and provider region
+    import copy as _copy
+
+    parsed_files: Dict[Path, Tuple[List[Any], List[Any], Dict[str, str], Dict[str, str], Optional[str], str, List[Tuple[str, Dict[str, Any]]]]] = {}
+    dir_vars: Dict[Path, Dict[str, str]] = {}
+    dir_locals: Dict[Path, Dict[str, str]] = {}
     tf_vars: Dict[str, str] = {}
     tf_locals: Dict[str, str] = {}
     provider_region: Optional[str] = None
+    module_target_dirs: set[Path] = set()
+
     for path in tf_files:
         before = len(parse_warnings)
         blocks, data_blocks, file_vars, file_locals, prov_reg, text = _parse_tf_file(path, parse_warnings)
@@ -1498,19 +1623,89 @@ def scan_terraform_directory(
             cov.file(str(path), _COV_UNREADABLE, parse_warnings[-1][:200])
         else:
             cov.file(str(path), _COV_COMPLETE)
+        mods = _parse_module_calls(path)
+        parsed_files[path] = (blocks, data_blocks, file_vars, file_locals, prov_reg, text, mods)
+        dir_vars.setdefault(path.parent, {}).update(file_vars)
+        dir_locals.setdefault(path.parent, {}).update(file_locals)
         tf_vars.update(file_vars)
         tf_locals.update(file_locals)
         if prov_reg and not provider_region:
             provider_region = prov_reg
+        for _mname, mattrs in mods:
+            src = _unwrap_str(mattrs.get("source"), "", file_vars, file_locals)
+            if src.startswith("./") or src.startswith("../"):
+                cand = (path.parent / src).resolve()
+                if cand.is_dir() and cand.is_relative_to(root):
+                    module_target_dirs.add(cand)
+
+    # Apply *.tfvars / *.tfvars.json overrides per directory (falling back to global for root)
+    for vf in tfvars_files:
+        vf_vals = _parse_tfvars_file(vf)
+        dir_vars.setdefault(vf.parent, {}).update(vf_vals)
+        tf_vars.update(vf_vals)
+
+    # Detect duplicate (rtype, rname) across non-module directories so addresses stay unique
+    addr_dirs: Dict[str, set[Path]] = {}
+    for path, (blocks, *_rest) in parsed_files.items():
+        if path.parent in module_target_dirs:
+            continue
+        for rtype, rname, _attrs in blocks:
+            addr_dirs.setdefault(f"{rtype}.{rname}", set()).add(path.parent)
+    colliding_addrs = {a for a, dirs in addr_dirs.items() if len(dirs) > 1}
+
+    all_blocks: List[Block] = []
+    raw_data_blocks: List[Tuple[Optional[Path], str, str, Dict[str, Any]]] = []
+    block_scopes: Dict[int, Tuple[Dict[str, str], Dict[str, str]]] = {}
+
+    for path, (blocks, data_blocks, _fv, _fl, _pr, text, mods) in parsed_files.items():
+        if path.parent in module_target_dirs:
+            continue
+        d_vars = {**tf_vars, **dir_vars.get(path.parent, {})}
+        d_locals = {**tf_locals, **dir_locals.get(path.parent, {})}
+        rel_dir = path.parent.relative_to(root).as_posix() if path.parent != root else ""
+        dir_slug = re.sub(r"[^A-Za-z0-9_]", "_", rel_dir).strip("_")
         for rtype, rname, attrs in blocks:
             snippet = _extract_hcl_snippet(text, rtype, rname, keyword="resource")
-            all_blocks.append((path, rtype, rname, attrs, snippet, f"{rtype}.{rname}"))
+            base_addr = f"{rtype}.{rname}"
+            addr = f"module.{dir_slug}.{base_addr}" if (base_addr in colliding_addrs and dir_slug) else base_addr
+            all_blocks.append((path, rtype, rname, attrs, snippet, addr))
+            block_scopes[id(attrs)] = (d_vars, d_locals)
         for dtype, dname, attrs in data_blocks:
             raw_data_blocks.append((path, dtype, dname, attrs))
+            block_scopes[id(attrs)] = (d_vars, d_locals)
 
-    # Apply *.tfvars / *.tfvars.json overrides on top of variable defaults
-    for vf in tfvars_files:
-        tf_vars.update(_parse_tfvars_file(vf))
+        # Expand local module calls (`source = "./..."` or `"../..."`)
+        for mname, mattrs in mods:
+            src = _unwrap_str(mattrs.get("source"), "", d_vars, d_locals)
+            if not (src.startswith("./") or src.startswith("../")):
+                continue
+            mod_dir = (path.parent / src).resolve()
+            if mod_dir not in module_target_dirs:
+                continue
+            m_vars = {**tf_vars, **dir_vars.get(mod_dir, {})}
+            m_locals = {**tf_locals, **dir_locals.get(mod_dir, {})}
+            for k, v in mattrs.items():
+                if k in ("source", "version", "providers", "depends_on", "count", "for_each"):
+                    continue
+                if isinstance(v, bool):
+                    m_vars[str(k)] = "true" if v else "false"
+                elif isinstance(v, (str, int, float)):
+                    m_vars[str(k)] = _unwrap_str(v, str(v), d_vars, d_locals)
+            mod_prefix = f"module.{dir_slug}_{mname}" if (dir_slug and len(addr_dirs) > 0 and len({p.parent for p in parsed_files if p.parent not in module_target_dirs}) > 1) else f"module.{mname}"
+            for mpath in sorted(parsed_files):
+                if mpath.parent != mod_dir:
+                    continue
+                mblocks, mdata, _mfv, _mfl, _mpr, mtext, _mmods = parsed_files[mpath]
+                for rtype, rname, mattrs_orig in mblocks:
+                    mattrs_copy = _copy.deepcopy(mattrs_orig)
+                    snippet = _extract_hcl_snippet(mtext, rtype, rname, keyword="resource")
+                    addr = f"{mod_prefix}.{rtype}.{rname}"
+                    all_blocks.append((mpath, rtype, rname, mattrs_copy, snippet, addr))
+                    block_scopes[id(mattrs_copy)] = (m_vars, m_locals)
+                for dtype, dname, dattrs_orig in mdata:
+                    dattrs_copy = _copy.deepcopy(dattrs_orig)
+                    raw_data_blocks.append((mpath, dtype, dname, dattrs_copy))
+                    block_scopes[id(dattrs_copy)] = (m_vars, m_locals)
 
     if provider_region:
         resolved_prov = _unwrap_str(provider_region, "", tf_vars, tf_locals)
@@ -1527,6 +1722,7 @@ def scan_terraform_directory(
         use_opa=use_opa,
         fallback_source_file=str(tf_files[0]),
         finding_prefix="F-TF",
+        block_scopes=block_scopes,
     )
 
     return {

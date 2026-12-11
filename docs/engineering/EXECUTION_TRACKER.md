@@ -57,3 +57,32 @@ Lifecycle: `PENDING → ANALYSING → IMPLEMENTING → TESTING → FIXING → VE
 - Phase 6 close-out is done upstream (`phase6-complete` tag). No agent action needed.
 - An uncommitted base-model fallback (`qwen3.5:4b` and similar) exists in `local_engine/ollama_manager.py` from an earlier explicit request. Under the Stage 2 boundary it is documented as an open decision in AI-01 and is not extended.
 - The paper author edit (`docs/paper/source/build_paper.py`, TODO email lines) was interrupted by the user and is not part of this work.
+
+
+## Enterprise decision draft, 10 December 2026
+
+The earlier tracker covers the production-readiness baseline at 052da14. The checklist below covers the additional enterprise roadmap, DSPM D1–D5 and dormant/runtime A0–A6 and B0–B11. A checked box requires evidence for the stated scope.
+
+| Package | Acceptance evidence still required for the whole package |
+| --- | --- |
+| [ ] P0 baseline and sponsor scope | Fresh test record, threat model and source-rights ledger, signed scope, named owner and agreed budget. |
+| [ ] P1 identity, disclosure and verification | Stable identity across rescans and migrations, rule-bound disclosure and edits, preserved application access, approval expiry, exact provider plan and deployment attribution. Compare current ARGUS, manual allowlist and shared contract. |
+| [ ] P2 D1 inventory | Compare scoped S3 inventory against independent AWS inventory. Exercise pagination, inaccessible regions, replicas and access points. |
+| [ ] P2 D2 classification | Validate redacted classification imports, provenance, conflicts, coverage and expiry. Measure recall and precision on independently labelled data. |
+| [ ] P2 D3 effective access | Resolve the applicable resource, identity, ACL, KMS and access-point policies. Record observed use and approved exceptions. Demonstrate protected access surviving a real change. |
+| [ ] P2 D4 controls | Version the six control families, implement missing-evidence outcomes, test ownership, rank safe changes, obtain a provider plan, deploy through a customer executor and independently rescan. |
+| [ ] D5 broader stores | Check RDS and Aurora snapshot inventory, classification, shares, source/copy evidence and coverage in staging. Additional connectors depend on sponsor demand. |
+| [ ] P3 retrieval and public sources | Rights-cleared source registry, staged updates, withdrawal, scoped retrieval, grounded citations, adversarial and isolation cases, sealed benchmark against exact lookup and frozen model. |
+| [ ] P3 models | Origin-level deduplication, independent labels and blind evaluation. The owner must approve model/runtime changes. Historical M2 evidence is insufficient for autonomy. |
+| [ ] P4 A0–A1 | Separate telemetry permissions, dated prices, attachment history, observation windows, dependencies, holds and schedules. |
+| [ ] P4 A2–A3 | Family-specific review decisions, protected decoys, policy checks, threshold evaluation and precision/recall. |
+| [ ] P4 A4–A6 | Dated owner decisions, change requests, interruption and recovery tests, dashboard, independently measured savings. |
+| [ ] P4 B0–B2 | Scoped event transport, durable observations and follow-up jobs, deduplication/revisions, reconciliation after outage. |
+| [ ] P4 B3–B5 | Alert, flow and data-event coverage, asset correlation, expiry and disabled-by-default ranking overlay. |
+| [ ] P4 B6/B10/B11 | Analyst timeline, incident handoff, missing telemetry, audit export, benign replay and measured alert lag. |
+| [ ] P4 B8–B9 | Customer firewall mapping, routing/zone validation, retention, cost and passive sensor benchmark. |
+| [ ] P4 B7 | Non-production customer-approved containment, prerequisites, protected paths, durable expiry, reversal, drift and independent recovery verification. |
+| [ ] P5 enterprise service | Customer-hosted signed release, federated identity, resource-scoped authorization, tenant isolation, transactional shared state, backups, restore, revocation, offboarding and operational support. |
+| [ ] P5 performance, integration and security | Multi-account lab and live load results, cost, queue fairness, ticket/SIEM delivery, privacy retention/deletion, signed provenance, independently reviewed security assessment. |
+| [ ] P6 pilot and expansion | Jointly agreed denominators and acceptance targets, owner-labelled blinded comparison, verified and unresolved examples, sponsor decision, support and offboarding. |
+| [ ] Final product delivery | Update operator/API documentation and Word manual, rerun full system and clean-host install/upgrade/uninstall, complete release and owner-authorized delivery. |

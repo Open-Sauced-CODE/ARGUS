@@ -11,6 +11,7 @@ from local_engine.graph.inmemory_session import LocalCartographySession
 from local_engine.paths import find_opa_binary, get_policy_dir  # noqa: F401  (kept for callers/tests)
 from local_engine.scanners.terraform_scanner import (  # noqa: F401  (_fallback_eval kept for callers)
     PERSONAL_DATA_CLASSES,
+    is_crown_jewel_tagged,
     _fallback_eval,
     data_class_from_tags,
     evaluate_rego_items,
@@ -18,6 +19,7 @@ from local_engine.scanners.terraform_scanner import (  # noqa: F401  (_fallback_
     normalize_tags,
 )
 
+from policy import s3_contract
 from privacy.iam_guard import (
     fetch_identity_policy_documents,
     find_forbidden_permissions,
@@ -42,15 +44,17 @@ def _iter(client: Any, operation: str, key: str, **kwargs: Any):
     """
     try:
         can_page = client.can_paginate(operation) is True
-    except Exception:
+    except AttributeError:
         can_page = False
     if can_page:
         for page in client.get_paginator(operation).paginate(**kwargs):
             for item in page.get(key, []) or []:
                 yield item
     else:
-        for item in getattr(client, operation)(**kwargs).get(key, []) or []:
-            yield item
+        page = getattr(client, operation)(**kwargs)
+        if page.get("NextToken") or page.get("ContinuationToken") or page.get("IsTruncated"):
+            raise RuntimeError(f"{operation} returned an incomplete page without paginator support")
+        yield from page.get(key, []) or []
 
 
 def _client_config():
@@ -329,6 +333,8 @@ def _effective_s3_exposure(
     if restrict:
         where = "account" if account_bpa and account_bpa.get("restrict_public_buckets") else "bucket"
         return "blocked", f"RestrictPublicBuckets is on at the {where} level, so public policies are not honoured."
+    if policy_public is True and (bucket_bpa is None or account_bpa is None):
+        return "unknown", "AWS reports a public policy, but effective Block Public Access could not be established."
     if policy_public is True:
         return "public", "AWS reports the bucket policy as public and no Block Public Access setting restricts it."
     if policy_public is False:
@@ -337,7 +343,8 @@ def _effective_s3_exposure(
     return "unknown", "The bucket policy status could not be read."
 
 
-def _scan_s3(acc: _Acc, s3: Any, home_region: str, approved: List[str]) -> None:
+def _scan_s3(acc: _Acc, s3: Any, home_region: str, approved: List[str],
+             scan_regions: Optional[List[str]] = None) -> None:
     """Buckets and their controls. A setting that cannot be read is recorded as unknown (a coverage
     gap) instead of defaulting to a failing value, so it raises neither a finding nor a false pass."""
     account_id = acc.account_id
@@ -377,10 +384,16 @@ def _scan_s3(acc: _Acc, s3: Any, home_region: str, approved: List[str]) -> None:
         b_region: Optional[str] = home_region
         try:
             ok, loc = _read("GetBucketLocation", barn, lambda: s3.get_bucket_location(Bucket=bname).get("LocationConstraint"))
-            b_region = (loc or "us-east-1") if ok else "us-east-1"
+            b_region = ("eu-west-1" if loc == "EU" else loc or "us-east-1") if ok else None
         except _Unreadable:
             b_region = None
             unknown.append("residency")
+
+        if scan_regions and b_region not in scan_regions:
+            reason = "location unreadable" if b_region is None else "region outside requested scope"
+            acc.cov.gap(account_id=account_id, region=GLOBAL, collector="s3", resource_id=barn,
+                        operation="BucketScope", error=reason, controls=[])
+            continue
 
         enc_enabled: Optional[bool] = False
         enc_alg = "none"
@@ -468,7 +481,8 @@ def _scan_s3(acc: _Acc, s3: Any, home_region: str, approved: List[str]) -> None:
         policy_public: Optional[bool] = None
         try:
             ps = s3.get_bucket_policy_status(Bucket=bname)
-            policy_public = bool((ps.get("PolicyStatus") or {}).get("IsPublic", False))
+            value = (ps.get("PolicyStatus") or {}).get("IsPublic")
+            policy_public = value if isinstance(value, bool) else None
         except Exception as exc:
             policy_public = False if _error_code(exc) == "NoSuchBucketPolicy" else None
         exposure, exposure_note = _effective_s3_exposure(pab, acc.account_bpa, policy_public)
@@ -530,15 +544,29 @@ def _scan_s3(acc: _Acc, s3: Any, home_region: str, approved: List[str]) -> None:
             hcl_before=json.dumps(shown, indent=2),
             region=b_region,
         )
+        creation = b.get("CreationDate")
+        incarnation = creation.isoformat() if hasattr(creation, "isoformat") else None
+        acc.eval_items[-1][1]["resource_incarnation"] = incarnation
+        checks = acc.cov.scope.setdefault("s3_public_block", {}).setdefault(account_id, {})
+        checks[barn] = {"flags": pab, "incarnation": incarnation, "version": s3_contract.VERSION,
+                        "read": s3_contract.READ, "policy_sha256": s3_contract.POLICY_SHA256}
         acc.buckets.append({"id": barn, "name": bname, "props": {"contains_personal_data": personal_data}})
         acc.row(
             resource_id=barn,
             name=bname,
             rtype="aws_s3_bucket",
             region=b_region,
-            tags=tags,
+            tags={**({"DataClassification": data_class} if data_class in {
+                "public", "internal", "personal", "pii", "sensitive", "confidential", "restricted"
+            } else {}), **({"argus:crown-jewel": "true"} if is_crown_jewel_tagged(tags) else {})},
             node_id=barn,
             details={
+                "creation_time": incarnation,
+                "bucket_public_access_block": pab,
+                "account_public_access_block": acc.account_bpa,
+                "policy_is_public": policy_public,
+                "encryption_algorithm": enc_alg if enc_enabled is not None else None,
+                "logging_enabled": logging_enabled,
                 "lifecycle_expiration": has_lifecycle,
                 "lifecycle_rules": len(lifecycle_rules),
                 "effective_exposure": exposure,
@@ -864,6 +892,45 @@ def _scan_instances(acc: _Acc, ec2: Any, region: str, world_open: set[str]) -> N
             )
 
 
+def _scan_volumes(acc, ec2, region):
+    for volume in _iter(ec2, "describe_volumes", "Volumes"):
+        attached = volume.get("Attachments")
+        state = "unknown"
+        if volume.get("State") == "available" and attached == []:
+            state = "unattached"
+        elif attached:
+            state = "attached"
+        created = volume.get("CreateTime")
+        acc.row(resource_id=volume["VolumeId"], name=volume["VolumeId"], rtype="aws_ebs_volume",
+                region=region, details={"attachment_state": state, "detached_since": None,
+                                       "creation_time": created.isoformat() if created else None,
+                                       "encrypted": volume.get("Encrypted")})
+
+
+def _scan_addresses(acc, ec2, region):
+    for address in _iter(ec2, "describe_addresses", "Addresses"):
+        allocation = address.get("AllocationId")
+        if allocation:
+            associated = any(address.get(k) for k in ("AssociationId", "InstanceId", "NetworkInterfaceId"))
+            acc.row(resource_id=allocation, name=allocation, rtype="aws_eip", region=region,
+                    details={"attachment_state": "attached" if associated else "unattached", "detached_since": None})
+
+
+def _scan_snapshots(acc, rds, region, cluster):
+    kind = "DBClusterSnapshot" if cluster else "DBSnapshot"
+    snapshots = (_iter(rds, "describe_db_cluster_snapshots", "DBClusterSnapshots") if cluster
+                 else _iter(rds, "describe_db_snapshots", "DBSnapshots"))
+    for snap in snapshots:
+        identifier = snap[kind + "Identifier"]
+        created = snap.get("SnapshotCreateTime")
+        acc.row(resource_id=snap.get(kind + "Arn") or identifier, name=identifier,
+                rtype="aws_db_cluster_snapshot" if cluster else "aws_db_snapshot", region=region,
+                details={"creation_time": created.isoformat() if created else None,
+                         "source_database": snap.get("DBClusterIdentifier" if cluster else "DBInstanceIdentifier"),
+                         "snapshot_type": snap.get("SnapshotType"), "snapshot_shared": "unknown",
+                         "encrypted": snap.get("StorageEncrypted" if cluster else "Encrypted")})
+
+
 def _scan_rds(acc: _Acc, rds: Any, region: str) -> None:
     account_id = acc.account_id
     for db in _iter(rds, "describe_db_instances", "DBInstances"):
@@ -1003,6 +1070,7 @@ def scan_aws_account(
     regions: Optional[List[str]] = None,
     targets: Optional[List[Dict[str, Any]]] = None,
     on_progress: Optional[ProgressFn] = None,
+    asset_advisories: bool = False,
     approved_regions: Optional[List[str]] = None,
     session: Any = None,
     use_opa: bool = True,
@@ -1129,7 +1197,7 @@ def scan_aws_account(
         _account_public_access_block(acc, s3control)
         s3 = client("s3", primary, ("s3",))
         if s3 is not None:
-            _scan_s3(acc, s3, primary, approved)
+            _scan_s3(acc, s3, primary, approved, scan_regions=region_list)
         iam = client("iam", primary, ("iam", "account_summary"))
         mfa_enabled: Optional[bool] = None
         if iam is not None:
@@ -1158,15 +1226,22 @@ def scan_aws_account(
                 cov.collector(account_id, rgn, collector, COMPLETE)
                 return out
 
-            ec2 = client("ec2", rgn, ("ec2_security_groups", "ec2_instances"))
+            ec2 = client("ec2", rgn, ("ec2_security_groups", "ec2_instances") +
+                         (("ebs_volumes", "elastic_ips") if asset_advisories else ()))
             world_open: set[str] = set()
             if ec2 is not None:
                 world_open = regional("ec2_security_groups", "EC2 security groups",
                                       lambda: _scan_security_groups(acc, ec2, rgn)) or set()
                 regional("ec2_instances", "EC2 instances", lambda: _scan_instances(acc, ec2, rgn, world_open))
-            rds = client("rds", rgn, ("rds",))
+            if asset_advisories and ec2 is not None:
+                regional("ebs_volumes", "EBS volumes", lambda: _scan_volumes(acc, ec2, rgn))
+                regional("elastic_ips", "Elastic IPs", lambda: _scan_addresses(acc, ec2, rgn))
+            rds = client("rds", rgn, ("rds",) + (("rds_snapshots", "rds_cluster_snapshots") if asset_advisories else ()))
             if rds is not None:
                 regional("rds", "RDS instances", lambda: _scan_rds(acc, rds, rgn))
+                if asset_advisories:
+                    regional("rds_snapshots", "RDS snapshots", lambda: _scan_snapshots(acc, rds, rgn, False))
+                    regional("rds_cluster_snapshots", "RDS cluster snapshots", lambda: _scan_snapshots(acc, rds, rgn, True))
             lam = client("lambda", rgn, ("lambda",))
             if lam is not None:
                 regional("lambda", "Lambda functions", lambda: _scan_lambda(acc, lam, rgn))
@@ -1282,6 +1357,7 @@ def scan_aws_account(
                     "resource_type": rego_res["resource_type"],
                     "is_warning": rule_id in warn_set and rule_id not in deny_set,
                     "source_file": meta["source_file"],
+                    "resource_incarnation": meta.get("resource_incarnation"),
                     "hcl_before": meta["hcl_before"],
                     "attributes": dict(rego_res),
                     "source": "live",

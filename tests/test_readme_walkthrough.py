@@ -72,7 +72,7 @@ def test_readme_walkthrough(agent, tmp_path):
 
     # Step 3: approve the default-encryption fix. It stays open.
     enc = next(f for f in findings if f["rule_id"] == "cis.s3_default_encryption")
-    msg = _api(agent, f"/api/approvals/{enc['finding_id']}/approve", {})["message"]
+    msg = _api(agent, f"/api/approvals/{enc['finding_id']}/approve", {"review_digest": enc["review_digest"]})["message"]
     assert "approved, awaiting verification" in msg
     rule6 = next(r for r in _api(agent, "/api/compliance") if r["rule_id"] == "dpdp.rule6_encryption")
     assert rule6["status"] == "FAIL" and rule6["approved_open_count"] == 1

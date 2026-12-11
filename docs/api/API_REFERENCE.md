@@ -299,11 +299,8 @@ same source applies the carry-over rules in section 4. A failed scan adds a `sca
 
 None of these routes deploys a change. Approval, patch export and pull requests keep the finding open (section 4).
 
-- **`POST .../approve`**. Body ignored. Sets `auto_apply_status` and `status` to `APPROVED` and `approved_at`,
-  rescoring and saving the workspace; appends a `human_approved` audit entry (actor `reviewer`) and marks the
-  approval-queue row `approved`. The current state is not checked: any open finding can be approved, and each
-  call appends another audit entry. Response: `success`, `message`, `finding` (with `lifecycle`),
-  `pending_count`. 404 `Finding not found`. In the showcase this changes the shared in-memory sample.
+- **`POST .../approve`**. A live workspace requires the `review_digest` from the reviewed finding in the JSON body. A changed proposal or unavailable evidence returns HTTP 409. Approval records the digest in the workspace and audit log and keeps the finding open.
+
 - **`POST .../export-patch`**. Body ignored. Calls `local_engine.remediation.export_patch_file`, which needs a
   `source_file` that is an existing `.tf` file (live AWS and sample findings are refused), a finding that is not
   escalated, and a supported rule (S3 encryption, public access, versioning, logging and lifecycle; security-group

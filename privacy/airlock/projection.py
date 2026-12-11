@@ -12,6 +12,8 @@ Convention every .rego rule file must follow (enforced by tests):
   * attributes read only as input.resource.<field>  (never input.resource["x"])
 """
 
+from policy import s3_contract
+
 import copy
 import functools
 import re
@@ -64,6 +66,9 @@ def declared_fields(rule_id, policy_dir=None):
     decl = load_declarations(policy_dir)
     if rule_id not in decl:
         raise UnknownRuleError("No Rego rule declares rule_id {!r}".format(rule_id))
+    if rule_id == s3_contract.RULE:
+        s3_contract.check_policy(policy_dir or DEFAULT_POLICY_DIR)
+        return frozenset(("resource_type", *s3_contract.FLAGS))
     return decl[rule_id]
 
 

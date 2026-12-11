@@ -1278,7 +1278,7 @@ def _pr_result(**kw: Any) -> Dict[str, Any]:
     return base
 
 
-def _gh_create_pr(root: Path, branch: str, base: str, title: str, body: str) -> Tuple[Optional[str], str]:
+def _gh_create_pr(root: Path, branch: str, base: str, title: str, body: str, *, draft: bool = True) -> Tuple[Optional[str], str]:
     gh = shutil.which("gh")
     if not gh:
         return None, "GitHub CLI (gh) is not installed"
@@ -1286,8 +1286,10 @@ def _gh_create_pr(root: Path, branch: str, base: str, title: str, body: str) -> 
         auth = _run([gh, "auth", "status"], cwd=root, timeout=30)
         if auth.returncode != 0:
             return None, "GitHub CLI is not logged in (run `gh auth login`)"
-        cp = _run([gh, "pr", "create", "--head", branch, "--base", base, "--title", title, "--body", body],
-                  cwd=root, timeout=120)
+        cmd = [gh, "pr", "create", "--head", branch, "--base", base, "--title", title, "--body", body]
+        if draft:
+            cmd.append("--draft")
+        cp = _run(cmd, cwd=root, timeout=120)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh failed: {exc}"
     if cp.returncode != 0:
@@ -1297,7 +1299,7 @@ def _gh_create_pr(root: Path, branch: str, base: str, title: str, body: str) -> 
 
 
 def open_pull_request(finding: Dict[str, Any], *, base_branch: Optional[str] = None, push: bool = True,
-                      create_pr: bool = True, remote: str = "origin") -> Dict[str, Any]:
+                      create_pr: bool = True, remote: str = "origin", draft: bool = True) -> Dict[str, Any]:
     """Commit the finding's patch on ``argus/fix-<finding_id>`` and push it; never touches the checkout.
 
     The commit is built with a temporary index (``read-tree`` / ``apply --cached`` / ``write-tree`` /
@@ -1454,7 +1456,7 @@ def open_pull_request(finding: Dict[str, Any], *, base_branch: Optional[str] = N
         pr_url = None
         pr_note = ""
         if pushed and create_pr:
-            pr_url, pr_note = _gh_create_pr(root, branch, base, title, body)
+            pr_url, pr_note = _gh_create_pr(root, branch, base, title, body, draft=draft)
         compare_url = github_compare_url(remote_url or "", base, branch) if pushed else None
 
         if pushed:
@@ -1470,7 +1472,7 @@ def open_pull_request(finding: Dict[str, Any], *, base_branch: Optional[str] = N
         message += f" Your checkout{(' (' + orig_branch + ')') if orig_branch else ''} was not modified."
         created_branch = None  # success: keep the branch
         return _pr_result(ok=True, branch=branch, commit=commit, pushed=pushed, pr_url=pr_url,
-                          compare_url=compare_url, message=message)
+                          compare_url=compare_url, draft=bool(pr_url and draft), message=message)
     except RemediationError as exc:
         return _pr_result(error=str(exc))
     except (OSError, subprocess.SubprocessError) as exc:

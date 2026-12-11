@@ -934,6 +934,8 @@ def finding_entry_from_outcome(
         "title": finding_title(rule_id, raw.get("resource_name", raw.get("resource_id"))),
         "resource_id": out.get("resource_ref") or "RESOURCE_1",
         "resource_name": raw.get("resource_name", raw.get("resource_id")),
+        "canonical_resource_id": raw.get("resource_id"),
+        "resource_incarnation": raw.get("resource_incarnation"),
         "resource_type": raw.get("resource_type", "AWSS3Bucket"),
         "severity": "MEDIUM" if raw.get("is_warning") else ("CRITICAL" if "public" in rule_id or "admin" in rule_id or "rule6a" in rule_id else "HIGH"),
         "status": status,
@@ -986,6 +988,10 @@ def finding_entry_from_outcome(
     }
     if raw.get("plan_file"):
         entry["plan_file"] = raw.get("plan_file")
+    if rule_id == "cis.s3_public_access_block" and entry["source"] == "live" and raw.get("resource_id"):
+        from policy import s3_contract
+        entry["rule_contract"] = s3_contract.VERSION
+        entry["policy_sha256"] = s3_contract.POLICY_SHA256
     entry["diff"] = render_hcl_diff(entry)
     return entry
 

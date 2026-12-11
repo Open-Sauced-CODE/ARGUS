@@ -7,6 +7,8 @@
       "Action": [
         "cloudtrail:DescribeTrails",
         "cloudtrail:GetTrailStatus",
+        "ec2:DescribeAddresses",
+        "ec2:DescribeVolumes",
         "ec2:DescribeInstances",
         "ec2:DescribeSecurityGroups",
         "guardduty:GetDetector",
@@ -31,6 +33,8 @@
         "lambda:GetFunctionUrlConfig",
         "lambda:GetPolicy",
         "lambda:ListFunctions",
+        "rds:DescribeDBClusterSnapshots",
+        "rds:DescribeDBSnapshots",
         "rds:DescribeDBInstances",
         "s3:GetAccountPublicAccessBlock",
         "s3:GetBucketLocation",

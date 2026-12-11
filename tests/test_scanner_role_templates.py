@@ -49,6 +49,8 @@ ACTION_OVERRIDES = {
     ("s3", "get_public_access_block"): "s3:GetBucketPublicAccessBlock",
     ("s3", "get_bucket_lifecycle_configuration"): "s3:GetLifecycleConfiguration",
     ("s3control", "get_public_access_block"): "s3:GetAccountPublicAccessBlock",
+    ("rds", "describe_db_snapshots"): "rds:DescribeDBSnapshots",
+    ("rds", "describe_db_cluster_snapshots"): "rds:DescribeDBClusterSnapshots",
     ("rds", "describe_db_instances"): "rds:DescribeDBInstances",
     ("sts", "get_caller_identity"): None,  # needs no permission and cannot be denied
 }

@@ -61,6 +61,13 @@ def _request(url: str, method: str = "GET", data: Optional[dict] = None, *, with
         return err.code, (json.loads(raw.decode("utf-8")) if raw else None)
 
 
+def _approve(base, fid):
+    code, findings = _request(f"{base}/api/findings")
+    assert code == 200
+    reviewed = next(f for f in findings if f["finding_id"] == fid)
+    return _request(f"{base}/api/approvals/{fid}/approve", "POST", {"review_digest": reviewed["review_digest"]})
+
+
 def _poll(base: str, scan_id: str, *, until=lambda st: st["state"] != "running", timeout: float = 120.0) -> Dict[str, Any]:
     deadline = time.time() + timeout
     last: Dict[str, Any] = {}
@@ -554,7 +561,7 @@ def test_rescan_carries_over_decisions_and_verifies_fixed_findings(local_server,
     code, ov = _request(f"{base}/api/overview")
     dpdp_before = ov["compliance"]
 
-    code, res = _request(f"{base}/api/approvals/F-A/approve", "POST", {})
+    code, res = _approve(base, "F-A")
     assert code == 200
     # Approval is a reviewer decision, not a fix: the finding stays open and says so.
     assert res["finding"]["auto_apply_status"] == "APPROVED"
@@ -652,7 +659,7 @@ def test_new_scan_of_a_different_source_clears_verified(local_server, fake_engin
     other.mkdir()
     fake_engine.findings = [_finding("F-1", "dpdp.rule6a", "x", "aws_s3_bucket.x", source_file=str(tmp / "main.tf"))]
     _request(f"{base}/api/scan/terraform", "POST", {"directory": str(tmp)})
-    _request(f"{base}/api/approvals/F-1/approve", "POST", {})
+    _approve(base, "F-1")
     fake_engine.findings = []
     code, res = _request(f"{base}/api/scan/terraform", "POST", {"directory": str(tmp)})  # same source => re-scan
     assert res["rescan"] is True and res["verified_count"] == 1
@@ -665,7 +672,7 @@ def _approve_then_rescan(base: str, tmp_path: Path, fake_engine: FakeEngine, **c
     fake_engine.findings = [_finding("F-1", "dpdp.rule6a", "x", "aws_s3_bucket.x", source_file=tf_file)]
     code, _ = _request(f"{base}/api/scan/terraform", "POST", {"directory": str(tmp_path)})
     assert code == 200
-    code, _ = _request(f"{base}/api/approvals/F-1/approve", "POST", {})
+    code, _ = _approve(base, "F-1")
     assert code == 200
     fake_engine.findings = []  # the re-scan no longer reports it ...
     for k, v in coverage_setup.items():
@@ -740,7 +747,7 @@ def test_aws_rescan_with_unreadable_s3_keeps_live_finding_open(local_server, fak
     fake_engine.findings = [live]
     code, _ = _request(f"{base}/api/scan/aws", "POST", {"profile": "dev"})
     assert code == 200
-    _request(f"{base}/api/approvals/F-s3/approve", "POST", {})
+    _approve(base, "F-s3")
 
     fake_engine.findings = []
     fake_engine.unreadable_collectors = ["s3"]
@@ -764,7 +771,7 @@ def test_aws_rescan_missing_the_region_keeps_regional_finding_open(local_server,
     fake_engine.findings = [sg]
     code, _ = _request(f"{base}/api/scan/aws", "POST", {"profile": "dev", "regions": ["ap-south-1", "ap-south-2"]})
     assert code == 200
-    _request(f"{base}/api/approvals/F-sg/approve", "POST", {})
+    _approve(base, "F-sg")
     # Same request (so a re-scan), but the scanner only managed to cover ap-south-1.
     fake_engine.findings = []
     cov = CoverageRecorder("aws")

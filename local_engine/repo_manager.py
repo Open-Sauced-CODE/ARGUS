@@ -175,6 +175,8 @@ def clone_terraform_repo(
         )
 
     commit_sha = ""
+    commit_full = ""
+    default_branch = clean_branch
     try:
         rev = subprocess.run(
             [git_bin, "-C", str(clone_dir), "rev-parse", "--short", "HEAD"],
@@ -186,16 +188,38 @@ def clone_terraform_repo(
         )
         if rev.returncode == 0:
             commit_sha = rev.stdout.strip()
+        rev_full = subprocess.run(
+            [git_bin, "-C", str(clone_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            **_win_no_window_kwargs(),
+        )
+        if rev_full.returncode == 0:
+            commit_full = rev_full.stdout.strip()
+        if not default_branch:
+            sym = subprocess.run(
+                [git_bin, "-C", str(clone_dir), "symbolic-ref", "-q", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+                **_win_no_window_kwargs(),
+            )
+            if sym.returncode == 0 and sym.stdout.strip():
+                default_branch = sym.stdout.strip()
     except Exception:
         pass
 
     return {
         "repo_url": clean_url,
-        "branch": clean_branch,
+        "branch": default_branch,
         "subpath": clean_sub,
         "clone_dir": str(clone_dir),
         "scan_dir": str(scan_dir),
         "commit": commit_sha,
+        "commit_full": commit_full or commit_sha,
         "tf_count": len(tf_files),
     }
 

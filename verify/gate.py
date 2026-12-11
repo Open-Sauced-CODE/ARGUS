@@ -183,6 +183,13 @@ def verify_many(cases: Iterable[Dict[str, Any]], *, graph_ctx: Optional[Dict[str
         risk: Dict[str, Any] = {"status": "not_run", "passed": None}
         checks["b_graph_risk"] = None
         checks["d_graph_principal"] = True
+        from policy import s3_contract
+        if case["record"].get("rule_id") == s3_contract.RULE and outcome == "fixed":
+            supported = s3_contract.permits_patch(case["record"], case["patch"])
+            checks["s3_rule_contract"] = supported
+            if not supported:
+                passed, outcome = False, "rejected"
+                reasons.append("S3 rule contract: unsupported target, resource type or operation")
         if outcome == "fixed" and passed:
             rehydrated = case.get("rehydrated_patch") or case["patch"]
             raw = case.get("raw_finding") or {}

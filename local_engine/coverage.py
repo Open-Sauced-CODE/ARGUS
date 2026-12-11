@@ -275,7 +275,7 @@ def finding_scope(finding: Dict[str, Any]) -> Dict[str, Any]:
             "account_id": account,
             "region": str(region or GLOBAL),
             "collector": collector,
-            "resource_id": str(finding.get("resource_id") or ""),
+            "resource_id": str(finding.get("canonical_resource_id") or finding.get("resource_id") or ""),
             "control": control,
         }
     return {"kind": "iac", "file": src, "control": control}
@@ -295,6 +295,19 @@ def absence_is_evidence(
     if not coverage or not isinstance(coverage, dict):
         return False, "the re-scan did not report what it covered"
     scope = finding_scope(finding)
+    if finding.get("rule_contract") and scope["kind"] == "aws":
+        from policy import s3_contract
+        receipt = ((coverage.get("scope") or {}).get("s3_public_block") or {}).get(scope["account_id"], {}).get(scope["resource_id"])
+        if not receipt:
+            return False, "no fresh bucket-level public access block observation"
+        if (finding["rule_contract"] != receipt.get("version") or receipt.get("read") != s3_contract.READ
+                or finding.get("policy_sha256") != receipt.get("policy_sha256")
+                or receipt.get("policy_sha256") != s3_contract.POLICY_SHA256):
+            return False, "the reviewed rule or required observation changed"
+        if not receipt.get("incarnation") or receipt["incarnation"] != finding.get("resource_incarnation"):
+            return False, "the bucket identity requires reconciliation"
+        if not all((receipt.get("flags") or {}).get(k) is True for k in s3_contract.FLAGS):
+            return False, "the required public access block flags were missing or disabled"
     if scope["kind"] == "aws":
         if coverage.get("source_type") not in (None, "aws"):
             return False, "the re-scan read a different kind of source"
@@ -315,26 +328,25 @@ def absence_is_evidence(
         label = COLLECTOR_LABELS.get(scope["collector"], scope["collector"])
         if rec is None:
             return False, f"{label} in {region} was not read by the re-scan"
-        if rec.get("state") == UNREADABLE:
+        if rec.get("state") not in (COMPLETE, PARTIAL):
             return False, f"{label} could not be read ({rec.get('detail') or 'read failed'})"
         if rec.get("state") == PARTIAL and scope["collector"] in _UNPINNABLE_GAP_COLLECTORS:
             # IAM findings are keyed by policy statement; a failed role-policy read cannot be pinned
             # to one statement, so any IAM gap blocks IAM verification.
             return False, f"{label} was only partly read in the re-scan"
         if rec.get("state") == PARTIAL:
-            for g in coverage.get("gaps") or []:
-                if g.get("collector") != scope["collector"] or g.get("account_id") != acct:
-                    continue
-                if not _same_resource(g.get("resource_id"), scope["resource_id"], finding):
+            gaps = [g for g in coverage.get("gaps") or []
+                    if g.get("collector") == scope["collector"] and g.get("account_id") == acct
+                    and (region == GLOBAL or g.get("region") == region)]
+            if not gaps:
+                return False, f"{label} has an unlocalized collection gap"
+            for g in gaps:
+                if g.get("resource_id") and not _same_resource(g.get("resource_id"), scope["resource_id"], finding):
                     continue
                 ctrl = scope["control"]
                 if ctrl is None or not g.get("controls") or ctrl in g.get("controls"):
                     return False, f"{g.get('operation')} failed for this resource ({g.get('error')})"
-            if rec.get("detail") and not any(
-                g.get("collector") == scope["collector"] and g.get("account_id") == acct for g in coverage.get("gaps") or []
-            ):
-                # Partial without resource-level detail: the failure cannot be ruled out for this resource.
-                return False, f"{label} was only partly read ({rec.get('detail')})"
+            return True, f"{label} covered this control; collection gaps affected other evidence"
         return True, f"{label} in {region} was read in full and the finding is gone"
 
     # IaC
@@ -383,15 +395,28 @@ def _same_resource(gap_rid: Any, finding_rid: str, finding: Dict[str, Any]) -> b
 
 
 def control_evidence(coverage: Optional[Dict[str, Any]], *, account_id: str, collector: str, resource_id: str,
-                     control: Optional[str], has_finding: bool) -> str:
+                     control: Optional[str], has_finding: bool, region: Optional[str] = None) -> str:
     """Evidence state of one control on one resource, for display."""
     if has_finding:
         return CONFIRMED_FAIL
     if not coverage:
         return UNREADABLE
-    for g in coverage.get("gaps") or []:
-        if g.get("collector") == collector and g.get("account_id") == account_id and str(g.get("resource_id")) == resource_id:
-            if control is None or not g.get("controls") or control in g.get("controls"):
+    records = [r for r in coverage.get("collectors") or []
+               if r.get("account_id") == account_id and r.get("collector") == collector
+               and (region is None or collector in GLOBAL_COLLECTORS or r.get("region") == region)]
+    if not records:
+        return OUT_OF_SCOPE
+    if len(records) != 1 or records[0].get("state") not in (COMPLETE, PARTIAL):
+        return UNREADABLE
+    record = records[0]
+    gaps = [g for g in coverage.get("gaps") or [] if g.get("collector") == collector
+            and g.get("account_id") == account_id
+            and (collector in GLOBAL_COLLECTORS or g.get("region") == record.get("region"))]
+    if record["state"] == PARTIAL and (not gaps or collector in _UNPINNABLE_GAP_COLLECTORS):
+        return UNREADABLE
+    for gap in gaps:
+        if not gap.get("resource_id") or _same_resource(gap["resource_id"], resource_id, {}):
+            if control is None or not gap.get("controls") or control in gap["controls"]:
                 return UNREADABLE
     return CONFIRMED_PASS
 
